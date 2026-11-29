@@ -1614,8 +1614,8 @@ following properties:
     If True, a viewport with :scpref:`mousewheel` moves in proportion to the
     scroll amount reported by the device. This includes fractional movements
     from macOS trackpads. Each unit of movement is scaled by the adjustment's
-    step. Horizontal viewports use the horizontal scroll amount when present,
-    and use vertical scrolling otherwise. Defaults to False.
+    step. Horizontal viewports use the horizontal scroll amount when it is at
+    least as large in magnitude as the vertical amount. Defaults to False.
 
 .. screen-property:: draggable
 

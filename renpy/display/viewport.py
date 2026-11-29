@@ -467,7 +467,8 @@ class Viewport(renpy.display.layout.Container):
             if wheel_event is not None:
                 delta = -getattr(wheel_event, "y", 0)
                 if horizontal:
-                    delta = getattr(wheel_event, "x", 0) or delta
+                    xdelta = getattr(wheel_event, "x", 0)
+                    delta = xdelta if abs(xdelta) >= abs(delta) else 0
             elif renpy.display.behavior.map_event(ev, "viewport_wheelup"):
                 delta = -1
             elif renpy.display.behavior.map_event(ev, "viewport_wheeldown"):
