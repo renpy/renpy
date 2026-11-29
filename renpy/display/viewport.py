@@ -45,6 +45,7 @@ class Viewport(renpy.display.layout.Container):
 
     arrowkeys = False
     pagekeys = False
+    smooth_scroll = False
 
     _draggable = True
 
@@ -91,6 +92,8 @@ class Viewport(renpy.display.layout.Container):
         replaces=None,
         arrowkeys=False,
         pagekeys=False,
+        *,
+        smooth_scroll=False,
         **properties,
     ):
         properties.setdefault("keyboard_focus", arrowkeys)
@@ -146,6 +149,7 @@ class Viewport(renpy.display.layout.Container):
         else:
             self.draggable = renpy.exports.variant(draggable)
         self.mousewheel = mousewheel
+        self.smooth_scroll = smooth_scroll
         self.arrowkeys = arrowkeys
         self.pagekeys = pagekeys
 
@@ -183,6 +187,9 @@ class Viewport(renpy.display.layout.Container):
     def per_interact(self):
         self.xadjustment.register(self)
         self.yadjustment.register(self)
+
+        if self.mousewheel and self.smooth_scroll:
+            pygame.event._set_smooth_scroll_events(True)
 
     def set_style_prefix(self, prefix, root):
         """
@@ -446,38 +453,42 @@ class Viewport(renpy.display.layout.Container):
             self.drag_position_time = st
 
         if inside and self.mousewheel:
-            if self.mousewheel == "horizontal-change":
-                adjustment = self.xadjustment
-                change = True
-            elif self.mousewheel == "change":
-                adjustment = self.yadjustment
-                change = True
-            elif self.mousewheel == "horizontal":
-                adjustment = self.xadjustment
-                change = False
+            horizontal = self.mousewheel in ("horizontal", "horizontal-change")
+            change = self.mousewheel in ("change", "horizontal-change")
+            adjustment = self.xadjustment if horizontal else self.yadjustment
+
+            wheel_event = None
+            if self.smooth_scroll:
+                if ev.type == pygame.MOUSEWHEEL:
+                    wheel_event = ev
+                elif ev.type == pygame.MOUSEBUTTONDOWN:
+                    wheel_event = getattr(ev, "_smooth_scroll_event", None)
+
+            if wheel_event is not None:
+                delta = -getattr(wheel_event, "y", 0)
+                if horizontal:
+                    delta = getattr(wheel_event, "x", 0) or delta
+            elif renpy.display.behavior.map_event(ev, "viewport_wheelup"):
+                delta = -1
+            elif renpy.display.behavior.map_event(ev, "viewport_wheeldown"):
+                delta = 1
             else:
-                adjustment = self.yadjustment
-                change = False
+                delta = 0
 
-            if renpy.display.behavior.map_event(ev, "viewport_wheelup"):
-                if change and (adjustment.value == 0):
+            if delta:
+                value = adjustment.value
+                if change and (value == (0 if delta < 0 else adjustment.range)):
                     return None
 
-                rv = adjustment.change(adjustment.value - adjustment.step)
+                if wheel_event is not None:
+                    wheel_event._smooth_scroll_consumed = True
+                    adjustment.end_animation(instantly=True)
+
+                rv = adjustment.change(value + delta * adjustment.step)
                 if rv is not None:
                     return rv
-                else:
-                    raise renpy.display.core.IgnoreEvent()
 
-            if renpy.display.behavior.map_event(ev, "viewport_wheeldown"):
-                if change and (adjustment.value == adjustment.range):
-                    return None
-
-                rv = adjustment.change(adjustment.value + adjustment.step)
-                if rv is not None:
-                    return rv
-                else:
-                    raise renpy.display.core.IgnoreEvent()
+                raise renpy.display.core.IgnoreEvent()
 
         if self.arrowkeys:
             if renpy.display.behavior.map_event(ev, "viewport_leftarrow"):
