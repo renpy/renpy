@@ -1017,7 +1017,16 @@ window. Together, this combination is used to label things inside a
 frame.
 
 It takes one positional argument, the text of the label. It takes
-the property:
+the properties:
+
+.. screen-property:: substitute
+
+    If true or not given, the text is translated and interpolated, so that
+    ``[name]`` is replaced with the value of `name`. If false, neither
+    translation nor interpolation occurs. This should be false when the
+    text has already been translated and interpolated, as with the
+    character name in the default history screen. (To show a literal
+    square bracket in text that is interpolated, write ``[[``.)
 
 .. screen-property:: text_style
 
@@ -1336,7 +1345,29 @@ Text
 ----
 
 The text statement displays text. It takes a single parameter, the
-text to display. It also takes the following groups of properties:
+text to display. It takes the following properties:
+
+.. screen-property:: slow
+
+    Determines if the text is displayed slowly, being typed out one
+    character at a time. If not given or None, slow text mode is
+    determined by the :propref:`slow_cps` style property. Otherwise, the
+    truth value of this property determines if slow text mode is used.
+
+.. screen-property:: slow_done
+
+    If not None, and if slow text mode is enabled, a function or callable
+    that is called with no arguments when the text finishes displaying.
+
+.. screen-property:: substitute
+
+    If true, the text is translated and interpolated, so that ``[name]``
+    is replaced with the value of `name`. If false, neither translation
+    nor interpolation occurs. If not given or None, the text is
+    translated, and interpolation is controlled by
+    :var:`config.new_substitutions`.
+
+It also takes the following groups of properties:
 
 * :ref:`Common Properties <common-properties>`
 * :ref:`position-style-properties`
@@ -1400,6 +1431,14 @@ following properties:
 
     A string giving a :doc:`keysym <keymap>` describing a keyboard key that,
     when pressed, invokes the alternate action of this button.
+
+.. screen-property:: substitute
+
+    If true or not given, the text is translated and interpolated, so that
+    ``[name]`` is replaced with the value of `name`. If false, neither
+    translation nor interpolation occurs. This should be false when the
+    text has already been translated and interpolated. (To show a literal
+    square bracket in text that is interpolated, write ``[[``.)
 
 .. screen-property:: text_style
 
