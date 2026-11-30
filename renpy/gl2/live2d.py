@@ -459,11 +459,14 @@ class Live2DCommon(object):
     but is loaded at init time.
     """
 
-    def __init__(self, filename, default_fade, old_beziers):
+    def __init__(self, filename, default_fade, old_beziers, use_physics):
         init()
 
         if old_beziers is None:
             old_beziers = renpy.config.live2d_old_beziers
+
+        if use_physics is None:
+            use_physics = renpy.config.live2d_physics
 
         if renpy.config.log_live2d_loading:
             renpy.display.log.write("Loading Live2D from %r.", filename)
@@ -485,13 +488,19 @@ class Live2DCommon(object):
             self.model_json = json.load(f)
 
         # The model created from the moc3 file.
-        self.model = renpy.gl2.live2dmodel.Live2DModel(  # type: ignore
-            self.base + self.model_json["FileReferences"]["Moc"]
-        )
-        
-        self.physics = renpy.gl2.live2dphysics.load_physics(
-            self.model, self.base, self.model_json["FileReferences"].get("Physics")
-        )
+        self.model = renpy.gl2.live2dmodel.Live2DModel(self.base + self.model_json["FileReferences"]["Moc"])
+
+        self.physics: renpy.gl2.live2dphysics.Live2DPhysics | None = None
+
+        if use_physics:
+            physics_filename = self.model_json["FileReferences"].get("Physics")
+            self.physics = renpy.gl2.live2dphysics.load_physics(
+                self.model,
+                self.base,
+                physics_filename,
+            )
+            if renpy.config.log_live2d_loading:
+                renpy.display.log.write(" - physics -> %s", physics_filename)
 
         # The pose, which is loaded when first used by get_pose.
         self.pose = None  # type: renpy.gl2.live2dpose.Pose|None
@@ -911,6 +920,12 @@ class Live2D(renpy.display.displayable.Displayable):
     the value of config.live2d_pose is used.
     """
 
+    physics: bool | None = None
+    """
+    If True, the model's physics file is used. If False, it's ignored. If None,
+    the value of config.live2d_physics is used.
+    """
+
     deduplication_key: str | None = None
     """
     A key used to deduplicate Live2D displayables together with filename
@@ -936,6 +951,7 @@ class Live2D(renpy.display.displayable.Displayable):
                 self.filename,
                 self.default_fade,
                 self.old_beziers,
+                self.physics,
             )
 
         # Cache on instance.
@@ -966,6 +982,7 @@ class Live2D(renpy.display.displayable.Displayable):
         old_beziers: bool | None = None,
         deduplication_key: str | None = None,
         pose: bool | None = None,
+        physics: bool | None = None,
         **properties,
     ):
         super().__init__(**properties)
@@ -993,6 +1010,7 @@ class Live2D(renpy.display.displayable.Displayable):
         self.old_beziers = old_beziers
         self.deduplication_key = deduplication_key
         self.pose = pose
+        self.physics = physics
 
         # Load the common data. Needed!
         common = self.common
