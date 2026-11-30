@@ -104,20 +104,21 @@ cdef csmResetDrawableDynamicFlagsType csmResetDrawableDynamicFlags
 
 
 cdef bint did_load = False
+cdef bint load_result = False
 
-def load(dll):
-    global did_load
+def load(dll: bytes):
+    global did_load, load_result
 
     if did_load:
-        return True
+        return load_result
 
     did_load = True
+    load_result = False
 
     cdef void *object = NULL
 
     if dll:
         object = load_live2d_object(dll)
-
         if not object:
             return False
 
@@ -300,4 +301,5 @@ def load(dll):
 
     post_init()
 
+    load_result = True
     return True

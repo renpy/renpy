@@ -78,11 +78,9 @@ def onetime_init():
         if os.path.exists(fn):
             dll = fn
 
-    dll = dll.encode("utf-8")
-
     try:
-        if not renpy.gl2.live2dmodel.load(dll):  # type: ignore
-            raise Exception("Could not load Live2D. {} was not found.".format(dll))
+        if not renpy.gl2.live2dmodel.load(dll.encode("utf-8")):
+            raise Exception(f"Could not load Live2D. {dll} was not found.")
     except Exception as e:
         e.add_note("Live2D Cubism 5.3 or later is required.")
         raise
@@ -488,7 +486,7 @@ class Live2DCommon(object):
         self.model = renpy.gl2.live2dmodel.Live2DModel(  # type: ignore
             self.base + self.model_json["FileReferences"]["Moc"]
         )
-        
+
         self.physics = renpy.gl2.live2dphysics.load_physics(
             self.model, self.base, self.model_json["FileReferences"].get("Physics")
         )
