@@ -194,7 +194,7 @@ def predict_menu():
 
     renpy.exports.predict_screen(
         "choice",
-        items=items,
+        items=[item],
     )
 
 
