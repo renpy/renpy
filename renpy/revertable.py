@@ -315,18 +315,22 @@ class RevertableDefaultDict(RevertableDict):
     :name: defaultdict
     :args: (default_factory, /, *args, **kwargs)
 
-    This is a revertable version of collections.defaultdict. It takes a
-    factory function. If a key is accessed that does not exist, the `default_factory`
-    function is called with the key as an argument, and the result is
-    returned.
+    This is a revertable version of collections.defaultdict.
 
-    While the default_factory attribute is present on this object, it does not
+    If the `default_factory` attribute is None, this raises a KeyError exception
+    with the key as argument.
+
+    If `default_factory` is not None, it is called without arguments to provide
+    a default value for the given key, this value is inserted in the dictionary
+    for the key, and returned.
+
+    While the `default_factory` attribute is present on this object, it does not
     participate in rollback, and so should not be changed.
     """
 
     def __init__(self, default_factory=None, *args, **kwargs):
         self.default_factory = default_factory
-        super(RevertableDefaultDict, self).__init__(*args, **kwargs)
+        super().__init__(*args, **kwargs)
 
     def __missing__(self, key):
         if self.default_factory is None:
