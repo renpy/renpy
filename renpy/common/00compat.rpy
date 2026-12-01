@@ -55,6 +55,7 @@ init -1100 python:
             config.mesh_oversample = 1.0
             config.glsl_version = 100
             config.live2d_pose = False
+            config.live2d_physics = False
             config.live2d_old_beziers = True
             config.blur_virtual_pixels = False
 
