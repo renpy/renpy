@@ -1693,7 +1693,7 @@ If True, invalid text is displayed. If False, it's ignored.
 
 live2d_old_beziers: bool = False
 """
-If True, live2d will use the old Bezier curve behavior, which usees easing. If False, the Cardano interpretation
+If True, live2d will use the old Bezier curve behavior, which uses easing. If False, the Cardano interpretation
 of beziers is used.
 """
 
@@ -1701,6 +1701,12 @@ live2d_pose: bool = True
 """
 If True, Live2D displayables use the pose file of their model, unless the `pose` parameter says otherwise. If False,
 pose files are ignored by default.
+"""
+
+live2d_physics: bool = True
+"""
+If True, Live2D displayables will use the physics file of their model, unless the `physics` parameter says
+otherwise. If False, physics files are ignored by default.
 """
 
 live2d_mask_clipping: bool = True

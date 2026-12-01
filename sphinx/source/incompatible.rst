@@ -130,6 +130,15 @@ with the Live2D SDK. This may cause some motions to change their behavior. Games
 
     define config.live2d_old_beziers = True
 
+**Live2D Physics** Live2D models that have a physics file now use it, so parts like hair and clothing move in response
+to the model's motions. The parameters the physics file drives are computed by the simulation, so motions that animate
+those parameters themselves, such as motions with the physics baked in, may lose that animation. Games declaring
+compatibility with Ren'Py 8.5 or earlier retain the old behavior. To revert to it by default, add to your game::
+
+    define config.live2d_physics = False
+
+The `physics` argument to :func:`Live2D` takes precedence over this, for a single model.
+
 .. _incompatible-8.5.3:
 
 8.5.3

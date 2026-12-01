@@ -24,11 +24,6 @@ import math
 
 import renpy
 
-try:
-    from renpy.gl2.gl2physics import PendulumPhysics
-except ImportError:
-    PendulumPhysics = None
-
 
 class Live2DPhysics:
     """
@@ -36,7 +31,7 @@ class Live2DPhysics:
     """
 
     def __init__(self, model, rig):
-        self.physics = PendulumPhysics(model.get_physics_parameters(), rig)
+        self.physics = renpy.gl2.gl2physics.PendulumPhysics(model.get_physics_parameters(), rig)
         self._last_update = None
 
     def evaluate(self, now):
@@ -57,24 +52,24 @@ class Live2DPhysics:
         return 0.0 if self.physics.is_active() else None
 
 
-def load_physics(model, base, filename):
+def load_physics(model, base: str, filename: str | None) -> Live2DPhysics | None:
     """
     Load a physics3 file and bind its simulation to the model's parameters.
+
+    Returns None if `filename` is empty or None, or if the file can't be loaded.
     """
 
     if not filename:
         return None
 
+    if not renpy.loader.loadable(base + filename, directory="images"):
+        if renpy.config.log_live2d_loading:
+            renpy.display.log.write(" - physics file %r not found, physics disabled.", base + filename)
+
+        return None
+
     with renpy.loader.load(base + filename, directory="images") as f:
-        rig = _from_physics3(json.load(f))
-
-    return Live2DPhysics(model, rig)
-
-
-def _from_physics3(physics_json):
-    """
-    Convert a parsed physics3.json dict into a rig.
-    """
+        physics_json = json.load(f)
 
     strands = []
 
@@ -93,18 +88,42 @@ def _from_physics3(physics_json):
                 normalization["Angle"]["Maximum"],
                 normalization["Angle"]["Default"],
             ),
-            "inputs": [(i["Source"]["Id"], i["Weight"], i["Type"].lower(), i["Reflect"]) for i in setting["Input"]],
+            "inputs": [
+                (
+                    i["Source"]["Id"],
+                    i["Weight"],
+                    i["Type"].lower(),
+                    i["Reflect"],
+                )
+                for i in setting["Input"]
+            ],
             "outputs": [
-                (o["Destination"]["Id"], o["VertexIndex"], o["Scale"], o["Weight"], o["Type"].lower(), o["Reflect"])
+                (
+                    o["Destination"]["Id"],
+                    o["VertexIndex"],
+                    o["Scale"],
+                    o["Weight"],
+                    o["Type"].lower(),
+                    o["Reflect"],
+                )
                 for o in setting["Output"]
             ],
             "vertices": [
-                (v["Mobility"], v["Delay"], v["Acceleration"], v["Radius"], v["Position"]["X"], v["Position"]["Y"])
+                (
+                    v["Mobility"],
+                    v["Delay"],
+                    v["Acceleration"],
+                    v["Radius"],
+                    v["Position"]["X"],
+                    v["Position"]["Y"],
+                )
                 for v in setting["Vertices"]
             ],
         })
 
-    return {
+    rig = {
         "fps": physics_json["Meta"].get("Fps", 30.0),
         "strands": strands,
     }
+
+    return Live2DPhysics(model, rig)
