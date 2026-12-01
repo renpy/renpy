@@ -24,7 +24,7 @@ the parameters. This is passed to the Cubism SDK for Native, which gives
 Ren'Py back a list of meshes to show. Ren'Py then renders these meshes, and the result is a Live2D character on the screen.
 
 Ren'Py supports Live2D animations in the Cubism 3, 4 and 5 formats.
-It supports the playback of expressions and motions.
+It supports the playback of expressions, motions, poses, and physics.
 
 Ren'Py also supports the blend modes and offscreen drawing introduced in
 Cubism 5.3. These require the Cubism Core from Cubism SDK for Native 5-r.5
@@ -58,7 +58,7 @@ Defining Animations
 
 Live2D animations are defined using the Live2D displayable and the image statement:
 
-.. function:: Live2D(filename, zoom=None, top=0.0, base=1.0, height=1.0, aliases=None, loop=False, fade=None, seamless=None, attribute_function=None, attribute_filter=None, update_function=None, default_fade=1.0, old_beziers=None, deduplication_key=None, pose=None, **properties)
+.. function:: Live2D(filename, zoom=None, top=0.0, base=1.0, height=1.0, aliases=None, loop=False, fade=None, seamless=None, attribute_function=None, attribute_filter=None, update_function=None, default_fade=1.0, old_beziers=None, deduplication_key=None, pose=None, physics=None, **properties)
 
     This displayable displays a Live2D animation.
 
@@ -160,6 +160,10 @@ Live2D animations are defined using the Live2D displayable and the image stateme
         If True, the model's pose file is used. If False, the pose file is ignored. If None, the value of
         :var:`config.live2d_pose` is used. See :ref:`live2d-poses`.
 
+    `physics`
+        If True, the model's physics file is used. If False, the physics file is ignored. If None, the value of
+        :var:`config.live2d_physics` is used. See :ref:`live2d-physics`.
+
     The difference between `attribute_function` and `attribute_filter` is
     that the former is generally used to compute replacement - the presence
     of two attributes means one should be replaced by a third. The latter
@@ -172,7 +176,7 @@ Live2D animations are defined using the Live2D displayable and the image stateme
     The values of `alias`, `fade`, `nonexclusive`, `seamless`, `default_fade`, `attribute_function`,
     `attribute_filter` and `update_function` are shared between all Live2D objects that share `filename`,
     such that these only need to be supplied once as part of the first Live2D object to
-    use `filename`.
+    use `filename`. Live2D objects that use physics and ones that don't keep separate copies of these values.
 
     .. method:: blend_parameter(name, blend, value, weight=1.0)
 
@@ -217,6 +221,11 @@ Live2D animations are defined using the Live2D displayable and the image stateme
 
     If True, Live2D displayables use the pose file of their model, unless the `pose` argument to :func:`Live2D` says
     otherwise. If False, pose files are ignored by default. See :ref:`live2d-poses`.
+
+.. var:: config.live2d_physics = True
+
+    If True, Live2D displayables use the physics file of their model, unless the `physics` argument to :func:`Live2D`
+    says otherwise. If False, physics files are ignored by default. See :ref:`live2d-physics`.
 
 .. var:: config.live2d_mask_clipping = True
 
@@ -374,6 +383,25 @@ Which part is selected isn't saved, and isn't changed by rollback. After a game 
 first part visible.
 
 An `update_function` runs after the pose is applied, so its ``blend_opacity`` method can be used to change the result.
+
+.. _live2d-physics:
+
+Physics
+-------
+
+A Live2D model can have a physics file, named by the ``Physics`` entry of its .model3.json file. A physics file
+describes pendulums, such as hair or clothing, that swing in response to input parameters like the angle of the head,
+and the parameters they drive in turn. Ren'Py simulates these pendulums while the model is shown, and keeps redrawing
+the model until they come to rest.
+
+Physics is applied after motions, expressions, poses, and the `update_function`, so it responds to parameters they set.
+Each parameter it drives is blended with the value they give, according to the weight given in the physics file. At the
+usual weight of 100, the simulated value replaces the value from the motion.
+
+This means that motions that animate those parameters themselves, such as motions with the physics baked in, lose
+that animation. Physics can be turned off for such a model by giving False as the `physics` argument to
+:func:`Live2D`, or by default with :var:`config.live2d_physics`, which is False in games that declare compatibility
+with Ren'Py 8.5 or earlier. The `physics` argument takes precedence over the config variable.
 
 Aliasing
 --------

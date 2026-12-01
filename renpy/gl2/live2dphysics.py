@@ -55,12 +55,17 @@ class Live2DPhysics:
 def load_physics(model, base: str, filename: str | None) -> Live2DPhysics | None:
     """
     Load a physics3 file and bind its simulation to the model's parameters.
+
+    Returns None if `filename` is empty or None, or if the file can't be loaded.
     """
 
-    if filename is None:
+    if not filename:
         return None
 
     if not renpy.loader.loadable(base + filename, directory="images"):
+        if renpy.config.log_live2d_loading:
+            renpy.display.log.write(" - physics file %r not found, physics disabled.", base + filename)
+
         return None
 
     with renpy.loader.load(base + filename, directory="images") as f:

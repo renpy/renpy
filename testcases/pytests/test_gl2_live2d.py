@@ -20,9 +20,12 @@
 # WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 """
-Tests that Live2D displayables in saves from before Ren'Py 8.6 load correctly. Those saves hold the filename as it was
-given to Live2D, which can be a directory, while newer code expects the path to the .model3.json file.
+Tests that Live2D displayables in saves from before Ren'Py 8.6 load correctly, and that per-displayable settings stored
+in the shared model data are kept apart. Old saves hold the filename as it was given to Live2D, which can be a
+directory, while newer code expects the path to the .model3.json file.
 """
+
+from types import SimpleNamespace
 
 import pytest
 from pytest_mock import MockerFixture
@@ -68,8 +71,9 @@ def test_old_save_reuses_common_cache(mocker: MockerFixture) -> None:
     """
 
     common = object()
-    key = ("live2d/Mao/Mao.model3.json", 1.0, None, None)
+    key = ("live2d/Mao/Mao.model3.json", 1.0, None, True, None)
 
+    mocker.patch.object(live2d.renpy.config, "live2d_physics", True)
     mocker.patch.object(live2d, "common_cache", {key: common})
     build = mocker.patch.object(live2d, "Live2DCommon")
 
@@ -85,3 +89,61 @@ def test_expand_filename_is_idempotent(filename: str) -> None:
 
     assert once.endswith(".model3.json")
     assert live2d.expand_filename(once) == once
+
+
+class FakeCommon:
+    """
+    Stands in for Live2DCommon, which loads the native model, and records the physics setting it was built with.
+    The attributes are the ones Live2D._duplicate reads when resolving attributes to motions.
+    """
+
+    def __init__(self, filename: str, default_fade: float, old_beziers: bool | None, use_physics: bool | None) -> None:
+        self.use_physics = use_physics
+        self.attribute_filter = None
+        self.attribute_function = None
+        self.motions = {"idle"}
+        self.nonexclusive = set()
+        self.expressions = set()
+
+
+@pytest.fixture
+def fake_common(mocker: MockerFixture) -> None:
+    """Replaces model loading with FakeCommon, and gives each test an empty common cache."""
+
+    mocker.patch.object(live2d, "common_cache", {})
+    mocker.patch.object(live2d, "Live2DCommon", FakeCommon)
+
+
+@pytest.mark.usefixtures("fake_common")
+@pytest.mark.parametrize("config_physics", [True, False], ids=["config-on", "config-off"])
+def test_physics_setting_decides_sharing(mocker: MockerFixture, config_physics: bool) -> None:
+    """
+    Physics is loaded into the model data shared between displayables of the same file. Displayables whose physics
+    settings differ must not share it, or whichever was defined first decides for both. A displayable that leaves
+    physics as None uses config.live2d_physics, and shares with displayables that give that value explicitly.
+    """
+
+    mocker.patch.object(live2d.renpy.config, "live2d_physics", config_physics)
+
+    off = live2d.Live2D("Mao/Mao.model3.json", physics=False)
+    on = live2d.Live2D("Mao/Mao.model3.json", physics=True)
+    default = live2d.Live2D("Mao/Mao.model3.json")
+
+    assert off.common.use_physics is False
+    assert on.common.use_physics is True
+    assert off.common is not on.common
+    assert default.common is (on.common if config_physics else off.common)
+
+
+@pytest.mark.usefixtures("fake_common")
+@pytest.mark.parametrize("physics", [False, True], ids=["off", "on"])
+def test_duplicate_keeps_physics_setting(mocker: MockerFixture, physics: bool) -> None:
+    """Showing a Live2D image with attributes keeps the physics setting the image was defined with."""
+
+    # The config gives the opposite setting, so a duplicate that lost its setting would get the other common.
+    mocker.patch.object(live2d.renpy.config, "live2d_physics", not physics)
+
+    image = live2d.Live2D("Mao/Mao.model3.json", physics=physics)
+    shown = image._duplicate(SimpleNamespace(args=("idle",), name=("mao", "idle")))
+
+    assert shown.common.use_physics is physics

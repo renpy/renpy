@@ -488,18 +488,17 @@ class Live2DCommon(object):
             self.model_json = json.load(f)
 
         # The model created from the moc3 file.
-        self.model = renpy.gl2.live2dmodel.Live2DModel(self.base + self.model_json["FileReferences"]["Moc"])
+        self.model = renpy.gl2.live2dmodel.Live2DModel(  # type: ignore
+            self.base + self.model_json["FileReferences"]["Moc"]
+        )
 
         self.physics: renpy.gl2.live2dphysics.Live2DPhysics | None = None
 
         if use_physics:
             physics_filename = self.model_json["FileReferences"].get("Physics")
-            self.physics = renpy.gl2.live2dphysics.load_physics(
-                self.model,
-                self.base,
-                physics_filename,
-            )
-            if renpy.config.log_live2d_loading:
+            self.physics = renpy.gl2.live2dphysics.load_physics(self.model, self.base, physics_filename)
+
+            if self.physics is not None and renpy.config.log_live2d_loading:
                 renpy.display.log.write(" - physics -> %s", physics_filename)
 
         # The pose, which is loaded when first used by get_pose.
@@ -938,10 +937,14 @@ class Live2D(renpy.display.displayable.Displayable):
         if self.common_cache is not None:
             return self.common_cache
 
+        # Resolved here, so displayables that give None and ones that give the config value share common data.
+        physics = self.physics if self.physics is not None else renpy.config.live2d_physics
+
         key = (
             self.filename,
             self.default_fade,
             self.old_beziers,
+            physics,
             self.deduplication_key,
         )
 
@@ -951,7 +954,7 @@ class Live2D(renpy.display.displayable.Displayable):
                 self.filename,
                 self.default_fade,
                 self.old_beziers,
-                self.physics,
+                physics,
             )
 
         # Cache on instance.
@@ -1118,6 +1121,7 @@ class Live2D(renpy.display.displayable.Displayable):
             old_beziers=self.old_beziers,
             deduplication_key=self.deduplication_key,
             pose=self.pose,
+            physics=self.physics,
             **self.properties,
         )
 

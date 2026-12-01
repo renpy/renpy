@@ -1705,7 +1705,8 @@ pose files are ignored by default.
 
 live2d_physics: bool = True
 """
-If True, Live2D displayables will use the physics file of their model, unless the `physics` parameter says otherwise. If False, physics files are ignored by default.
+If True, Live2D displayables will use the physics file of their model, unless the `physics` parameter says
+otherwise. If False, physics files are ignored by default.
 """
 
 live2d_mask_clipping: bool = True
