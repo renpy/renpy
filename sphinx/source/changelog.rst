@@ -24,6 +24,9 @@ Fixes
 
 A screen that rapidly restarts interactions no longer starves the interface from receiving mouse motion events.
 
+The ``scope`` property of the screen language :ref:`text <sl-text>` and :ref:`textbutton <sl-textbutton>` statements
+supplies additional variables for interpolation, instead of being ignored.
+
 
 .. _renpy-8.6.2:
 

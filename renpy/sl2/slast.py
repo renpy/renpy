@@ -960,6 +960,11 @@ class SLDisplayable(SLBlock):
         # Explicit widget id.
         widget_id = None
 
+        # The scope given with the scope keyword, if any, and the scope the displayable is created with: the
+        # screen's scope, with the given scope layered over it.
+        extra_scope = None
+        scope = ctx.scope
+
         try:
             # Evaluate the positional arguments.
             positional_values = self.positional_values
@@ -1018,6 +1023,13 @@ class SLDisplayable(SLBlock):
 
             keywords.update(ctx.sticky)
 
+            if self.scope:
+                extra_scope = keywords.get("scope", None)
+
+                if extra_scope:
+                    scope = dict(ctx.scope)
+                    scope.update(extra_scope)
+
             old_d = cache.displayable
             if old_d:
                 old_main = old_d._main or old_d
@@ -1060,10 +1072,10 @@ class SLDisplayable(SLBlock):
 
                 if self.scope and main._uses_scope:
                     if copy_on_change:
-                        if main._scope(ctx.scope, False):  # type: ignore
+                        if main._scope(scope, False):  # type: ignore
                             reused = False
                     else:
-                        main._scope(ctx.scope, True)  # type: ignore
+                        main._scope(scope, True)  # type: ignore
 
             if reused and self.imagemap:
                 imagemap = True
@@ -1077,7 +1089,7 @@ class SLDisplayable(SLBlock):
                 # This child creation code is copied below, for the copy_on_change
                 # case.
                 if self.scope:
-                    keywords["scope"] = ctx.scope
+                    keywords["scope"] = scope
 
                 if self.replaces and ctx.updating:
                     keywords["replaces"] = old_main
@@ -1159,7 +1171,7 @@ class SLDisplayable(SLBlock):
             if reused and copy_on_change:
                 # This is a copy of the child creation code from above.
                 if self.scope:
-                    keywords["scope"] = ctx.scope
+                    keywords["scope"] = scope
 
                 if self.replaces and context.updating:
                     keywords["replaces"] = old_main
@@ -1287,6 +1299,9 @@ class SLDisplayable(SLBlock):
                     for i in self.local_constant:
                         if i in ctx.scope:
                             local_scope[i] = ctx.scope[i]
+
+                    if extra_scope:
+                        local_scope.update(extra_scope)
 
                     if ctx.scope is context.root_scope:
                         ctx.uses_scope.append((main, local_scope, None))
