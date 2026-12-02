@@ -48,11 +48,18 @@ init python:
 
     def screen_layers_restore_config(old_config):
         """
-        Sets each config variable in the dict `old_config` back to its saved value.
+        Sets each config variable that no longer holds the object it had in the dict `old_config`, a copy of
+        vars(_config), back to that object.
+
+        This writes the config module directly, as setting config.script_version through `config` would
+        apply the compatibility settings for the restored version again.
         """
 
+        cvars = vars(_config)
+
         for name, value in old_config.items():
-            setattr(config, name, value)
+            if cvars.get(name) is not value:
+                cvars[name] = value
 
 # ==============
 # === Tests ====
@@ -120,20 +127,15 @@ testsuite screen_layers:
     testsuite script_version:
         description "Setting config.script_version to a release before 8.6 restores the old layer defaults."
 
-        # Setting an old script_version changes more config variables than the layers. This saves and
-        # restores all those that the 8.5 compatibility code sets, and the script version itself.
+        # Setting an old script_version changes many config variables besides the layers, and the
+        # compatibility code gains more with each release. This saves and restores every config variable,
+        # so none leak into later suites.
         setup:
-            $ _test.compat_names = (
-                "say_layer", "choice_layer", "nvl_choice_layer", "audio_directory", "audio_directories",
-                "late_audio_scan", "add_to_special_directories", "scene_uses_tag_layer", "mesh_oversample",
-                "glsl_version", "live2d_pose", "live2d_old_beziers")
-            $ _test.compat_old = dict((_n, getattr(config, _n)) for _n in _test.compat_names)
-            $ _test.compat_script_version = config.script_version
+            $ _test.compat_old = dict(vars(_config))
 
         teardown:
             $ screen_layers_restore_config(_test.compat_old)
-            $ config.script_version = _test.compat_script_version
-            $ del _test.compat_names, _test.compat_old, _test.compat_script_version
+            $ del _test.compat_old
 
         before testcase:
             $ config.say_layer = None

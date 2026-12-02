@@ -43,6 +43,13 @@ class RenpyTestTimeoutError(TimeoutError):
     pass
 
 
+class RenpyTestRunnerError(RenpyTestException):
+    """
+    Raised when the test runner's own phase code fails. This is a bug in the runner, not in the game or a
+    test, so it ends the run rather than being blamed on a test case or hook.
+    """
+
+
 class HookType(enum.Enum):
     SETUP = "setup"
     BEFORE_TESTSUITE = "before_testsuite"

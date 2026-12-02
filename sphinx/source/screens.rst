@@ -1367,6 +1367,12 @@ text to display. It takes the following properties:
     translated, and interpolation is controlled by
     :var:`config.new_substitutions`.
 
+.. screen-property:: scope
+
+    A dictionary of additional variables to use when the text is
+    interpolated. These are added to the screen's variables, and take
+    precedence over screen variables and parameters with the same name.
+
 It also takes the following groups of properties:
 
 * :ref:`Common Properties <common-properties>`
@@ -1439,6 +1445,12 @@ following properties:
     translation nor interpolation occurs. This should be false when the
     text has already been translated and interpolated. (To show a literal
     square bracket in text that is interpolated, write ``[[``.)
+
+.. screen-property:: scope
+
+    A dictionary of additional variables to use when the text is
+    interpolated. These are added to the screen's variables, and take
+    precedence over screen variables and parameters with the same name.
 
 .. screen-property:: text_style
 
