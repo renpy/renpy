@@ -25,6 +25,7 @@ import pytest
 
 import renpy
 from renpy.test import testexecution, testfilter, testreporter
+from renpy.test.types import RenpyTestRunnerError
 
 ################################################################################
 # Phases
@@ -49,10 +50,18 @@ class FakeNodeExecutor:
     """
 
     done = True
+    node = None
 
     def __init__(self):
         self.next_node = None
         self.end_callbacks = []
+
+    def reinitialize(self, node):
+        self.node = node
+        self.next_node = None
+
+    def cleanup_after_error(self):
+        pass
 
     def set_next_node(self, next):
         self.next_node = next
@@ -63,7 +72,7 @@ class FakeNodeExecutor:
     def execute(self):
         self.next_node = None
 
-        callbacks = self.end_callbacks
+        callbacks = self.end_callbacks or []
         self.end_callbacks = []
 
         for callback in callbacks:
@@ -72,18 +81,62 @@ class FakeNodeExecutor:
 
 class RecordingReporter(testreporter.Reporter):
     """
-    Records each hook and test case as it starts, along with the parameters in scope for a test case.
+    Records each hook and test case as it starts, along with the parameters in scope for a test case, and
+    separately the name of each one as it ends.
     """
 
     def __init__(self):
         super().__init__()
         self.events = []
+        self.ends = []
 
     def test_hook_start(self, outcome, depth=0):
         self.events.append(outcome.test_block.name)
 
     def test_case_start(self, outcome, depth=0):
         self.events.append((outcome.test_block.name, dict(testexecution.get_current_scope())))
+
+    def test_hook_end(self, outcome, depth=0):
+        self.ends.append(outcome.test_block.name)
+
+    def test_case_end(self, outcome, depth=0):
+        self.ends.append(outcome.test_block.name)
+
+
+class FailingNodeExecutor(FakeNodeExecutor):
+    """
+    Like FakeNodeExecutor, but a game error is raised around the block named `name`, the first time it runs.
+
+    By default the block raises the error, and the error is raised again on the next update. This is what
+    a render that fails every frame does: the repeat reaches the phase controller after the block has
+    failed, before the next phase has started a block. With `after_end`, the block finishes normally and
+    the error is raised right after its end callbacks, before the phase has moved on from it.
+    """
+
+    def __init__(self, name: str, after_end: bool = False):
+        super().__init__()
+        self.name = name
+        self.after_end = after_end
+        self.triggered = False
+        self.pending = 0
+
+    def execute(self):
+        node = self.next_node
+
+        if not self.triggered and getattr(node, "name", None) == self.name:
+            self.triggered = True
+
+            if self.after_end:
+                super().execute()
+                raise Exception("Game error.")
+
+            self.pending = 2
+
+        if self.pending:
+            self.pending -= 1
+            raise Exception("Repeated game error.")
+
+        super().execute()
 
 
 @pytest.fixture
@@ -95,7 +148,7 @@ def run(mocker):
     The module state the phases use is replaced, so that nothing is left behind for later tests.
     """
 
-    def run(source):
+    def run(source, executor=None):
         root = renpy.parser.parse("testsuite_passes.rpy", source)[0].test
 
         manager = testreporter.ReporterManager()
@@ -106,7 +159,7 @@ def run(mocker):
         mocker.patch.object(testreporter, "reporter", manager)
         mocker.patch.object(testexecution, "suite_stack", [])
         mocker.patch.object(testexecution, "scope_stack", [{}])
-        mocker.patch.object(testexecution, "node_executor", FakeNodeExecutor(), create=True)
+        mocker.patch.object(testexecution, "node_executor", executor or FakeNodeExecutor(), create=True)
         mocker.patch.object(testexecution, "execution_filter", testfilter.ExecutionFilter([]), create=True)
         mocker.patch.object(renpy.test.testmouse, "reset")
 
@@ -201,6 +254,116 @@ testsuite global:
     assert recorder.events == ["setup", ("one", {"x": 1}), "setup", ("one", {"x": 2})]
     assert manager.outcome_manager.num_testcases == 2
     assert manager.outcome_manager.num_testcases_passed == 2
+
+
+@pytest.mark.parametrize(
+    ("source", "executor", "events", "ends", "failed_tests", "failed_hooks"),
+    [
+        pytest.param(
+            """\
+testsuite global:
+    after testcase:
+        pause 0
+    testcase one:
+        pause 0
+    testcase two:
+        pause 0
+""",
+            FailingNodeExecutor("one"),
+            [("one", {}), "after_testcase", ("two", {}), "after_testcase"],
+            ["one", "after_testcase", "two", "after_testcase"],
+            1,
+            0,
+            id="repeat-after-failed-test-case",
+        ),
+        pytest.param(
+            """\
+testsuite global:
+    testsuite inner:
+        teardown:
+            pause 0
+        testcase one:
+            pause 0
+    testcase two:
+        pause 0
+""",
+            FailingNodeExecutor("teardown"),
+            [("one", {}), "teardown", ("two", {})],
+            ["one", "teardown", "two"],
+            0,
+            1,
+            id="repeat-after-failed-teardown",
+        ),
+        pytest.param(
+            """\
+testsuite global:
+    before testcase:
+        pause 0
+    testcase one:
+        pause 0
+    testcase two:
+        pause 0
+""",
+            FailingNodeExecutor("before_testcase", after_end=True),
+            ["before_testcase", ("one", {}), "before_testcase", ("two", {})],
+            ["before_testcase", "one", "before_testcase", "two"],
+            0,
+            0,
+            id="error-after-hook-ended",
+        ),
+    ],
+)
+def test_game_error_between_blocks_is_logged_and_the_run_continues(
+    mocker, run, source, executor, events, ends, failed_tests, failed_hooks
+):
+    """
+    A game error that arrives while no test case or hook is running fails nothing more, and the run goes on
+    to the blocks after it, ending each block exactly once.
+
+    The repeat of an error that failed a block arrives in the next phase before it has started a block. An
+    error just after a hook ended arrives while the phase still holds that hook, which has passed. Blaming
+    a block for either stopped the run, or failed a passed hook and skipped the rest of its suite.
+    """
+
+    # Formatting the exception reads the game's execution context, which these tests don't have.
+    mocker.patch.object(testreporter, "get_exception_string", return_value="Game error.")
+
+    manager, recorder = run(source, executor=executor)
+    outcomes = manager.outcome_manager
+
+    assert recorder.events == events
+    assert recorder.ends == ends
+    assert outcomes.num_testcases_failed == failed_tests
+    assert outcomes.num_hooks_failed == failed_hooks
+
+
+def test_runner_error_ends_the_run(mocker, run):
+    """
+    An exception from the runner's own phase code ends the run, rather than being logged and retried on
+    every update, which would never end.
+
+    A phase is patched to fail, since the runner has no known bug to trigger.
+    """
+
+    mocker.patch.object(testexecution.NextTestTransitionPhase, "update", side_effect=RuntimeError("Runner bug."))
+
+    with pytest.raises(RenpyTestRunnerError) as excinfo:
+        run(
+            """\
+testsuite global:
+    testcase one:
+        pause 0
+"""
+        )
+
+    assert isinstance(excinfo.value.__cause__, RuntimeError)
+
+    # In a game, the error comes back to the runner through the game's exception handling, which must not
+    # absorb it. The controller is made without starting a run, as the error is re-raised before it is used.
+    controller = testexecution.TestPhaseController.__new__(testexecution.TestPhaseController)
+
+    with pytest.raises(RenpyTestRunnerError):
+        controller.handle_exception(excinfo.value)
 
 
 ################################################################################

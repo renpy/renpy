@@ -30,7 +30,7 @@ from renpy.test import testreporter
 from renpy.test.testast import BaseTestBlock, ControlFrame, Exit, Node, TestCase, TestHook, TestSuite
 from renpy.test.testfilter import ExecutionFilter
 from renpy.test.testsettings import _test, global_testsuite_name
-from renpy.test.types import HookType, NodeLocation, NodeState, RenpyTestTimeoutError
+from renpy.test.types import HookType, NodeLocation, NodeState, RenpyTestRunnerError, RenpyTestTimeoutError
 
 initialized: bool = False
 
@@ -692,12 +692,22 @@ class TestPhaseController:
             node_executor.execute()
 
             while node_executor.done and node_executor.next_node is None:
-                next_phase = self.active_phase.update()
-                if next_phase is None:
-                    break
-                self.transition_to_new_phase(next_phase)
+                try:
+                    next_phase = self.active_phase.update()
+                    if next_phase is None:
+                        break
+                    self.transition_to_new_phase(next_phase)
+
+                except renpy.game.CONTROL_EXCEPTIONS:
+                    raise
+
+                except Exception as exc:
+                    raise RenpyTestRunnerError(f"The test runner failed: {exc!r}") from exc
 
         except renpy.game.CONTROL_EXCEPTIONS:
+            raise
+
+        except RenpyTestRunnerError:
             raise
 
         except Exception as exc:
@@ -712,6 +722,15 @@ class TestPhaseController:
         new_state.enter()
 
     def handle_exception(self, exc: Exception) -> None:
+        """
+        Logs `exc`, raised by the game or a test, and lets the active phase fail the running block. A
+        RenpyTestRunnerError, which reaches here again through the game's exception handling, is re-raised
+        to end the run.
+        """
+
+        if isinstance(exc, RenpyTestRunnerError):
+            raise exc
+
         if self.active_phase.block is None or not self.active_phase.block.xfail:
             xfailed = False
             status = testreporter.OutcomeStatus.FAILED
@@ -725,6 +744,9 @@ class TestPhaseController:
         if node_executor.node is not None:
             node_executor.cleanup_after_error()
         node_executor.reinitialize(None)
+
+        # The phase's error method ends the failed block, so its end callbacks must not run as well.
+        node_executor.end_callbacks = None
 
         new_state = self.active_phase.error(status)
         self.transition_to_new_phase(new_state)
@@ -782,10 +804,14 @@ class BaseExecutionPhase:
 
     def error(self, status: testreporter.OutcomeStatus) -> "BaseExecutionPhase | None":
         """
-        Returns the phase to transition to when an error occurs.
-        By default, transitions to the EndPhase.
+        Returns the phase to transition to when an error occurs, or None to stay in this phase.
+
+        By default no test case or hook is running, so there is no block to fail. The exception has already
+        been logged, and the phase carries on. This happens when a game error repeats after the block it
+        failed, such as a render that fails every frame.
         """
-        raise RuntimeError("Exception occurred outside of a testcase or hook.")
+
+        return None
 
     def update(self) -> "BaseExecutionPhase | None":
         """
@@ -796,9 +822,25 @@ class BaseExecutionPhase:
 
 
 class HookPhase(BaseExecutionPhase):
+    @property
+    def hook_running(self) -> bool:
+        """
+        True if this phase's hook has started and not yet ended. Between hooks, `block` is None or the hook
+        that last ended.
+        """
+
+        return isinstance(self.block, TestHook) and testreporter.reporter.hook is self.block
+
     def error(self, status):
-        if not isinstance(self.block, TestHook):
-            raise TypeError("Block is not a TestHook.")
+        """
+        Ends the running hook with `status` and tears down the suite. An exception while no hook is running
+        is handled as in BaseExecutionPhase.
+        """
+
+        if not self.hook_running:
+            return super().error(status)
+
+        assert isinstance(self.block, TestHook)
 
         testreporter.reporter.test_hook_end(self.block, status, depth=len(suite_stack))
         self.block.increment_call_count()
@@ -1002,6 +1044,14 @@ class SuiteTeardownPhase(HookPhase):
             return GlobalParameterCyclePhase()
 
     def error(self, status):
+        """
+        Ends the running teardown hook with `status` and moves past the suite. An exception while no hook is
+        running is handled as in BaseExecutionPhase.
+        """
+
+        if not self.hook_running:
+            return super().error(status)
+
         super().error(status)
         return self.update()
 
