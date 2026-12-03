@@ -185,11 +185,16 @@ def predict_menu():
     if not renpy.config.choice_screen_chosen:
         return
 
-    items = [("Menu Prediction", True, False)]
+    item = MenuEntry(("Menu Prediction", True, False))
+    item.caption = "Menu Prediction"  # type: ignore
+    item.action = True  # type: ignore
+    item.chosen = False  # type: ignore
+    item.args = ()  # type: ignore
+    item.kwargs = {}  # type: ignore
 
     renpy.exports.predict_screen(
         "choice",
-        items=items,
+        items=[item],
     )
 
 
