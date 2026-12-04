@@ -66,8 +66,9 @@ quantum computers, for use by future versions of features that sign data.
 Features
 --------
 
-Viewports and vpgrids can use :scpref:`smooth_scroll` to scroll in proportion to
-the movement reported by devices such as macOS trackpads.
+Viewports and vpgrids with :scpref:`mousewheel` enabled scroll in proportion to
+the movement reported by devices such as trackpads on macOS. The
+:scpref:`smooth_scroll` property controls this behavior.
 
 .. _renpy-8.6.3:
 
