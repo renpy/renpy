@@ -45,7 +45,7 @@ class Viewport(renpy.display.layout.Container):
 
     arrowkeys = False
     pagekeys = False
-    smooth_scroll = False
+    smooth_scroll = renpy.macintosh
 
     _draggable = True
 
@@ -93,7 +93,7 @@ class Viewport(renpy.display.layout.Container):
         arrowkeys=False,
         pagekeys=False,
         *,
-        smooth_scroll=False,
+        smooth_scroll=renpy.macintosh,
         **properties,
     ):
         properties.setdefault("keyboard_focus", arrowkeys)
