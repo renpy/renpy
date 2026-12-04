@@ -2910,6 +2910,8 @@ class Interface:
         # A dict of any active layer transitions.
         layer_transitions = {}
 
+        previous_smooth_scroll = pygame.event._set_smooth_scroll_events(False)
+
         # This try block is used to force cleanup even on termination
         # caused by an exception propagating through this function.
         try:
@@ -3331,6 +3333,13 @@ class Interface:
 
                     continue
 
+                # A viewport that handled the precise deltas on the wheel
+                # button press also consumes the corresponding release.
+                if ev.type == pygame.MOUSEBUTTONUP:
+                    wheel_event = getattr(ev, "_smooth_scroll_event", None)
+                    if wheel_event is not None and getattr(wheel_event, "_smooth_scroll_consumed", False):
+                        continue
+
                 # Add the current keyboard modifiers to all events.
                 if ev.type in (pygame.KEYDOWN, pygame.KEYUP):
                     self.mod = ev.mod
@@ -3489,11 +3498,7 @@ class Interface:
                         ev.buttons = pygame.mouse.get_pressed()
 
                 # Handle mouse event time, and ignoring touch.
-                if (
-                    ev.type == pygame.MOUSEMOTION
-                    or ev.type == pygame.MOUSEBUTTONDOWN
-                    or ev.type == pygame.MOUSEBUTTONUP
-                ):
+                if ev.type in (pygame.MOUSEMOTION, pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP, pygame.MOUSEWHEEL):
                     self.mouse_event_time = get_time()
 
                     if self.ignore_touch:
@@ -3675,6 +3680,8 @@ class Interface:
             return False, e.value
 
         finally:
+            pygame.event._set_smooth_scroll_events(previous_smooth_scroll)
+
             # Determine the transition delay for each layer.
             self.transition_delay = {k: getattr(v, "delay", 0) for k, v in layer_transitions.items()}
 

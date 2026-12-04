@@ -1609,6 +1609,15 @@ following properties:
     "horizontal-change"
         Combines horizontal scrolling with change mode.
 
+.. screen-property:: smooth_scroll
+
+    If True, a viewport with :scpref:`mousewheel` moves in proportion to the
+    scroll amount reported by the device. This includes fractional movements
+    from macOS trackpads. Each unit of movement is scaled by the adjustment's
+    step. Horizontal viewports use the horizontal scroll amount when it is at
+    least as large in magnitude as the vertical amount. Defaults to True on
+    macOS and False on other platforms.
+
 .. screen-property:: draggable
 
     If True, dragging the mouse will scroll the viewport. This can also be

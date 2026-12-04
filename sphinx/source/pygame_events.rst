@@ -501,8 +501,12 @@ Mouse Events
 pygame-ce.
 
 .. [#wheel] Ren'Py reports the mouse wheel as presses and releases of buttons
-   4 and 5, so MOUSEWHEEL events are only produced after a call to
-   ``pygame.event.set_mousewheel_buttons(False)``.
+   4 and 5 by default. ``pygame.event.set_mousewheel_buttons(False)`` delivers
+   MOUSEWHEEL events in place of those buttons. During an interaction with a
+   viewport that enables smooth scrolling, wheel events that do not complete a
+   whole vertical step are delivered as MOUSEWHEEL. Whole steps still generate
+   button events, which the viewport can consume using the precise scroll
+   amount.
 
 
 Joystick Events
