@@ -27,6 +27,11 @@ A screen that rapidly restarts interactions no longer starves the interface from
 The ``scope`` property of the screen language :ref:`text <sl-text>` and :ref:`textbutton <sl-textbutton>` statements
 supplies additional variables for interpolation, instead of being ignored.
 
+Idle CPU usage no longer grows each time the game is reloaded, the language changes, or
+:func:`gui.rebuild` is called. Each of these left an extra text-to-speech backend running.
+
+Changing the language correctly re-applies :var:`config.tts_substitutions`.
+
 
 .. _renpy-8.6.2:
 

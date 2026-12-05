@@ -145,3 +145,144 @@ def test_init_falls_back_when_prism_missing(mocker, flag, backend):
 
     assert tts_module.platform_tts is marker
     prism_tts.assert_not_called()
+
+
+# init() runs again on each language change, and quit() runs before a reload.
+
+
+class FakePrismContext:
+    """A Prism context with no backends, which records whether it has been shut down."""
+
+    backends_count = 0
+
+    def __init__(self):
+        self.shut_down = False
+
+    def acquire_best(self):
+        return None
+
+    def shutdown(self):
+        self.shut_down = True
+
+
+@pytest.fixture
+def prism_contexts(mocker):
+    """
+    Replaces the Prism library with a fake, and starts the test with TTS uninitialized and without substitutions.
+    Returns a list that gains each Prism context as it is created.
+
+    Automatic screen reader voicing is turned off, as it would change preferences.
+    """
+
+    contexts = []
+
+    def make_context(**kwargs):
+        contexts.append(FakePrismContext())
+        return contexts[-1]
+
+    mocker.patch.object(tts_module, "prism", SimpleNamespace(Context=make_context))
+    mocker.patch.object(tts_module, "platform_tts", None)
+    mocker.patch.object(tts_module, "process", None)
+    mocker.patch.object(tts_module, "tts_substitutions", [])
+    mocker.patch.object(renpy.config, "auto_screenreader_voicing", False)
+    return contexts
+
+
+def test_init_again_keeps_the_prism_context(prism_contexts):
+    """
+    A Prism context keeps using CPU until it is shut down, so initializing again must not create another one.
+    """
+
+    tts_module.init()
+    first = tts_module.platform_tts
+    tts_module.init()
+
+    assert tts_module.platform_tts is first
+    assert len(prism_contexts) == 1
+
+
+def test_init_applies_the_current_substitutions_once(mocker, prism_contexts):
+    """
+    A language may change config.tts_substitutions, so each init() must replace the earlier substitutions. The
+    first replacement contains its own pattern, so applying it twice is visible.
+    """
+
+    mocker.patch.object(renpy.config, "tts_substitutions", [("cat", "big cat")])
+    tts_module.init()
+    tts_module.init()
+
+    assert tts_module.apply_substitutions("cat") == "big cat"
+
+    mocker.patch.object(renpy.config, "tts_substitutions", [("dog", "puppy")])
+    tts_module.init()
+
+    assert tts_module.apply_substitutions("cat dog") == "cat puppy"
+
+
+def test_quit_shuts_down_the_prism_context(prism_contexts):
+    """
+    quit() releases the context, as a reload would otherwise discard it while it still runs. A later init() starts
+    a new one.
+    """
+
+    tts_module.init()
+    tts_module.quit()
+
+    assert tts_module.platform_tts is None
+    assert [c.shut_down for c in prism_contexts] == [True]
+
+    tts_module.init()
+
+    assert [c.shut_down for c in prism_contexts] == [True, False]
+
+
+@pytest.mark.parametrize("backend", ["LinuxTTS", "WindowsTTS"])
+def test_quit_stops_fallback_speech(mocker, prism_contexts, backend):
+    """
+    The subprocess backends have nothing to shut down, but quit() must end the speech they started. A fake stands
+    in for the speech subprocess.
+    """
+
+    class FakeProcess:
+        terminated = False
+
+        def terminate(self):
+            self.terminated = True
+
+        def wait(self):
+            pass
+
+    process = FakeProcess()
+    tts = getattr(tts_module, backend)()
+    tts.process = process
+    mocker.patch.object(tts_module, "platform_tts", tts)
+
+    tts_module.quit()
+
+    assert process.terminated
+    assert tts_module.platform_tts is None
+
+
+def test_quit_releases_the_android_engine(mocker, prism_contexts):
+    """
+    quit() shuts down Android's TextToSpeech, which holds a connection to the speech service until then. The Java
+    object is faked, and __init__ is skipped as it needs jnius.
+    """
+
+    class FakeEngine:
+        shut_down = False
+
+        def stop(self):
+            pass
+
+        def shutdown(self):
+            self.shut_down = True
+
+    tts = tts_module.AndroidTTS.__new__(tts_module.AndroidTTS)
+    tts.tts = engine = FakeEngine()
+    mocker.patch.object(tts_module, "platform_tts", tts)
+
+    tts_module.quit()
+
+    assert engine.shut_down
+    assert tts_module.platform_tts is None

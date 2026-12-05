@@ -509,6 +509,9 @@ class AndroidTTS(object):
     def stop(self):
         self.tts.stop()
 
+    def shutdown(self):
+        self.tts.shutdown()
+
     def get_tts_voices(self):
         """
         Returns a list of available self-voicing voices on Android.
@@ -1209,6 +1212,9 @@ def init():
 
     global platform_tts
 
+    # Clear the substitutions list and rebuild it from the config.
+    tts_substitutions.clear()
+
     subs = getattr(getattr(renpy, "config", None), "tts_substitutions", [])
     for pattern, replacement in subs:
         if isinstance(pattern, str):
@@ -1218,7 +1224,7 @@ def init():
 
         tts_substitutions.append((pattern, replacement))
 
-    if prism is not None:
+    if platform_tts is None and prism is not None:
         try:
             platform_tts = PrismTTS()
         except Exception:
@@ -1248,6 +1254,28 @@ def init():
             renpy.display.log.exception()
 
     check_auto_screenreader()
+
+
+def quit():
+    """
+    Stops speech and releases the TTS backend until the next call to ``init``.
+    """
+
+    global platform_tts
+
+    stop_tts()
+
+    # PrismTTS and AndroidTTS hold resources that only an explicit shutdown releases.
+    shutdown = getattr(platform_tts, "shutdown", None)
+
+    if shutdown is not None:
+        try:
+            shutdown()
+        except Exception:
+            renpy.display.log.write("Failed to shut down TTS.")
+            renpy.display.log.exception()
+
+    platform_tts = None
 
 
 # Flag to ensure launch-time auto-screenreader detection runs once.
