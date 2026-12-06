@@ -669,6 +669,8 @@ cdef class GLTexture(GL2Model):
 
             renpy.gl2.gl2draw.draw_render(what, tw, th, transform, draw.state_cache, invert_front_face=True)
 
+            (<GL2Draw> draw).invalidate_depth()
+
             self.finish_render_target(premultiplied, direct)
 
             self.mipmap_texture(premultiplied, tw, th, properties)
@@ -793,6 +795,7 @@ cdef class GLTexture(GL2Model):
                 sc.set_blend(GL_FUNC_ADD, GL_FUNC_ADD, GL_SRC_ALPHA, GL_ZERO, GL_ONE, GL_ZERO)
 
                 self.loader.ftl_program.draw_ftl(sc, source, mesh)
+                draw.invalidate_depth()
                 self.finish_render_target(texture, direct)
 
             self.mipmap_texture(texture, self.width, self.height, self.properties)

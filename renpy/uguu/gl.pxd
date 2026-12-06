@@ -927,6 +927,12 @@ cdef glGetVertexAttribiv_type glGetVertexAttribiv
 ctypedef void (__stdcall *glHint_type)(GLenum target, GLenum mode) noexcept nogil
 cdef glHint_type glHint
 
+ctypedef void (__stdcall *glInvalidateFramebuffer_type)(GLenum target, GLsizei numAttachments, const GLenum * attachments) noexcept nogil
+cdef glInvalidateFramebuffer_type glInvalidateFramebuffer
+
+ctypedef void (__stdcall *glInvalidateSubFramebuffer_type)(GLenum target, GLsizei numAttachments, const GLenum * attachments, GLint x, GLint y, GLsizei width, GLsizei height) noexcept nogil
+cdef glInvalidateSubFramebuffer_type glInvalidateSubFramebuffer
+
 ctypedef GLboolean (__stdcall *glIsBuffer_type)(GLuint buffer) noexcept nogil
 cdef glIsBuffer_type glIsBuffer
 

@@ -111,6 +111,30 @@ cdef object get_gl_string(GLenum name):
     return s.decode("utf-8", "replace")
 
 
+def supports_framebuffer_invalidation(gles, version, extensions):
+    """
+    Returns true if the context, described by `gles`, its GL_VERSION string
+    `version`, and its set of `extensions`, provides glInvalidateFramebuffer:
+    GLES 3.0 (including ANGLE and WebGL 2), desktop GL 4.3, or desktop GL with
+    GL_ARB_invalidate_subdata. The caller must also check the function was
+    loaded. The function pointer alone isn't trusted, as desktop drivers may
+    return one for functions they don't support.
+    """
+
+    version = parse_glsl_version(version)
+
+    if version is None:
+        return False
+
+    if gles:
+        if version < 300:
+            return False
+    elif version < 430 and "GL_ARB_invalidate_subdata" not in extensions:
+        return False
+
+    return True
+
+
 cdef set get_gl_extensions_list():
     """
     Returns the set of extensions via the indexed GL_EXTENSIONS query.
@@ -661,6 +685,12 @@ cdef class GL2Draw:
             for i in sorted(extensions):
                 renpy.display.log.write("    %s", i)
 
+        self.invalidate_depth_supported = (
+            supports_framebuffer_invalidation(self.gles, version, extensions)
+            and glInvalidateFramebuffer != NULL)
+        renpy.display.log.write(
+            "Depth invalidation: %s", "supported" if self.invalidate_depth_supported else "not supported")
+
         # Do additional setup needed.
         renpy.display.pgrender.set_rgba_masks()
 
@@ -1080,6 +1110,47 @@ cdef class GL2Draw:
             glBindFramebuffer(GL_FRAMEBUFFER, fbo)
             self.current_fbo = fbo
 
+    cdef void invalidate_depth(self):
+        """
+        *Internal*
+        Tells the driver the depth buffer of the current framebuffer, and the
+        stencil buffer of the window, needn't be kept, so tiled GPUs can skip
+        writing them back to memory. This must be called after the last draw
+        into a framebuffer and before switching away from it or flipping.
+        Drawing never reads depth it didn't clear first, so this is safe.
+
+        Does nothing unless the context supports glInvalidateFramebuffer.
+        """
+
+        cdef GLenum attachments[2]
+
+        if not self.invalidate_depth_supported:
+            return
+
+        if self.current_fbo == self.default_fbo:
+
+            # Ren'Py doesn't use stencil, and some drivers only skip storing a
+            # packed depth-stencil buffer if both halves are invalidated. Buffers
+            # the window doesn't have are ignored.
+            if self.default_fbo == 0:
+                attachments[0] = GL_DEPTH
+                attachments[1] = GL_STENCIL
+            else:
+                attachments[0] = GL_DEPTH_ATTACHMENT
+                attachments[1] = GL_STENCIL_ATTACHMENT
+
+            glInvalidateFramebuffer(GL_FRAMEBUFFER, 2, attachments)
+
+        elif self.current_fbo == self.texture_fbo:
+            if self.texture_fbo_depth:
+                attachments[0] = GL_DEPTH_ATTACHMENT
+                glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, attachments)
+
+        # fbo or fbo_1px, which have depth_renderbuffer or depth_renderbuffer_1px attached. Both exist or neither.
+        elif self.depth_renderbuffer:
+            attachments[0] = GL_DEPTH_ATTACHMENT
+            glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, attachments)
+
 
 
     def init_fbo(GL2Draw self):
@@ -1440,6 +1511,8 @@ cdef class GL2Draw:
 
         # Use the context to draw the render tree.
         draw_render(surf, w, h, transform, self.state_cache)
+
+        self.invalidate_depth()
 
         if flip:
             self.flip()
@@ -1815,6 +1888,8 @@ cdef class GL2Draw:
 
         # Use the context to draw the surface tree.
         draw_render(what, 1, 1, transform, self.state_cache)
+
+        self.invalidate_depth()
 
         cdef unsigned char pixel[4]
         glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel)

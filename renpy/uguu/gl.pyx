@@ -177,6 +177,8 @@ cdef:
     glGetVertexAttribfv_type glGetVertexAttribfv
     glGetVertexAttribiv_type glGetVertexAttribiv
     glHint_type glHint
+    glInvalidateFramebuffer_type glInvalidateFramebuffer
+    glInvalidateSubFramebuffer_type glInvalidateSubFramebuffer
     glIsBuffer_type glIsBuffer
     glIsEnabled_type glIsEnabled
     glIsFramebuffer_type glIsFramebuffer
@@ -604,6 +606,12 @@ def load():
 
     global glHint
     glHint = <glHint_type> find_gl_command([b'glHint'])
+
+    global glInvalidateFramebuffer
+    glInvalidateFramebuffer = <glInvalidateFramebuffer_type> find_gl_command([b'glInvalidateFramebuffer'])
+
+    global glInvalidateSubFramebuffer
+    glInvalidateSubFramebuffer = <glInvalidateSubFramebuffer_type> find_gl_command([b'glInvalidateSubFramebuffer'])
 
     global glIsBuffer
     glIsBuffer = <glIsBuffer_type> find_gl_command([b'glIsBuffer', b'glIsBufferARB'])

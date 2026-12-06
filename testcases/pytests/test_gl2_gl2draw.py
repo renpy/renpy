@@ -6,7 +6,7 @@ import pytest
 import renpy
 from renpy.display.matrix import Matrix, MatrixStack
 from renpy.display.render import Render
-from renpy.gl2.gl2draw import GL2Draw
+from renpy.gl2.gl2draw import GL2Draw, supports_framebuffer_invalidation
 from renpy.gl2.gl2model import GL2Model
 from renpy.gl2.gl2texture import TextureLoader
 from renpy.test import testexecution
@@ -665,3 +665,32 @@ def test_render_uses_depth_is_false_for_non_renders(what):
     """Models and surfaces never enable the depth test, so they never need a depth buffer."""
 
     assert renpy.gl2.gl2draw.render_uses_depth(what()) is False
+
+
+# ======================================
+# == Framebuffer invalidation support ==
+# ======================================
+
+
+@pytest.mark.parametrize(
+    "gles, version, extensions, expected",
+    [
+        pytest.param(True, "OpenGL ES 3.0 Mesa 24.0.5", set(), True, id="gles-3.0"),
+        pytest.param(True, "OpenGL ES 3.2 V@0502.0", set(), True, id="gles-3.2"),
+        pytest.param(True, "OpenGL ES 2.0 Mesa", {"GL_ARB_invalidate_subdata"}, False, id="gles-2.0"),
+        pytest.param(False, "4.3.0 NVIDIA 550.00", set(), True, id="desktop-4.3"),
+        pytest.param(False, "4.1 Metal - 88", set(), False, id="desktop-4.1"),
+        pytest.param(False, "3.3 (Compatibility Profile) Mesa", {"GL_ARB_invalidate_subdata"}, True, id="desktop-3.3-ext"),
+        pytest.param(False, "3.3 (Core Profile) Mesa", {"GL_ARB_get_program_binary"}, False, id="desktop-3.3-no-ext"),
+        pytest.param(False, None, {"GL_ARB_invalidate_subdata"}, False, id="no-version"),
+        pytest.param(True, "unknown", set(), False, id="unparseable-version"),
+    ],
+)
+def test_supports_framebuffer_invalidation(gles, version, extensions, expected):
+    """
+    Depth is invalidated only on contexts that provide glInvalidateFramebuffer: GLES 3.0 and later, desktop GL 4.3
+    and later, or desktop GL with GL_ARB_invalidate_subdata. The extension doesn't count on GLES, where the function
+    is part of the core version.
+    """
+
+    assert supports_framebuffer_invalidation(gles, version, extensions) is expected

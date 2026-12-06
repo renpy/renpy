@@ -109,6 +109,10 @@ cdef class GL2Draw:
     # The framebuffer object used for pixel tests (1x1)
     cdef public GLuint fbo_1px
 
+    # True if the context supports glInvalidateFramebuffer, so invalidate_depth
+    # tells the driver depth (and the window's stencil) needn't be kept.
+    cdef public bint invalidate_depth_supported
+
     # The texture_loader singleton.
     cdef public TextureLoader texture_loader
 
@@ -132,6 +136,8 @@ cdef class GL2Draw:
     cdef void create_default_vao(self) noexcept nogil
 
     cdef void change_fbo(self, GLuint fbo)
+
+    cdef void invalidate_depth(self)
 
 
 cdef class GL2DrawingContext:

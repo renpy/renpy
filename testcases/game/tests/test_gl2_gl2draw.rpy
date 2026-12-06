@@ -369,3 +369,10 @@ testsuite gl2draw:
         run Show("test_gl2draw__depth_screen")
         pause 0.2
         assert eval renpy.exports.screenshot_to_bytes(None) == test_gl2draw__depth
+
+        # Render the mesh's texture again, after earlier frames invalidated the depth buffer.
+        $ renpy.display.interface.kill_textures()
+        pause 0.2
+        assert eval renpy.exports.screenshot_to_bytes(None) == test_gl2draw__depth
+        pause 0.2
+        assert eval renpy.exports.screenshot_to_bytes(None) == test_gl2draw__depth
