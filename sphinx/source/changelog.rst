@@ -33,6 +33,24 @@ Idle CPU usage no longer grows each time the game is reloaded, the language chan
 Changing the language correctly re-applies :var:`config.tts_substitutions`.
 
 
+.. _renpy-8.7.0:
+
+8.7.0
+=====
+
+Performance
+-----------
+
+Rendering to a texture, which Ren'Py does for meshes, many shaders, and :tpref:`mesh` transforms, is faster,
+especially on mobile devices:
+
+* Where the graphics driver allows it, Ren'Py draws directly into the texture, rather than drawing elsewhere and
+  copying the result into the texture.
+* Textures that are rendered to are reused from frame to frame, instead of being created again each frame.
+* When the graphics driver supports it, Ren'Py tells the driver it can discard the contents of depth buffers once
+  drawing is done, which saves memory bandwidth on mobile GPUs.
+
+
 .. _renpy-8.6.2:
 
 8.6.2

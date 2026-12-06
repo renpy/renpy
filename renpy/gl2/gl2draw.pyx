@@ -111,6 +111,30 @@ cdef object get_gl_string(GLenum name):
     return s.decode("utf-8", "replace")
 
 
+def supports_framebuffer_invalidation(gles, version, extensions):
+    """
+    Returns true if the context, described by `gles`, its GL_VERSION string
+    `version`, and its set of `extensions`, provides glInvalidateFramebuffer:
+    GLES 3.0 (including ANGLE and WebGL 2), desktop GL 4.3, or desktop GL with
+    GL_ARB_invalidate_subdata. The caller must also check the function was
+    loaded. The function pointer alone isn't trusted, as desktop drivers may
+    return one for functions they don't support.
+    """
+
+    version = parse_glsl_version(version)
+
+    if version is None:
+        return False
+
+    if gles:
+        if version < 300:
+            return False
+    elif version < 430 and "GL_ARB_invalidate_subdata" not in extensions:
+        return False
+
+    return True
+
+
 cdef set get_gl_extensions_list():
     """
     Returns the set of extensions via the indexed GL_EXTENSIONS query.
@@ -661,6 +685,12 @@ cdef class GL2Draw:
             for i in sorted(extensions):
                 renpy.display.log.write("    %s", i)
 
+        self.invalidate_depth_supported = (
+            supports_framebuffer_invalidation(self.gles, version, extensions)
+            and glInvalidateFramebuffer != NULL)
+        renpy.display.log.write(
+            "Depth invalidation: %s", "supported" if self.invalidate_depth_supported else "not supported")
+
         # Do additional setup needed.
         renpy.display.pgrender.set_rgba_masks()
 
@@ -1080,6 +1110,47 @@ cdef class GL2Draw:
             glBindFramebuffer(GL_FRAMEBUFFER, fbo)
             self.current_fbo = fbo
 
+    cdef void invalidate_depth(self):
+        """
+        *Internal*
+        Tells the driver the depth buffer of the current framebuffer, and the
+        stencil buffer of the window, needn't be kept, so tiled GPUs can skip
+        writing them back to memory. This must be called after the last draw
+        into a framebuffer and before switching away from it or flipping.
+        Drawing never reads depth it didn't clear first, so this is safe.
+
+        Does nothing unless the context supports glInvalidateFramebuffer.
+        """
+
+        cdef GLenum attachments[2]
+
+        if not self.invalidate_depth_supported:
+            return
+
+        if self.current_fbo == self.default_fbo:
+
+            # Ren'Py doesn't use stencil, and some drivers only skip storing a
+            # packed depth-stencil buffer if both halves are invalidated. Buffers
+            # the window doesn't have are ignored.
+            if self.default_fbo == 0:
+                attachments[0] = GL_DEPTH
+                attachments[1] = GL_STENCIL
+            else:
+                attachments[0] = GL_DEPTH_ATTACHMENT
+                attachments[1] = GL_STENCIL_ATTACHMENT
+
+            glInvalidateFramebuffer(GL_FRAMEBUFFER, 2, attachments)
+
+        elif self.current_fbo == self.texture_fbo:
+            if self.texture_fbo_depth:
+                attachments[0] = GL_DEPTH_ATTACHMENT
+                glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, attachments)
+
+        # fbo or fbo_1px, which have depth_renderbuffer or depth_renderbuffer_1px attached. Both exist or neither.
+        elif self.depth_renderbuffer:
+            attachments[0] = GL_DEPTH_ATTACHMENT
+            glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, attachments)
+
 
 
     def init_fbo(GL2Draw self):
@@ -1198,6 +1269,58 @@ cdef class GL2Draw:
                 GL_RENDERBUFFER,
                 self.depth_renderbuffer_1px)
 
+        # Probe whether textures can be drawn into directly, once per framebuffer setup.
+        #
+        # The probe texture is smaller than the full-size depth renderbuffer, as real targets are. GL 3 and
+        # GLES 3 accept attachments of different sizes, but GLES 2, WebGL 1, and WebGL 2 report
+        # GL_FRAMEBUFFER_INCOMPLETE_DIMENSIONS. So probe without depth, which is enough for surface loads, then
+        # with depth, which mesh render-to-texture needs, and copy from draw.fbo where either fails.
+        cdef GLuint probe_texture, previous_texture
+        cdef GLenum status
+        cdef GLenum depth_status = GL_FRAMEBUFFER_COMPLETE
+
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, <GLint *> &previous_texture)
+        glGenTextures(1, &probe_texture)
+        glBindTexture(GL_TEXTURE_2D, probe_texture)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL)
+
+        glGenFramebuffers(1, &self.texture_fbo)
+
+        self.change_fbo(self.texture_fbo)
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, probe_texture, 0)
+        self.texture_fbo_depth = 0
+        self.texture_fbo_depth_ok = False
+
+        status = glCheckFramebufferStatus(GL_FRAMEBUFFER)
+
+        if status == GL_FRAMEBUFFER_COMPLETE and self.depth_renderbuffer:
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, self.depth_renderbuffer)
+            depth_status = glCheckFramebufferStatus(GL_FRAMEBUFFER)
+            self.texture_fbo_depth_ok = (depth_status == GL_FRAMEBUFFER_COMPLETE)
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0)
+
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0)
+        glDeleteTextures(1, &probe_texture)
+        glBindTexture(GL_TEXTURE_2D, previous_texture)
+
+        if status != GL_FRAMEBUFFER_COMPLETE:
+            glDeleteFramebuffers(1, &self.texture_fbo)
+            self.texture_fbo = 0
+
+            renpy.display.log.write("Render-to-texture: copying from a renderbuffer (status 0x%x).", status)
+
+        elif not self.depth_renderbuffer:
+            renpy.display.log.write("Render-to-texture: drawing into textures directly (no depth buffer).")
+
+        elif self.texture_fbo_depth_ok:
+            renpy.display.log.write("Render-to-texture: drawing into textures directly, with depth.")
+
+        else:
+            renpy.display.log.write(
+                "Render-to-texture: drawing into textures directly without depth; "
+                "copying for render-to-texture with depth (status 0x%x).", depth_status)
+
         glBindRenderbuffer(GL_RENDERBUFFER, default_renderbuffer)
         self.change_fbo(self.default_fbo)
 
@@ -1206,12 +1329,18 @@ cdef class GL2Draw:
 
         self.change_fbo(self.default_fbo)
 
+        glDeleteFramebuffers(1, &self.texture_fbo)
+        self.texture_fbo = 0
+        self.texture_fbo_depth = 0
+        self.texture_fbo_depth_ok = False
+
         # Full-size fbo.
         glDeleteFramebuffers(1, &self.fbo)
         glDeleteRenderbuffers(1, &self.color_renderbuffer)
 
         if renpy.config.depth_size:
             glDeleteRenderbuffers(1, &self.depth_renderbuffer)
+            self.depth_renderbuffer = 0
 
         # 1px fbo.
         glDeleteFramebuffers(1, &self.fbo_1px)
@@ -1383,6 +1512,8 @@ cdef class GL2Draw:
         # Use the context to draw the render tree.
         draw_render(surf, w, h, transform, self.state_cache)
 
+        self.invalidate_depth()
+
         if flip:
             self.flip()
             self.texture_loader.cleanup()
@@ -1399,6 +1530,8 @@ cdef class GL2Draw:
              children are drawn at, so a perspective projection can find how far a mesh is from the camera, but
              clipping and other effects of drawing are ignored.
 
+        Each Render walked is marked loaded, and its uses_depth field set to whether drawing it enables the depth
+        test, as compute_render_depth decides.
         """
 
         if isinstance(what, pygame.Surface):
@@ -1456,6 +1589,7 @@ cdef class GL2Draw:
         if r.mesh:
 
             if (r.mesh is True) and (not r.children):
+                r.uses_depth = compute_render_depth(r)
                 return
 
             oversample = self.estimate_mesh_scale(r, reverse)
@@ -1525,6 +1659,9 @@ cdef class GL2Draw:
                 if isinstance(v, Render):
                     self.load_all_textures(v, reverse)
                     self.render_to_texture(v, properties=r.properties, oversample=None)
+
+        # The children are loaded, and cached_model is set if r draws one, so this reads the stored flags.
+        r.uses_depth = compute_render_depth(r)
 
     def estimate_mesh_scale(self, Render r, Matrix reverse):
         """
@@ -1752,6 +1889,8 @@ cdef class GL2Draw:
         # Use the context to draw the surface tree.
         draw_render(what, 1, 1, transform, self.state_cache)
 
+        self.invalidate_depth()
+
         cdef unsigned char pixel[4]
         glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel)
 
@@ -1889,13 +2028,14 @@ cdef class GL2Draw:
 
     def kill_textures(self):
         """
-        Called when the caches holding textures have been emptied. Deletes the textures that were freed, and drops
-        the textures queued to load ahead of time, which load when they're drawn instead.
+        Called when the caches holding textures have been emptied. Deletes the textures that were freed, including
+        the pool of render-to-texture textures kept for reuse, and drops the textures queued to load ahead of time,
+        which load when they're drawn instead.
         """
 
         if self.texture_loader is not None:
             self.texture_loader.dequeue_textures()
-            self.texture_loader.cleanup()
+            self.texture_loader.cleanup(flush=True)
 
     def event_peek_sleep(self):
         pass
@@ -2336,6 +2476,46 @@ cdef class GL2DrawingContext:
 
 # The root of allocated linked list of GL2DrawingContexts.
 root_context = GL2DrawingContext()
+
+
+cdef bint compute_render_depth(Render r):
+    """
+    Returns true if drawing `r` enables the depth test. This must follow GL2DrawingContext.draw_one, which enables it
+    for a Render with the depth property, and draws the children of a Render only if it has no cached_model. (The
+    children of a Render with a model were drawn into its textures, and drawing a model never enables depth.)
+    """
+
+    if r.properties and r.properties.get("depth", False):
+        return True
+
+    if r.cached_model is not None:
+        return False
+
+    for c in r.children:
+        if render_uses_depth(c[0]):
+            return True
+
+    return False
+
+
+def render_uses_depth(what):
+    """
+    Returns true if drawing `what` enables the depth test, so a texture it's rendered into needs a depth buffer.
+
+    A Render walked by GL2Draw.load_all_textures uses the flag stored then. One that wasn't, like a Render passed to
+    Render.render_to_texture or the wrapper that crops a texture, is walked now, without storing the result. Surfaces,
+    models, and textures never enable depth.
+    """
+
+    if not isinstance(what, Render):
+        return False
+
+    cdef Render r = what
+
+    if r.loaded:
+        return r.uses_depth
+
+    return compute_render_depth(r)
 
 
 def draw_render(what, int drawable_width, int drawable_height, Matrix projection, GLStateCache state_cache, invert_front_face: bool = False):

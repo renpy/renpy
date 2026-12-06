@@ -72,6 +72,38 @@ cdef GLenum TEXTURE_SWIZZLE_G = 0x8E43
 cdef GLenum TEXTURE_SWIZZLE_B = 0x8E44
 cdef GLenum TEXTURE_SWIZZLE_A = 0x8E45
 
+cdef enum:
+    # At or below this area, switching framebuffer attachments can cost more than copying.
+    RTT_COPY_THRESHOLD_PIXELS = 128 * 128
+
+    # A pooled render-to-texture texture that hasn't been reused after this many cleanups (frames) is deleted.
+    RTT_POOL_FRAMES = 2
+
+    # The pool holds at most this many full-screen, mipmapped textures' worth of bytes.
+    RTT_POOL_SCREENS = 4
+
+def rtt_storage_bytes(key):
+    """
+    Returns the bytes of storage a render-to-texture texture with the
+    rtt_pool `key` uses. Unlike the size counted in total_texture_size, which
+    is the size of the texture's child in virtual pixels, this is the size of
+    the texture in drawable pixels.
+    """
+
+    width, height, max_level = key
+
+    rv = width * height
+    level = 0
+
+    # Count the mipmap levels as allocate_texture allocates them.
+    while level < max_level and (width != 1 or height != 1):
+        width = max(width >> 1, 1)
+        height = max(height >> 1, 1)
+        level += 1
+        rv += width * height
+
+    return rv * 4
+
 ################################################################################
 
 cdef class TextureLoader:
@@ -80,6 +112,10 @@ cdef class TextureLoader:
         self.allocated = set()
         self.free_list = [ ]
         self.total_texture_size = 0
+        self.rtt_pool = { }
+        self.rtt_free_list = [ ]
+        self.rtt_pool_bytes = 0
+        self.rtt_flush_pending = False
         self.texture_load_queue = weakref.WeakSet()
         self.draw = draw
 
@@ -111,6 +147,10 @@ cdef class TextureLoader:
         self.allocated = set()
         self.free_list = [ ]
         self.total_texture_size = 0
+        self.rtt_pool = { }
+        self.rtt_free_list = [ ]
+        self.rtt_pool_bytes = 0
+        self.rtt_flush_pending = False
 
         self.dequeue_textures()
 
@@ -256,30 +296,116 @@ cdef class TextureLoader:
         return rv
 
 
-    def cleanup(self):
+    def cleanup(self, flush=False):
         """
         This is called once per frame, to free textures that are no longer used.
 
+        Freed render-to-texture textures go into rtt_pool, to be drawn into
+        again by later frames, while the pool has room. Pooled textures that
+        haven't been reused for RTT_POOL_FRAMES cleanups are deleted, as is the
+        whole pool if `flush` is true.
+
         With no OpenGL context current, the deletions couldn't take effect, so
         the textures stay queued: they're deleted once the context is current
-        again, or forgotten by new_context if it was replaced.
+        again, or forgotten by new_context if it was replaced. A flush
+        requested then happens at the next cleanup.
+        """
+
+        if (self.free_list or self.rtt_free_list or self.rtt_pool) and SDL_GL_GetCurrentContext() == NULL:
+            self.rtt_flush_pending = self.rtt_flush_pending or flush
+            return
+
+        flush = flush or self.rtt_flush_pending
+        self.rtt_flush_pending = False
+
+        self.cleanup_count += 1
+
+        # Expire pooled textures that weren't reused.
+        for key in list(self.rtt_pool):
+            entries = self.rtt_pool[key]
+            kept = [ ]
+
+            for entry in entries:
+                number, size, pooled = entry
+
+                if flush or self.cleanup_count - pooled >= RTT_POOL_FRAMES:
+                    self.delete_texture(number)
+                    self.rtt_pool_bytes -= rtt_storage_bytes(key)
+                    self.total_texture_size -= size
+                else:
+                    kept.append(entry)
+
+            if kept:
+                self.rtt_pool[key] = kept
+            else:
+                del self.rtt_pool[key]
+
+        for texture_number in self.free_list:
+            self.delete_texture(texture_number)
+
+        self.free_list = [ ]
+
+        # Pool freed render-to-texture textures, while they fit.
+        limit = self.rtt_pool_limit()
+
+        for number, key, size in self.rtt_free_list:
+            storage = rtt_storage_bytes(key)
+
+            if flush or self.rtt_pool_bytes + storage > limit:
+                self.delete_texture(number)
+                continue
+
+            self.rtt_pool.setdefault(key, [ ]).append((number, size, self.cleanup_count))
+            self.rtt_pool_bytes += storage
+            self.total_texture_size += size
+
+        self.rtt_free_list = [ ]
+
+    def rtt_pool_limit(self):
+        """
+        Returns the most bytes of storage rtt_pool may hold: RTT_POOL_SCREENS
+        mipmapped textures the size of the drawable area.
+        """
+
+        w, h = self.draw.drawable_size or (0, 0)
+        return int(RTT_POOL_SCREENS * w * h * 4 * 1.34)
+
+    cdef void delete_texture(self, GLuint number):
+        """
+        Deletes the texture `number`, and stops tracking it as allocated.
         """
 
         cdef GLuint texnums[1]
 
-        if self.free_list and SDL_GL_GetCurrentContext() == NULL:
-            return
+        texnums[0] = number
+        glDeleteTextures(1, texnums)
 
-        for texture_number in self.free_list:
-            texnums[0] = texture_number
-            glDeleteTextures(1, texnums)
+        if number not in self.allocated and number:
+            print("Leaking texture:", number)
 
-            if texture_number not in self.allocated and texture_number:
-                print("Leaking texture:", texture_number)
+        self.allocated.discard(number)
 
-            self.allocated.discard(texture_number)
+    cdef GLuint take_pooled_texture(self, object key):
+        """
+        Removes a texture from rtt_pool that was allocated with `key`, and
+        returns its number, or 0 if there is none. Its size is removed from
+        total_texture_size, as allocating it again adds it back.
+        """
 
-        self.free_list = [ ]
+        entries = self.rtt_pool.get(key)
+
+        if not entries:
+            return 0
+
+        number, size, pooled = entries.pop()
+
+        if not entries:
+            del self.rtt_pool[key]
+
+        self.rtt_pool_bytes -= rtt_storage_bytes(key)
+        self.total_texture_size -= size
+
+        return number
 
 
     def ready_one_texture(self):
@@ -503,37 +629,64 @@ cdef class GLTexture(GL2Model):
 
         cdef GLuint premultiplied
 
-        glGenTextures(1, &premultiplied)
-
-        # Bind the framebuffer.
-        draw.change_fbo(draw.fbo)
-
         # Project the child from virtual space to the screen space.
         cdef Matrix transform
         transform = Matrix.ctexture_projection(cw, ch)
 
-        self.allocate_texture(premultiplied, tw, th, properties)
+        cdef GLuint previous_fbo = draw.current_fbo
+        # A depth buffer is attached only if `what` enables the depth test, so other renders can be drawn into the
+        # texture directly where the driver can't attach depth beside it.
+        cdef GLuint depth = draw.depth_renderbuffer if renpy.gl2.gl2draw.render_uses_depth(what) else 0
+        cdef bint direct = self.can_render_directly(tw, th, depth)
 
-        # Set up the viewport.
-        glViewport(0, 0, tw, th)
+        # Reuse a freed texture of the same size and mipmap levels, as drawing into a new texture can cost more
+        # than drawing or copying the child.
+        max_level = renpy.config.max_mipmap_level if self.has_mipmaps() else 0
+        rtt_pool_key = (tw, th, max_level)
 
-        # Clear the screen.
-        glClearColor(0.0, 0.0, 0.0, 0.0)
-        clear_color_buffer(0, 0, tw, th)
+        premultiplied = self.loader.take_pooled_texture(rtt_pool_key)
+        cdef bint reused = premultiplied != 0
 
-        # Set up the default modes.
-        glEnable(GL_BLEND)
+        if not reused:
+            glGenTextures(1, &premultiplied)
 
-        renpy.gl2.gl2draw.draw_render(what, tw, th, transform, draw.state_cache, invert_front_face=True)
+        texture_size = 0
 
-        glBindTexture(GL_TEXTURE_2D, premultiplied)
-        glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, tw, th, 0)
+        try:
+            # Level zero is always defined, as the copy path copies into it.
+            texture_size = self.allocate_texture(premultiplied, tw, th, properties, True, not reused)
+            self.bind_render_target(premultiplied, direct, depth)
 
-        self.mipmap_texture(premultiplied, tw, th, properties)
+            # Set up the viewport.
+            glViewport(0, 0, tw, th)
 
-        self.set_number(premultiplied)
+            # Clear the target.
+            glClearColor(0.0, 0.0, 0.0, 0.0)
+            clear_color_buffer(0, 0, tw, th)
 
-        self.loaded = True
+            # Set up the default modes.
+            glEnable(GL_BLEND)
+
+            renpy.gl2.gl2draw.draw_render(what, tw, th, transform, draw.state_cache, invert_front_face=True)
+
+            (<GL2Draw> draw).invalidate_depth()
+
+            self.finish_render_target(premultiplied, direct)
+
+            self.mipmap_texture(premultiplied, tw, th, properties)
+
+            self.set_number(premultiplied)
+            self.rtt_pool_key = rtt_pool_key
+            self.loaded = True
+        finally:
+            if not self.loaded:
+                glDeleteTextures(1, &premultiplied)
+
+                # A pooled texture was still tracked as allocated.
+                self.loader.allocated.discard(premultiplied)
+                self.loader.total_texture_size -= texture_size
+
+                draw.change_fbo(previous_fbo)
 
 
     def __repr__(self):
@@ -545,88 +698,7 @@ cdef class GLTexture(GL2Model):
         and the texture is ready to use.
         """
 
-        cdef GLuint tex
-        cdef GLuint premultiplied
-        cdef Program program
-        cdef SDL_Surface *s
-        cdef GLuint pixel_buffer
-
-        if self.loaded:
-            return
-
-        draw = self.loader.draw
-
-        s = self.surface.sdl_surface
-
-        # Generate the old textures.
-        glGenTextures(1, &tex)
-        glGenTextures(1, &premultiplied)
-
-        # Bind the framebuffer.
-        draw.change_fbo(draw.fbo)
-
-        # Load the pixel data into tex, and set it up for drawing.
-        glActiveTexture(GL_TEXTURE0)
-        glBindTexture(GL_TEXTURE_2D, tex)
-
-        # Setup the non-premultiplied texture.
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST)
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST)
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
-
-        # Use a pixel buffer to create a texture.
-        # Why use a Pixel Buffer? Apart from potentially being faster, this
-        # works around a bug in Samsung android devices running Android 11,
-        # where glTexImage2D doesn't seem to work when the pixels are not
-        # aligned.
-
-        # But it doesn't seem to work with ANGLE or emscripten, so we avoid using PBOs when
-        # angle is in use.
-
-        if not renpy.emscripten and not draw.angle:
-
-            glGenBuffers(1, &pixel_buffer)
-            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pixel_buffer)
-            glBufferData(GL_PIXEL_UNPACK_BUFFER, s.h * s.pitch, s.pixels, GL_STREAM_DRAW)
-            glPixelStorei(GL_UNPACK_ROW_LENGTH, s.pitch // 4)
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, self.width, self.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, <void *> 0)
-            glDeleteBuffers(1, &pixel_buffer)
-
-        else:
-            glPixelStorei(GL_UNPACK_ROW_LENGTH, s.pitch // 4)
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, self.width, self.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, s.pixels)
-
-
-        mesh = Mesh2.texture_rectangle(-1.0, -1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0)
-
-        # Set up the viewport.
-        glViewport(0, 0, self.width, self.height)
-
-        # Set up the blend mode for premultiplication.
-        glEnable(GL_BLEND)
-        cdef GLStateCache sc = draw.state_cache
-        sc.set_blend(GL_FUNC_ADD, GL_FUNC_ADD, GL_SRC_ALPHA, GL_ZERO, GL_ONE, GL_ZERO)
-
-        # Draw.
-        program = self.loader.ftl_program
-        program.draw_ftl(sc, tex, mesh)
-
-        # Create premultiplied.
-        self.allocate_texture(premultiplied, self.width, self.height, self.properties)
-
-        glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, self.width, self.height, 0)
-
-        self.mipmap_texture(premultiplied, self.width, self.height, self.properties)
-
-        # Delete tex.
-        glDeleteTextures(1, &tex)
-
-        # Store the loaded texture.
-        self.set_number(premultiplied)
-
-        self.loaded = True
-        self.surface = None
+        self.load_surface_texture(True)
 
     def load_gltexture_premultiplied(GLTexture self):
         """
@@ -634,72 +706,198 @@ cdef class GLTexture(GL2Model):
         and the texture is ready to use.
         """
 
-        cdef GLuint premultiplied
-        cdef Program program
-        cdef SDL_Surface *s
-        cdef GLuint pixel_buffer
+        self.load_surface_texture(False)
+
+    cdef void load_surface_texture(self, bint premultiply):
+        """
+        Uploads the surface given to from_surface, and frees it.
+
+        If `premultiply` is true, the surface's pixels are uploaded to a
+        temporary texture, and drawn into this texture to premultiply their
+        alpha. Large textures are drawn into directly, smaller ones are drawn
+        into fbo and copied, as can_render_directly decides. Otherwise, the
+        surface is already premultiplied, and is uploaded into this texture.
+
+        If uploading fails, the texture and its size accounting are released,
+        the previous framebuffer is restored, and the exception propagates.
+        """
 
         if self.loaded:
             return
 
-        draw = self.loader.draw
+        cdef GL2Draw draw = self.loader.draw
+        cdef GLuint previous_fbo = draw.current_fbo
+        cdef SDL_Surface *s = self.surface.sdl_surface
+        cdef GLuint texture
+        cdef GLuint pixel_buffer = 0
+        cdef void *pixels = s.pixels
+        cdef GLuint source = 0
+        cdef GLStateCache sc = draw.state_cache
+        cdef bint direct = False
 
-        s = self.surface.sdl_surface
+        texture_size = 0
+        glGenTextures(1, &texture)
 
-        glGenTextures(1, &premultiplied)
+        try:
+            glActiveTexture(GL_TEXTURE0)
 
-        # Load the pixel data into tex, and set it up for drawing.
-        glActiveTexture(GL_TEXTURE0)
+            # Empty surfaces have no pixels to upload and cannot be attached to an FBO.
+            if premultiply and s.w and s.h:
 
-        self.allocate_texture(premultiplied, self.width, self.height, self.properties)
-        glBindTexture(GL_TEXTURE_2D, premultiplied)
+                # Premultiplying draws without depth, so this can draw into the texture directly even where
+                # render-to-texture with depth has to copy.
+                direct = self.can_render_directly(self.width, self.height, 0)
 
-        # Use a pixel buffer to create a texture.
-        # Why use a Pixel Buffer? Apart from potentially being faster, this
-        # works around a bug in Samsung android devices running Android 11,
-        # where glTexImage2D doesn't seem to work when the pixels are not
-        # aligned.
+                # Level zero is defined either way, as the copy path copies into it.
+                texture_size = self.allocate_texture(texture, self.width, self.height, self.properties, True)
+                self.bind_render_target(texture, direct, 0)
 
-        # But it doesn't seem to work with ANGLE or emscripten, so we avoid using PBOs when
-        # angle is in use.
+                glGenTextures(1, &source)
+                glBindTexture(GL_TEXTURE_2D, source)
 
-        if not renpy.emscripten and not draw.angle:
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST)
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST)
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+            else:
+                texture_size = self.allocate_texture(texture, self.width, self.height, self.properties, not (s.w and s.h))
 
-            glGenBuffers(1, &pixel_buffer)
-            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pixel_buffer)
-            glBufferData(GL_PIXEL_UNPACK_BUFFER, s.h * s.pitch, s.pixels, GL_STREAM_DRAW)
-            glPixelStorei(GL_UNPACK_ROW_LENGTH, s.pitch // 4)
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, self.width, self.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, <void *> 0)
-            glDeleteBuffers(1, &pixel_buffer)
+            if s.w and s.h:
 
+                # Use a pixel buffer to create a texture.
+                # Why use a Pixel Buffer? Apart from potentially being faster, this
+                # works around a bug in Samsung android devices running Android 11,
+                # where glTexImage2D doesn't seem to work when the pixels are not
+                # aligned.
+
+                # But it doesn't seem to work with ANGLE or emscripten, so we avoid using PBOs when
+                # angle is in use.
+
+                if not renpy.emscripten and not draw.angle:
+                    glGenBuffers(1, &pixel_buffer)
+                    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pixel_buffer)
+                    glBufferData(GL_PIXEL_UNPACK_BUFFER, s.h * s.pitch, pixels, GL_STREAM_DRAW)
+
+                    pixels = NULL
+
+                glPixelStorei(GL_UNPACK_ROW_LENGTH, s.pitch // 4)
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, s.w, s.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels)
+
+                if pixel_buffer:
+                    glDeleteBuffers(1, &pixel_buffer)
+
+            if source:
+                mesh = Mesh2.texture_rectangle(-1.0, -1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0)
+
+                glViewport(0, 0, self.width, self.height)
+                glEnable(GL_BLEND)
+
+                sc.set_blend(GL_FUNC_ADD, GL_FUNC_ADD, GL_SRC_ALPHA, GL_ZERO, GL_ONE, GL_ZERO)
+
+                self.loader.ftl_program.draw_ftl(sc, source, mesh)
+                draw.invalidate_depth()
+                self.finish_render_target(texture, direct)
+
+            self.mipmap_texture(texture, self.width, self.height, self.properties)
+            self.set_number(texture)
+            self.loaded = True
+            self.surface = None
+        finally:
+            if source:
+                glDeleteTextures(1, &source)
+
+            if not self.loaded:
+                glDeleteTextures(1, &texture)
+
+                self.loader.total_texture_size -= texture_size
+
+                draw.change_fbo(previous_fbo)
+
+    cdef bint can_render_directly(self, int width, int height, GLuint depth):
+        """
+        Returns true if a `width` x `height` texture should be attached to
+        texture_fbo and drawn into directly, with the `depth` renderbuffer (or
+        none, if zero) attached beside it. Otherwise, it should be drawn into
+        fbo and copied.
+
+        Small textures are copied, as switching attachments costs more than
+        copying them. Textures drawn with depth, which only renders that enable
+        the depth test need, are copied where the driver can't attach depth
+        beside a smaller texture (GLES 2 and WebGL).
+        """
+
+        cdef GL2Draw draw = self.loader.draw
+
+        if not draw.texture_fbo:
+            return False
+
+        if <size_t> width * height <= RTT_COPY_THRESHOLD_PIXELS:
+            return False
+
+        if depth and not draw.texture_fbo_depth_ok:
+            return False
+
+        return True
+
+    cdef void bind_render_target(self, GLuint texture, bint direct, GLuint depth):
+        """
+        Makes the framebuffer that draws into `texture` current. `texture` must
+        already be allocated, with level zero defined.
+
+        If `direct` is true, `texture` is attached to texture_fbo, with the
+        `depth` renderbuffer (or none, if zero) beside it. Otherwise, fbo is
+        made current, and finish_render_target copies from it.
+        """
+
+        cdef GL2Draw draw = self.loader.draw
+
+        if direct:
+            draw.change_fbo(draw.texture_fbo)
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0)
+
+            if draw.texture_fbo_depth != depth:
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth)
+                draw.texture_fbo_depth = depth
         else:
+            draw.change_fbo(draw.fbo)
 
-            glPixelStorei(GL_UNPACK_ROW_LENGTH, s.pitch // 4)
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, self.width, self.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, s.pixels)
+    cdef void finish_render_target(self, GLuint texture, bint direct):
+        """
+        Finishes drawing into `texture`, after bind_render_target and drawing.
+        `direct` must be the value given to bind_render_target.
 
-        self.mipmap_texture(premultiplied, self.width, self.height, self.properties)
+        If `direct` is true, this detaches `texture` from texture_fbo, so its
+        mipmaps can be generated. Otherwise, this copies the drawn pixels from
+        fbo into level zero of `texture`, which must already be allocated.
+        Either way, texture_fbo is left with no texture attached.
+        """
 
-        # Store the loaded texture.
-        self.set_number(premultiplied)
+        if direct:
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0)
+        else:
+            glBindTexture(GL_TEXTURE_2D, texture)
+            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, self.texture_width, self.texture_height)
 
-        self.loaded = True
-        self.surface = None
-
-    def allocate_texture(GLTexture self, GLuint tex, int tw, int th, properties={}):
+    def allocate_texture(GLTexture self, GLuint tex, int tw, int th, properties={}, bint allocate_base=True, bint allocate_storage=True):
         """
         Allocates the VRAM required to store `tex`, which is a `tw` x `th`
-        texture, including all mipmap levels.
+        texture, including all mipmap levels, and leaves `tex` bound. Adds the
+        texture's size to the loader's total, and returns that size, so a
+        caller that fails can subtract it again.
+
+        If `allocate_base` is false and the texture has no mipmaps, level zero
+        is left undefined, for a caller that defines it with an upload. A
+        texture that will be drawn into needs `allocate_base`.
+
+        If `allocate_storage` is false, `tex` already has storage of this size
+        and these mipmap levels, as a pooled texture does, so only its
+        parameters are set.
         """
 
         # It's not 100% clear why we need this function, but it does seem to
         # significantly speed things up on my GeForce GTX 1060 3GB/PCIe/SSE2.
         # Going from a single to multiple mipmap levels takes ~9ms when loading
         # each mipmap, while allocating the space first reduces that to ~1ms.
-
-        if self.has_mipmaps():
-            self.loader.total_texture_size += int(self.width * self.height * 4 * 1.34)
-        else:
-            self.loader.total_texture_size += int(self.width * self.height * 4)
 
         glBindTexture(GL_TEXTURE_2D, tex)
 
@@ -731,21 +929,26 @@ cdef class GLTexture(GL2Model):
         self.texture_width = tw
         self.texture_height = th
 
-        cdef GLuint level = 0
+        cdef int level = 0
 
-        while True:
+        # Allocate mipmapped textures from level zero up to avoid driver reallocations.
+        if allocate_storage and (allocate_base or max_level):
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL)
 
-            glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL)
-
-            if tw == 1 and th == 1:
-                break
-
+        while allocate_storage and level < max_level and (tw != 1 or th != 1):
             tw = max(tw >> 1, 1)
             th = max(th >> 1, 1)
             level += 1
+            glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL)
 
-            if level > max_level:
-                break
+        if self.has_mipmaps():
+            texture_size = int(self.width * self.height * 4 * 1.34)
+        else:
+            texture_size = int(self.width * self.height * 4)
+
+        self.loader.total_texture_size += texture_size
+
+        return texture_size
 
     def mipmap_texture(GLTexture self, GLuint tex, int tw, int th, properties={}):
         """
@@ -782,6 +985,9 @@ cdef class GLTexture(GL2Model):
         self.properties["mipmap"] = True
         self.loader.total_texture_size += int(self.width * self.height * 4 * .34)
 
+        # Its storage no longer matches its pool key, so delete it when it's freed.
+        self.rtt_pool_key = None
+
         # This leaves the texture selected.
         self.mipmap_texture(self.number, self.width, self.height, self.properties)
 
@@ -804,17 +1010,23 @@ cdef class GLTexture(GL2Model):
             # A texture from an old context was forgotten by new_context, and
             # its number may now name a texture in the new context.
             if self.loaded and self.generation == self.loader.generation:
-                self.loader.free_list.append(self.number)
 
                 if self.properties.get("movie_yuv", False):
                     texture_size = self.width * self.height * self.properties["movie_yuv_components"]
                     if self.has_mipmaps():
                         texture_size = int(texture_size * 1.34)
-                    self.loader.total_texture_size -= texture_size
                 elif self.has_mipmaps():
-                    self.loader.total_texture_size -= int(self.width * self.height * 4 * 1.34)
+                    texture_size = int(self.width * self.height * 4 * 1.34)
                 else:
-                    self.loader.total_texture_size -= int(self.width * self.height * 4)
+                    texture_size = int(self.width * self.height * 4)
+
+                self.loader.total_texture_size -= texture_size
+
+                # A render-to-texture texture may be pooled and drawn into again.
+                if self.rtt_pool_key is not None:
+                    self.loader.rtt_free_list.append((self.number, self.rtt_pool_key, texture_size))
+                else:
+                    self.loader.free_list.append(self.number)
         except (TypeError, AttributeError):
             pass # Let's not error on shutdown.
 

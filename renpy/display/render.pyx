@@ -698,6 +698,9 @@ cdef class Render:
         # Have the textures been loaded?
         self.loaded = False
 
+        # Does drawing this render enable the depth test? Set with loaded.
+        self.uses_depth = False
+
         # Do the uniforms have a render in them?
         self.uniforms_has_render = False
 
@@ -740,6 +743,7 @@ cdef class Render:
         cached_texture: Any
         cached_model: Any
         loaded: bool
+        uses_depth: bool
         uniforms_has_render: bool
         """
 

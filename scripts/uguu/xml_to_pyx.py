@@ -85,6 +85,7 @@ GL_FEATURES = [
     "GL_VERSION_2_1",
     "GL_VERSION_3_0",
     "GL_ARB_get_program_binary",
+    "GL_ARB_invalidate_subdata",
 ]
 
 GLES_FEATURES = [

@@ -6,6 +6,7 @@ import re
 
 OPTIONAL_FUNCTIONS = {
     "glGetProgramBinary",
+    "glInvalidateFramebuffer",
     "glProgramBinary",
     "glProgramParameteri",
 }

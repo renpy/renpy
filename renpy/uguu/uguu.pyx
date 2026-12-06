@@ -142,6 +142,8 @@ from renpy.uguu.gl cimport (
     glGetVertexAttribfv as _glGetVertexAttribfv,
     glGetVertexAttribiv as _glGetVertexAttribiv,
     glHint as _glHint,
+    glInvalidateFramebuffer as _glInvalidateFramebuffer,
+    glInvalidateSubFramebuffer as _glInvalidateSubFramebuffer,
     glIsBuffer as _glIsBuffer,
     glIsEnabled as _glIsEnabled,
     glIsFramebuffer as _glIsFramebuffer,
@@ -826,6 +828,14 @@ def glGetVertexAttribiv(index, pname, params):
 
 def glHint(target, mode):
     _glHint(target, mode)
+
+def glInvalidateFramebuffer(target, numAttachments, attachments):
+    cdef ptr attachments_ptr = get_ptr(attachments)
+    _glInvalidateFramebuffer(target, numAttachments, <const GLenum *> attachments_ptr.ptr)
+
+def glInvalidateSubFramebuffer(target, numAttachments, attachments, x, y, width, height):
+    cdef ptr attachments_ptr = get_ptr(attachments)
+    _glInvalidateSubFramebuffer(target, numAttachments, <const GLenum *> attachments_ptr.ptr, x, y, width, height)
 
 def glIsBuffer(buffer):
     return _glIsBuffer(buffer)

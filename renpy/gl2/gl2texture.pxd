@@ -57,6 +57,35 @@ cdef class TextureLoader:
 
     cdef public GLfloat max_anisotropy
 
+    # Render-to-texture textures that were freed, kept to be drawn into again
+    # instead of being deleted, as creating and deleting render targets is
+    # expensive on some drivers. Maps a (width, height, max_level) key to a
+    # list of (number, size, cleanup_count) entries, where size is the number
+    # of bytes counted in total_texture_size, and cleanup_count is the value
+    # of cleanup_count when the texture was pooled. Pooled textures stay in
+    # allocated.
+    cdef readonly dict rtt_pool
+
+    # Render-to-texture textures freed since the last cleanup, as
+    # (number, key, size) tuples. Cleanup pools them, or deletes them.
+    cdef readonly list rtt_free_list
+
+    # The bytes of storage the textures in rtt_pool use, at their size in
+    # drawable pixels. This limits the pool, while total_texture_size counts
+    # textures at their size in virtual pixels.
+    cdef readonly object rtt_pool_bytes
+
+    # True if a cleanup asked to flush the pool while no OpenGL context was
+    # current, so the next cleanup with one does.
+    cdef bint rtt_flush_pending
+
+    # The number of times cleanup has run, used to expire pooled textures.
+    cdef readonly unsigned long long cleanup_count
+
+    cdef GLuint take_pooled_texture(self, object key)
+
+    cdef void delete_texture(self, GLuint number)
+
 
 cdef class GLTexture(GL2Model):
 
@@ -72,6 +101,10 @@ cdef class GLTexture(GL2Model):
     # If we are doing in-place loading, this is the data that's used for
     # that.
     cdef Surface surface
+
+    # The TextureLoader.rtt_pool key this texture returns to when it's freed,
+    # or None if it's deleted instead.
+    cdef public object rtt_pool_key
 
     # The texture loader associated with this texture.
     cdef TextureLoader loader
@@ -109,6 +142,14 @@ cdef class GLTexture(GL2Model):
     cdef public GLint min_filter
     cdef public GLint default_mag_filter
     cdef public GLint default_min_filter
+
+    cdef bint can_render_directly(self, int width, int height, GLuint depth)
+
+    cdef void bind_render_target(self, GLuint texture, bint direct, GLuint depth)
+
+    cdef void finish_render_target(self, GLuint texture, bint direct)
+
+    cdef void load_surface_texture(self, bint premultiply)
 
     cdef bint has_mipmaps(self)
 
