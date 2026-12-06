@@ -23,6 +23,7 @@ from .surface cimport *
 from .rect cimport to_sdl_rect
 
 from libc.stdlib cimport calloc, free
+from libc.stdint cimport uintptr_t
 from .error import error
 
 cdef extern from "SDL3/SDL_main.h":
@@ -557,7 +558,7 @@ cdef class Window:
         """
 
         import ctypes
-        return ctypes.c_void_p(<unsigned long> self.window)
+        return ctypes.c_void_p(<uintptr_t> self.window)
 
     def get_position(self):
         cdef int x, y
