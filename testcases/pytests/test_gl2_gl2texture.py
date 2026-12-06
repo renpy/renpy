@@ -23,7 +23,7 @@ import pytest
 
 import renpy
 from renpy.gl2.gl2draw import GL2Draw
-from renpy.gl2.gl2texture import Texture, TextureLoader
+from renpy.gl2.gl2texture import Texture, TextureLoader, rtt_storage_bytes
 
 
 @pytest.fixture
@@ -124,3 +124,45 @@ def test_reset_dequeues_textures(loader, reset):
 
     assert loader.ready_one_texture() is False
     assert not texture.loaded
+
+
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [
+        pytest.param((4, 4, 0), 4 * 4 * 4, id="no-mipmaps"),
+        pytest.param((4, 4, 1), (16 + 4) * 4, id="one-level"),
+        pytest.param((4, 4, 1000), (16 + 4 + 1) * 4, id="full-chain"),
+        pytest.param((8, 2, 1000), (16 + 4 + 2 + 1) * 4, id="elongated"),
+        pytest.param((1, 1, 1000), 4, id="one-pixel"),
+    ],
+)
+def test_rtt_storage_bytes_counts_each_allocated_level(key, expected):
+    """
+    The render-to-texture pool is capped by the storage its textures use, so each mipmap level counts at its real
+    size. An elongated texture keeps halving its longer side after the shorter one reaches 1, which a flat
+    multiplier would undercount.
+    """
+
+    assert rtt_storage_bytes(key) == expected
+
+
+def test_freed_render_target_waits_for_pool(loader):
+    """
+    A freed render-to-texture texture is kept for reuse rather than queued for deletion, so it stays allocated until
+    cleanup pools or deletes it. With no context current, cleanup keeps it. A replaced context forgets it, as the
+    old context's textures are gone and the number may be reused.
+    """
+
+    texture = make_loaded_texture(loader, 7)
+    texture.rtt_pool_key = (10, 10, 0)
+    del texture
+
+    loader.cleanup()
+
+    assert loader.free_list == []
+    assert loader.rtt_free_list == [(7, (10, 10, 0), 10 * 10 * 4)]
+    assert loader.allocated == {7}
+
+    loader.new_context()
+
+    assert loader.rtt_free_list == []

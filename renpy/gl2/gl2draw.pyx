@@ -1947,13 +1947,14 @@ cdef class GL2Draw:
 
     def kill_textures(self):
         """
-        Called when the caches holding textures have been emptied. Deletes the textures that were freed, and drops
-        the textures queued to load ahead of time, which load when they're drawn instead.
+        Called when the caches holding textures have been emptied. Deletes the textures that were freed, including
+        the pool of render-to-texture textures kept for reuse, and drops the textures queued to load ahead of time,
+        which load when they're drawn instead.
         """
 
         if self.texture_loader is not None:
             self.texture_loader.dequeue_textures()
-            self.texture_loader.cleanup()
+            self.texture_loader.cleanup(flush=True)
 
     def event_peek_sleep(self):
         pass
