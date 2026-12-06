@@ -634,7 +634,9 @@ cdef class GLTexture(GL2Model):
         transform = Matrix.ctexture_projection(cw, ch)
 
         cdef GLuint previous_fbo = draw.current_fbo
-        cdef GLuint depth = draw.depth_renderbuffer
+        # A depth buffer is attached only if `what` enables the depth test, so other renders can be drawn into the
+        # texture directly where the driver can't attach depth beside it.
+        cdef GLuint depth = draw.depth_renderbuffer if renpy.gl2.gl2draw.render_uses_depth(what) else 0
         cdef bint direct = self.can_render_directly(tw, th, depth)
 
         # Reuse a freed texture of the same size and mipmap levels, as drawing into a new texture can cost more
@@ -816,8 +818,9 @@ cdef class GLTexture(GL2Model):
         fbo and copied.
 
         Small textures are copied, as switching attachments costs more than
-        copying them. Textures that need depth are copied where the driver
-        can't attach depth beside a smaller texture (GLES 2 and WebGL).
+        copying them. Textures drawn with depth, which only renders that enable
+        the depth test need, are copied where the driver can't attach depth
+        beside a smaller texture (GLES 2 and WebGL).
         """
 
         cdef GL2Draw draw = self.loader.draw

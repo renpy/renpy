@@ -1457,6 +1457,8 @@ cdef class GL2Draw:
              children are drawn at, so a perspective projection can find how far a mesh is from the camera, but
              clipping and other effects of drawing are ignored.
 
+        Each Render walked is marked loaded, and its uses_depth field set to whether drawing it enables the depth
+        test, as compute_render_depth decides.
         """
 
         if isinstance(what, pygame.Surface):
@@ -1514,6 +1516,7 @@ cdef class GL2Draw:
         if r.mesh:
 
             if (r.mesh is True) and (not r.children):
+                r.uses_depth = compute_render_depth(r)
                 return
 
             oversample = self.estimate_mesh_scale(r, reverse)
@@ -1583,6 +1586,9 @@ cdef class GL2Draw:
                 if isinstance(v, Render):
                     self.load_all_textures(v, reverse)
                     self.render_to_texture(v, properties=r.properties, oversample=None)
+
+        # The children are loaded, and cached_model is set if r draws one, so this reads the stored flags.
+        r.uses_depth = compute_render_depth(r)
 
     def estimate_mesh_scale(self, Render r, Matrix reverse):
         """
@@ -2395,6 +2401,46 @@ cdef class GL2DrawingContext:
 
 # The root of allocated linked list of GL2DrawingContexts.
 root_context = GL2DrawingContext()
+
+
+cdef bint compute_render_depth(Render r):
+    """
+    Returns true if drawing `r` enables the depth test. This must follow GL2DrawingContext.draw_one, which enables it
+    for a Render with the depth property, and draws the children of a Render only if it has no cached_model. (The
+    children of a Render with a model were drawn into its textures, and drawing a model never enables depth.)
+    """
+
+    if r.properties and r.properties.get("depth", False):
+        return True
+
+    if r.cached_model is not None:
+        return False
+
+    for c in r.children:
+        if render_uses_depth(c[0]):
+            return True
+
+    return False
+
+
+def render_uses_depth(what):
+    """
+    Returns true if drawing `what` enables the depth test, so a texture it's rendered into needs a depth buffer.
+
+    A Render walked by GL2Draw.load_all_textures uses the flag stored then. One that wasn't, like a Render passed to
+    Render.render_to_texture or the wrapper that crops a texture, is walked now, without storing the result. Surfaces,
+    models, and textures never enable depth.
+    """
+
+    if not isinstance(what, Render):
+        return False
+
+    cdef Render r = what
+
+    if r.loaded:
+        return r.uses_depth
+
+    return compute_render_depth(r)
 
 
 def draw_render(what, int drawable_width, int drawable_height, Matrix projection, GLStateCache state_cache, invert_front_face: bool = False):

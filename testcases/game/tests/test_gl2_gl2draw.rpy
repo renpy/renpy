@@ -64,8 +64,9 @@ init python:
 
 define test_gl2draw__held = test_gl2draw__HeldTexture()
 
-# The color the mesh is drawn in.
-default test_gl2draw__mesh_color = "#c008"
+# The color the mesh is drawn in. It's translucent, and its channels are 0 or 255, so premultiplying its alpha when it's
+# drawn into a texture is exact. Otherwise rounding there could differ by a level from drawing it without a texture.
+default test_gl2draw__mesh_color = "#f008"
 
 # The size of the mesh. Meshes larger than 128x128 are drawn into their textures directly where the driver allows
 # it, while smaller ones are drawn elsewhere and copied into their textures.
@@ -99,6 +100,16 @@ screen test_gl2draw__mesh_screen(mesh=True):
     fixed xysize test_gl2draw__mesh_size align (0.5, 0.5) at test_gl2draw__mesh_transform(mesh):
         add test_gl2draw__redrawn
 
+# A red solid, then a green one drawn behind it. With the depth test, the red one is in front, and without it, the
+# green one covers it. The projections keep z, so this needs no perspective. They fill the mesh, as filtering would
+# blur edges inside it. With `mesh` false, this is drawn without rendering to a texture, for comparison. The mesh is
+# larger than 128x128, so it's drawn into its texture directly where the driver allows it.
+screen test_gl2draw__depth_screen(mesh=True, depth=True):
+    fixed xysize (256, 192) align (0.5, 0.5) at test_gl2draw__mesh_transform(mesh):
+        fixed at Transform(gl_depth=depth):
+            add Solid("#f00") at Transform(matrixtransform=OffsetMatrix(0, 0, -0.5))
+            add Solid("#0f0") at Transform(matrixtransform=OffsetMatrix(0, 0, 0.5))
+
 label test_gl2draw__scene:
     scene expression Solid("#336")
     show expression Text("GL context {b}recovery{/b}", size=60, color="#fc0") as test_gl2draw__text:
@@ -129,7 +140,7 @@ label test_gl2draw__held_scene:
 
 
 label test_gl2draw__mesh_scene:
-    $ test_gl2draw__mesh_color = "#c008"
+    $ test_gl2draw__mesh_color = "#f008"
 
     scene expression Solid("#336")
 
@@ -286,9 +297,9 @@ testsuite gl2draw:
         click
         pause 0.3
 
-        $ test_gl2draw__mesh_color = "#0c08"
+        $ test_gl2draw__mesh_color = "#0f08"
         pause 0.2
-        $ test_gl2draw__mesh_color = "#c008"
+        $ test_gl2draw__mesh_color = "#f008"
         pause 0.2
 
         assert eval test_gl2draw__pooled_numbers()
@@ -335,3 +346,26 @@ testsuite gl2draw:
         $ test_gl2draw__flush = test_gl2draw__kill_textures()
         assert eval test_gl2draw__flush[0]
         assert eval test_gl2draw__flush[1:] == (set(), 0, set())
+
+    testcase depth_mesh_draws_correctly:
+        description "A mesh whose child uses the depth test looks the same as when it's drawn without a texture"
+        # Render-to-texture attaches a depth buffer only for renders that enable the depth test. If this one didn't
+        # get one, the solid drawn behind would cover the one in front.
+
+        run Start("test_gl2draw__scene")
+        pause 0.3
+
+        run Show("test_gl2draw__depth_screen", mesh=False, depth=False)
+        pause 0.2
+        $ test_gl2draw__no_depth = renpy.exports.screenshot_to_bytes(None)
+
+        run Show("test_gl2draw__depth_screen", mesh=False)
+        pause 0.2
+        $ test_gl2draw__depth = renpy.exports.screenshot_to_bytes(None)
+
+        # Guards against a scene that looks the same without the depth test, which couldn't catch a missing buffer.
+        assert eval test_gl2draw__depth != test_gl2draw__no_depth
+
+        run Show("test_gl2draw__depth_screen")
+        pause 0.2
+        assert eval renpy.exports.screenshot_to_bytes(None) == test_gl2draw__depth

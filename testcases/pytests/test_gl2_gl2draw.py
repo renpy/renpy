@@ -532,3 +532,136 @@ def test_render_used_as_child_and_uniform_shares_texture(mocker, texture_draw):
 
     assert model.get_texture(0).render_oversample == 2.0
     assert model.uniforms["u_other"] is model.get_texture(0)
+
+
+# ================================
+# == Which renders enable depth ==
+# ================================
+
+
+def depth_render():
+    """Returns a render with the depth property, which enables the depth test while it's drawn."""
+
+    rv = Render(100, 50)
+    rv.add_property("depth", True)
+    return rv
+
+
+def parent_of(*children):
+    """Returns a plain render with `children` blitted into it."""
+
+    rv = Render(100, 50)
+
+    for child in children:
+        rv.blit(child, (0, 0))
+
+    return rv
+
+
+def mesh_of(child, depth=False):
+    """Returns a mesh render whose child is `child`, with the depth property if `depth` is true."""
+
+    rv = parent_of(child)
+    rv.mesh = True
+
+    if depth:
+        rv.add_property("depth", True)
+
+    return rv
+
+
+def uniform_of(child):
+    """Returns a plain render that passes `child` as a uniform, without drawing it as a child."""
+
+    rv = Render(100, 50)
+    rv.add_uniform("u_child", child)
+    return rv
+
+
+DEPTH_TREES = [
+    pytest.param(lambda: Render(100, 50), False, id="plain"),
+    pytest.param(depth_render, True, id="depth-property"),
+    pytest.param(lambda: parent_of(Render(100, 50), depth_render()), True, id="parent-of-depth"),
+    pytest.param(lambda: parent_of(parent_of(depth_render())), True, id="grandparent-of-depth"),
+    pytest.param(lambda: mesh_of(Render(100, 50), depth=True), True, id="mesh-with-depth"),
+    pytest.param(lambda: uniform_of(depth_render()), False, id="depth-only-as-uniform"),
+]
+
+
+@pytest.mark.parametrize(
+    "make_tree, expected",
+    [
+        *DEPTH_TREES,
+        pytest.param(lambda: mesh_of(depth_render()), False, id="mesh-of-depth"),
+    ],
+)
+def test_load_all_textures_records_whether_render_enables_depth(texture_draw, make_tree, expected):
+    """
+    After its textures are loaded, a render knows whether drawing it enables the depth test, so a texture it's
+    rendered into gets a depth buffer only when it needs one.
+
+    A child of a mesh, or a render passed as a uniform, is drawn into a texture of its own, so its depth doesn't
+    count. A render with the depth property enables it even if it's a mesh.
+    """
+
+    tree = make_tree()
+
+    texture_draw.load_all_textures(tree, MatrixStack([1, 0, 0, 1]))
+
+    assert renpy.gl2.gl2draw.render_uses_depth(tree) is expected
+
+
+@pytest.mark.parametrize(
+    "make_tree, expected",
+    [
+        *DEPTH_TREES,
+        pytest.param(lambda: mesh_of(depth_render()), True, id="unloaded-mesh-of-depth"),
+    ],
+)
+def test_render_uses_depth_walks_unloaded_render(make_tree, expected):
+    """
+    A render that load_all_textures hasn't walked, like one passed to Render.render_to_texture, is walked on demand.
+
+    An unloaded mesh has no model yet, so it's drawn as a plain render and its children's depth counts. Walking
+    must not mark the render loaded, or load_all_textures would later skip creating its model.
+    """
+
+    tree = make_tree()
+
+    assert renpy.gl2.gl2draw.render_uses_depth(tree) is expected
+    assert not tree.loaded
+
+
+def test_render_uses_depth_reads_loaded_render_inside_wrapper(texture_draw):
+    """
+    An unloaded wrapper around a loaded render, like the one made to crop a texture, takes the loaded render's
+    stored flag. A loaded mesh doesn't count its child's depth, though an unloaded one would.
+    """
+
+    mesh = mesh_of(depth_render())
+    texture_draw.load_all_textures(mesh, MatrixStack([1, 0, 0, 1]))
+
+    assert renpy.gl2.gl2draw.render_uses_depth(parent_of(mesh)) is False
+
+
+@pytest.mark.parametrize("value", [False, None, 0])
+def test_render_uses_depth_ignores_false_depth_property(value):
+    """A depth property that is set but false doesn't enable the depth test, as when drawing."""
+
+    render = Render(100, 50)
+    render.add_property("depth", value)
+
+    assert renpy.gl2.gl2draw.render_uses_depth(render) is False
+
+
+@pytest.mark.parametrize(
+    "what",
+    [
+        pytest.param(lambda: GL2Model((10, 10), None, ("renpy.texture",), None), id="model"),
+        pytest.param(lambda: renpy.pygame.Surface((10, 10)), id="surface"),
+    ],
+)
+def test_render_uses_depth_is_false_for_non_renders(what):
+    """Models and surfaces never enable the depth test, so they never need a depth buffer."""
+
+    assert renpy.gl2.gl2draw.render_uses_depth(what()) is False

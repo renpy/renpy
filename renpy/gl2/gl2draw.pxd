@@ -96,7 +96,8 @@ cdef class GL2Draw:
     # True if texture_fbo is complete with depth_renderbuffer attached beside a
     # smaller texture. False if there is no depth renderbuffer or texture_fbo,
     # and on GLES 2 and WebGL, which require attachments of the same size, so
-    # render-to-texture with depth uses the copy path there.
+    # render-to-texture of renders that enable the depth test uses the copy
+    # path there.
     cdef bint texture_fbo_depth_ok
 
     # The color texture object used for pixel tests (1x1).

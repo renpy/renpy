@@ -105,6 +105,11 @@ cdef class Render:
     # True if the texture has been loaded.
     cdef public bint loaded
 
+    # True if drawing this Render enables the depth test. Set by
+    # GL2Draw.load_all_textures along with loaded, and meaningless while
+    # loaded is false.
+    cdef public bint uses_depth
+
     # A flag that's used to enable debugging on a per-render basis.
     cdef public bint debug
 
