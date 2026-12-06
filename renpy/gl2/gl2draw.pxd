@@ -86,11 +86,18 @@ cdef class GL2Draw:
     # The framebuffer object used for offscreen rendering.
     cdef public GLuint fbo
 
-    # Zero when the driver requires the renderbuffer copy path.
+    # The framebuffer textures are attached to, so they can be drawn into directly
+    # instead of copied from fbo. Zero when the driver requires the copy path.
     cdef GLuint texture_fbo
 
-    # Depth attachment currently bound to texture_fbo.
+    # The depth renderbuffer currently attached to texture_fbo, or zero for none.
     cdef GLuint texture_fbo_depth
+
+    # True if texture_fbo is complete with depth_renderbuffer attached beside a
+    # smaller texture. False if there is no depth renderbuffer or texture_fbo,
+    # and on GLES 2 and WebGL, which require attachments of the same size, so
+    # render-to-texture with depth uses the copy path there.
+    cdef bint texture_fbo_depth_ok
 
     # The color texture object used for pixel tests (1x1).
     cdef public GLuint color_renderbuffer_1px

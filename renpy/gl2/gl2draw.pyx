@@ -1198,9 +1198,15 @@ cdef class GL2Draw:
                 GL_RENDERBUFFER,
                 self.depth_renderbuffer_1px)
 
-        # Probe once per framebuffer setup. Some drivers require color and depth
-        # attachments of the same size, so keep the renderbuffer copy path for them.
+        # Probe whether textures can be drawn into directly, once per framebuffer setup.
+        #
+        # The probe texture is smaller than the full-size depth renderbuffer, as real targets are. GL 3 and
+        # GLES 3 accept attachments of different sizes, but GLES 2, WebGL 1, and WebGL 2 report
+        # GL_FRAMEBUFFER_INCOMPLETE_DIMENSIONS. So probe without depth, which is enough for surface loads, then
+        # with depth, which mesh render-to-texture needs, and copy from draw.fbo where either fails.
         cdef GLuint probe_texture, previous_texture
+        cdef GLenum status
+        cdef GLenum depth_status = GL_FRAMEBUFFER_COMPLETE
 
         glGetIntegerv(GL_TEXTURE_BINDING_2D, <GLint *> &previous_texture)
         glGenTextures(1, &probe_texture)
@@ -1212,13 +1218,18 @@ cdef class GL2Draw:
 
         self.change_fbo(self.texture_fbo)
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, probe_texture, 0)
-        self.texture_fbo_depth = self.depth_renderbuffer
+        self.texture_fbo_depth = 0
+        self.texture_fbo_depth_ok = False
 
-        if self.texture_fbo_depth:
-            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, self.texture_fbo_depth)
+        status = glCheckFramebufferStatus(GL_FRAMEBUFFER)
 
-        cdef GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER)
+        if status == GL_FRAMEBUFFER_COMPLETE and self.depth_renderbuffer:
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, self.depth_renderbuffer)
+            depth_status = glCheckFramebufferStatus(GL_FRAMEBUFFER)
+            self.texture_fbo_depth_ok = (depth_status == GL_FRAMEBUFFER_COMPLETE)
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0)
 
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0)
         glDeleteTextures(1, &probe_texture)
         glBindTexture(GL_TEXTURE_2D, previous_texture)
 
@@ -1226,7 +1237,18 @@ cdef class GL2Draw:
             glDeleteFramebuffers(1, &self.texture_fbo)
             self.texture_fbo = 0
 
-            renpy.display.log.write("Using framebuffer copies for render-to-texture (status 0x%x).", status)
+            renpy.display.log.write("Render-to-texture: copying from a renderbuffer (status 0x%x).", status)
+
+        elif not self.depth_renderbuffer:
+            renpy.display.log.write("Render-to-texture: drawing into textures directly (no depth buffer).")
+
+        elif self.texture_fbo_depth_ok:
+            renpy.display.log.write("Render-to-texture: drawing into textures directly, with depth.")
+
+        else:
+            renpy.display.log.write(
+                "Render-to-texture: drawing into textures directly without depth; "
+                "copying for render-to-texture with depth (status 0x%x).", depth_status)
 
         glBindRenderbuffer(GL_RENDERBUFFER, default_renderbuffer)
         self.change_fbo(self.default_fbo)
@@ -1238,6 +1260,8 @@ cdef class GL2Draw:
 
         glDeleteFramebuffers(1, &self.texture_fbo)
         self.texture_fbo = 0
+        self.texture_fbo_depth = 0
+        self.texture_fbo_depth_ok = False
 
         # Full-size fbo.
         glDeleteFramebuffers(1, &self.fbo)

@@ -110,9 +110,11 @@ cdef class GLTexture(GL2Model):
     cdef public GLint default_mag_filter
     cdef public GLint default_min_filter
 
-    cdef object allocate_render_target(self, GLuint texture, int width, int height, object properties, GLuint depth)
+    cdef bint can_render_directly(self, int width, int height, GLuint depth)
 
-    cdef void finish_render_target(self, GLuint texture)
+    cdef void bind_render_target(self, GLuint texture, bint direct, GLuint depth)
+
+    cdef void finish_render_target(self, GLuint texture, bint direct)
 
     cdef void load_surface_texture(self, bint premultiply)
 

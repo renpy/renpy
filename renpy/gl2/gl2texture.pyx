@@ -512,28 +512,29 @@ cdef class GLTexture(GL2Model):
         transform = Matrix.ctexture_projection(cw, ch)
 
         cdef GLuint previous_fbo = draw.current_fbo
+        cdef GLuint depth = draw.depth_renderbuffer
+        cdef bint direct = self.can_render_directly(tw, th, depth)
+
         texture_size = 0
         glGenTextures(1, &premultiplied)
 
         try:
-            texture_size = self.allocate_render_target(premultiplied, tw, th, properties, draw.depth_renderbuffer)
+            texture_size = self.allocate_texture(premultiplied, tw, th, properties, direct)
+            self.bind_render_target(premultiplied, direct, depth)
 
             # Set up the viewport.
             glViewport(0, 0, tw, th)
 
+            # Clear the target.
             glClearColor(0.0, 0.0, 0.0, 0.0)
-
-            if draw.current_fbo == draw.texture_fbo:
-                glClear(GL_COLOR_BUFFER_BIT)
-            else:
-                clear_color_buffer(0, 0, tw, th)
+            clear_color_buffer(0, 0, tw, th)
 
             # Set up the default modes.
             glEnable(GL_BLEND)
 
             renpy.gl2.gl2draw.draw_render(what, tw, th, transform, draw.state_cache, invert_front_face=True)
 
-            self.finish_render_target(premultiplied)
+            self.finish_render_target(premultiplied, direct)
 
             self.mipmap_texture(premultiplied, tw, th, properties)
 
@@ -552,12 +553,35 @@ cdef class GLTexture(GL2Model):
         return "<GLTexture {}x{} {}>".format(self.width, self.height, self.number)
 
     def load_gltexture(GLTexture self):
+        """
+        Loads this texture. When it's loaded, number and generation are set,
+        and the texture is ready to use.
+        """
+
         self.load_surface_texture(True)
 
     def load_gltexture_premultiplied(GLTexture self):
+        """
+        Loads this texture. When it's loaded, number and generation are set,
+        and the texture is ready to use.
+        """
+
         self.load_surface_texture(False)
 
     cdef void load_surface_texture(self, bint premultiply):
+        """
+        Uploads the surface given to from_surface, and frees it.
+
+        If `premultiply` is true, the surface's pixels are uploaded to a
+        temporary texture, and drawn into this texture to premultiply their
+        alpha. Large textures are drawn into directly, smaller ones are drawn
+        into fbo and copied, as can_render_directly decides. Otherwise, the
+        surface is already premultiplied, and is uploaded into this texture.
+
+        If uploading fails, the texture and its size accounting are released,
+        the previous framebuffer is restored, and the exception propagates.
+        """
+
         if self.loaded:
             return
 
@@ -569,6 +593,7 @@ cdef class GLTexture(GL2Model):
         cdef void *pixels = s.pixels
         cdef GLuint source = 0
         cdef GLStateCache sc = draw.state_cache
+        cdef bint direct = False
 
         texture_size = 0
         glGenTextures(1, &texture)
@@ -578,7 +603,13 @@ cdef class GLTexture(GL2Model):
 
             # Empty surfaces have no pixels to upload and cannot be attached to an FBO.
             if premultiply and s.w and s.h:
-                texture_size = self.allocate_render_target(texture, self.width, self.height, self.properties, 0)
+
+                # Premultiplying draws without depth, so this can draw into the texture directly even where
+                # render-to-texture with depth has to copy.
+                direct = self.can_render_directly(self.width, self.height, 0)
+
+                texture_size = self.allocate_texture(texture, self.width, self.height, self.properties, direct)
+                self.bind_render_target(texture, direct, 0)
 
                 glGenTextures(1, &source)
                 glBindTexture(GL_TEXTURE_2D, source)
@@ -591,7 +622,17 @@ cdef class GLTexture(GL2Model):
                 texture_size = self.allocate_texture(texture, self.width, self.height, self.properties, not (s.w and s.h))
 
             if s.w and s.h:
-                if not renpy.emscripten and not draw.angle: # ANGLE and Emscripten require the client-memory path.
+
+                # Use a pixel buffer to create a texture.
+                # Why use a Pixel Buffer? Apart from potentially being faster, this
+                # works around a bug in Samsung android devices running Android 11,
+                # where glTexImage2D doesn't seem to work when the pixels are not
+                # aligned.
+
+                # But it doesn't seem to work with ANGLE or emscripten, so we avoid using PBOs when
+                # angle is in use.
+
+                if not renpy.emscripten and not draw.angle:
                     glGenBuffers(1, &pixel_buffer)
                     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pixel_buffer)
                     glBufferData(GL_PIXEL_UNPACK_BUFFER, s.h * s.pitch, pixels, GL_STREAM_DRAW)
@@ -613,7 +654,7 @@ cdef class GLTexture(GL2Model):
                 sc.set_blend(GL_FUNC_ADD, GL_FUNC_ADD, GL_SRC_ALPHA, GL_ZERO, GL_ONE, GL_ZERO)
 
                 self.loader.ftl_program.draw_ftl(sc, source, mesh)
-                self.finish_render_target(texture)
+                self.finish_render_target(texture, direct)
 
             self.mipmap_texture(texture, self.width, self.height, self.properties)
             self.set_number(texture)
@@ -630,12 +671,42 @@ cdef class GLTexture(GL2Model):
 
                 draw.change_fbo(previous_fbo)
 
-    cdef object allocate_render_target(self, GLuint texture, int width, int height, object properties, GLuint depth):
+    cdef bint can_render_directly(self, int width, int height, GLuint depth):
+        """
+        Returns true if a `width` x `height` texture should be attached to
+        texture_fbo and drawn into directly, with the `depth` renderbuffer (or
+        none, if zero) attached beside it. Otherwise, it should be drawn into
+        fbo and copied.
+
+        Small textures are copied, as switching attachments costs more than
+        copying them. Textures that need depth are copied where the driver
+        can't attach depth beside a smaller texture (GLES 2 and WebGL).
+        """
+
         cdef GL2Draw draw = self.loader.draw
 
-        cdef bint direct = draw.texture_fbo and <size_t> width * height > RTT_COPY_THRESHOLD_PIXELS
+        if not draw.texture_fbo:
+            return False
 
-        texture_size = self.allocate_texture(texture, width, height, properties, direct)
+        if <size_t> width * height <= RTT_COPY_THRESHOLD_PIXELS:
+            return False
+
+        if depth and not draw.texture_fbo_depth_ok:
+            return False
+
+        return True
+
+    cdef void bind_render_target(self, GLuint texture, bint direct, GLuint depth):
+        """
+        Makes the framebuffer that draws into `texture` current. `texture` must
+        already be allocated, with level zero defined if `direct` is true.
+
+        If `direct` is true, `texture` is attached to texture_fbo, with the
+        `depth` renderbuffer (or none, if zero) beside it. Otherwise, fbo is
+        made current, and finish_render_target copies from it.
+        """
+
+        cdef GL2Draw draw = self.loader.draw
 
         if direct:
             draw.change_fbo(draw.texture_fbo)
@@ -647,12 +718,18 @@ cdef class GLTexture(GL2Model):
         else:
             draw.change_fbo(draw.fbo)
 
-        return texture_size
+    cdef void finish_render_target(self, GLuint texture, bint direct):
+        """
+        Finishes drawing into `texture`, after bind_render_target and drawing.
+        `direct` must be the value given to bind_render_target.
 
-    cdef void finish_render_target(self, GLuint texture):
-        cdef GL2Draw draw = self.loader.draw
+        If `direct` is true, this detaches `texture` from texture_fbo, so its
+        mipmaps can be generated. Otherwise, this copies the drawn pixels from
+        fbo into level zero of `texture`. Either way, texture_fbo is left with
+        no texture attached.
+        """
 
-        if draw.current_fbo == draw.texture_fbo: # Detach level zero before generating mipmaps.
+        if direct:
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0)
         else:
             glBindTexture(GL_TEXTURE_2D, texture)
@@ -661,8 +738,13 @@ cdef class GLTexture(GL2Model):
     def allocate_texture(GLTexture self, GLuint tex, int tw, int th, properties={}, bint allocate_base=True):
         """
         Allocates the VRAM required to store `tex`, which is a `tw` x `th`
-        texture, including all mipmap levels. A copy or surface upload defines
-        level zero itself, so `allocate_base` can be False for a single-level texture.
+        texture, including all mipmap levels, and leaves `tex` bound. Adds the
+        texture's size to the loader's total, and returns that size, so a
+        caller that fails can subtract it again.
+
+        If `allocate_base` is false and the texture has no mipmaps, level zero
+        is left undefined, for a caller that defines it with a copy or upload.
+        A texture that will be attached to a framebuffer needs `allocate_base`.
         """
 
         # It's not 100% clear why we need this function, but it does seem to
