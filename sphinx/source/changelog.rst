@@ -27,6 +27,9 @@ A screen that rapidly restarts interactions no longer starves the interface from
 The ``scope`` property of the screen language :ref:`text <sl-text>` and :ref:`textbutton <sl-textbutton>` statements
 supplies additional variables for interpolation, instead of being ignored.
 
+On 64-bit Windows, :func:`renpy.get_sdl_window_pointer` returns the full window pointer, instead of one truncated to
+32 bits that could crash when passed to SDL.
+
 Idle CPU usage no longer grows each time the game is reloaded, the language changes, or
 :func:`gui.rebuild` is called. Each of these left an extra text-to-speech backend running.
 
