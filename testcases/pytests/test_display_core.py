@@ -21,8 +21,8 @@
 
 """
 Tests for renpy/display/core.py: the cooperative tasks the Interface runs while idle, how it removes the
-presplash after drawing the first frame, how the window geometry is held back until it is stable, and how long the
-mobile reload save is kept after the app returns to the foreground.
+presplash after drawing the first frame, how the window geometry is held back until it is stable, how long the
+mobile reload save is kept after the app returns to the foreground, and when queued mouse motion holds back a redraw.
 """
 
 from types import SimpleNamespace
@@ -371,3 +371,65 @@ def test_new_display_reset_restarts_frame_count(resumed) -> None:
         resumed.interface.check_mobile_unlink()
 
     resumed.unlink.assert_called_once_with("_reload-1")
+
+
+################################################################################
+# Interface.motion_blocks_redraw: handling one mouse motion before each frame
+################################################################################
+
+
+@pytest.fixture
+def motion_queue():
+    """
+    Provides an empty event queue, with SDL's event subsystem initialized so events can be pushed onto it, and empties
+    it afterwards.
+    """
+
+    pygame = core.pygame
+    pygame.event.init()
+    pygame.event.get()
+
+    yield pygame
+
+    pygame.event.get()
+
+
+@pytest.mark.parametrize(
+    "queued, taken_since_draw, blocks",
+    [
+        pytest.param(["motion"], False, True, id="motion-queued-none-taken"),
+        pytest.param(["user", "motion"], False, True, id="motion-behind-other-event"),
+        pytest.param(["motion"], True, False, id="motion-queued-one-taken"),
+        pytest.param(["user"], False, False, id="no-motion-queued"),
+        pytest.param([], False, False, id="empty-queue"),
+        pytest.param(["pushed-motion"], False, True, id="motion-pushed-back-by-peek"),
+        pytest.param(["pushed-motion"], True, False, id="motion-pushed-back-one-taken"),
+        pytest.param(["pushed-user"], False, False, id="other-event-pushed-back"),
+    ],
+)
+def test_motion_blocks_redraw(motion_queue, queued: list[str], taken_since_draw: bool, blocks: bool) -> None:
+    """
+    Queued mouse motion is handled before the next frame is drawn, so the mouse cursor and hover state are drawn where
+    the mouse is (GH-7586). Only one motion event is waited for per frame: once one has been taken from the queue
+    since the last frame, newer motion doesn't hold the frame back, so a high polling rate mouse can't keep the screen
+    from being redrawn. The real event queue is used so that motion is found the way the interaction loop sees it.
+    "pushed-" events are taken from the queue by Interface.event_peek, which holds them until they are delivered,
+    as it does when checking for AltGr or when an input peeks at the next event.
+    """
+
+    pygame = motion_queue
+
+    for kind in queued:
+        if kind.endswith("motion"):
+            pygame.event._push_mousemotion_event(10.0, 20.0, 1.0, 1.0)
+        else:
+            pygame.event._push_user_event(pygame.USEREVENT)
+
+    interface = Interface.__new__(Interface)
+    interface.pushed_event = None
+    interface.motion_since_draw = taken_since_draw
+
+    if queued and queued[0].startswith("pushed-"):
+        interface.event_peek(sleep=False)
+
+    assert interface.motion_blocks_redraw() is blocks

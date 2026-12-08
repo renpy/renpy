@@ -9,20 +9,13 @@ Changelog (Ren'Py 7.x-)
 8.6.3
 =====
 
-Translations
-------------
-
-The Question has been translated into Arabic with an RTL layout.
-
-.. _renpy-8.6.3:
-
-8.6.3
-=====
-
 Fixes
 -----
 
 A screen that rapidly restarts interactions no longer starves the interface from receiving mouse motion events.
+
+The cursor drawn by :var:`config.mouse_displayable`, and the hover state of buttons, keep up with the mouse while other
+parts of the screen are animating, instead of lagging a frame or more behind it.
 
 The ``scope`` property of the screen language :ref:`text <sl-text>` and :ref:`textbutton <sl-textbutton>` statements
 supplies additional variables for interpolation, instead of being ignored.
@@ -35,6 +28,10 @@ Idle CPU usage no longer grows each time the game is reloaded, the language chan
 
 Changing the language correctly re-applies :var:`config.tts_substitutions`.
 
+Translations
+------------
+
+The Question has been translated into Arabic with an RTL layout.
 
 .. _renpy-8.7.0:
 
