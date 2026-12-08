@@ -24,6 +24,9 @@ Fixes
 
 A screen that rapidly restarts interactions no longer starves the interface from receiving mouse motion events.
 
+The cursor drawn by :var:`config.mouse_displayable`, and the hover state of buttons, keep up with the mouse while other
+parts of the screen are animating, instead of lagging a frame or more behind it.
+
 The ``scope`` property of the screen language :ref:`text <sl-text>` and :ref:`textbutton <sl-textbutton>` statements
 supplies additional variables for interpolation, instead of being ignored.
 

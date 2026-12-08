@@ -66,7 +66,8 @@ EVENTNAME = pygame.event.register("EVENTNAME")
 MOTION_MERGE_EVENTS: tuple[int, ...] = (TIMEEVENT, PERIODIC, REDRAW)
 pygame.event.set_motion_merge_events(MOTION_MERGE_EVENTS)
 
-# All events except for TIMEEVENT and REDRAW
+# Events that keep the screen from being redrawn while they are queued: all events except for TIMEEVENT, REDRAW, and
+# MOUSEMOTION. Interface.motion_blocks_redraw decides when queued MOUSEMOTION does.
 ALL_EVENTS: set[int] = set(pygame.event.get_standard_events())
 ALL_EVENTS.discard(pygame.MOUSEMOTION)
 ALL_EVENTS.add(PERIODIC)
@@ -832,6 +833,9 @@ class Interface:
         # Mouse move. If not None, information about the current mouse
         # move.
         self.mouse_move = None
+
+        self.motion_since_draw: bool = False
+        "True once a MOUSEMOTION event has been taken from the queue since the last frame was drawn."
 
         # If in text editing mode, the current text editing event.
         self.text_editing = None
@@ -1752,6 +1756,30 @@ class Interface:
         self.last_event = ev
 
         return ev
+
+    def motion_blocks_redraw(self) -> bool:
+        """
+        Returns True if a queued MOUSEMOTION event should be handled before
+        the screen is redrawn.
+
+        Drawing a frame before queued motion is handled shows the mouse
+        cursor (from config.mouse_displayable) and hover state where the
+        mouse was, until the next frame. But with a high polling rate mouse,
+        new motion arrives faster than it can be handled, so waiting for the
+        motion queue to empty can put frames off indefinitely. So at most one
+        MOUSEMOTION event is handled before each frame: queued motion blocks
+        the redraw only until a motion event has been taken from the queue.
+        This includes motion that event_peek has taken from the queue but
+        not yet delivered.
+        """
+
+        if self.motion_since_draw:
+            return False
+
+        if self.pushed_event is not None and self.pushed_event.type == pygame.MOUSEMOTION:
+            return True
+
+        return bool(pygame.event.peek(pygame.MOUSEMOTION))
 
     def get_earliest_redraw_time(self, first_pass):
         """
@@ -3091,7 +3119,7 @@ class Interface:
 
                     # Redraw the screen.
                     if self.force_redraw or (
-                        (first_pass or not pygame.event.peek(ALL_EVENTS))
+                        (first_pass or not (pygame.event.peek(ALL_EVENTS) or self.motion_blocks_redraw()))
                         and earliest_redraw_time is None
                         and renpy.display.draw.should_redraw(needs_redraw, first_pass, can_block)
                     ):
@@ -3116,6 +3144,7 @@ class Interface:
                         presented = (not fullscreen_video) or video_frame_drawn
                         self.draw_screen(root_widget, fullscreen_video, presented)
                         did_redraw = True
+                        self.motion_since_draw = False
 
                         if presented:
                             self.check_mobile_unlink()
@@ -3313,6 +3342,10 @@ class Interface:
                     renpy.plog(1, "pre wait")
                     ev = self.event_wait()
                     renpy.plog(1, "post event wait {!r}", ev)
+
+                # Motion counts as taken even if it's skipped below, since it has left the queue.
+                if ev.type == pygame.MOUSEMOTION:
+                    self.motion_since_draw = True
 
                 self.interaction_counter = 0
                 renpy.display.focus.clear_focus_changes_since_event()
