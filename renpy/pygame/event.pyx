@@ -175,6 +175,7 @@ USEREVENT_MAX = SDL_EVENT_LAST - 2
 # and 5 instead of MOUSEWHEEL events, and buttons 4 and higher are mapped to 6
 # and higher.
 cdef bint mousewheel_buttons = 1
+cdef bint smooth_scroll_events = 0
 
 cdef unsigned int SDL_TOUCH_MOUSEID
 SDL_TOUCH_MOUSEID = <unsigned int> -1 # type: ignore
@@ -849,16 +850,14 @@ cdef list make_mousewheel_events(SDL_MouseWheelEvent *e):
     """
     Converts an SDL mouse wheel event into a list of events.
 
-    If mousewheel_buttons is false, this is a single MOUSEWHEEL event.
-
-    Otherwise, as in SDL 1, no MOUSEWHEEL event is generated. If SDL has
-    accumulated at least one whole step of vertical scrolling, the result is a
-    single press and release of button 4 (up) or 5 (down), however many steps
-    the event carries, so a fast flick doesn't scroll in a jump. Otherwise, the
-    result is empty.
+    If mousewheel_buttons is false, this is a single MOUSEWHEEL event. In
+    button mode, produce one press and release when SDL reports a whole
+    vertical step. A smooth-scrolling viewport also needs the precise
+    deltas, so attach them to the button pair or deliver a MOUSEWHEEL
+    event for input that wouldn't generate a button pair.
     """
 
-    if not mousewheel_buttons:
+    if not mousewheel_buttons or (smooth_scroll_events and e.integer_y == 0):
         return [ make_mousewheel_event(e) ]
 
     if e.integer_y == 0:
@@ -873,10 +872,17 @@ cdef list make_mousewheel_events(SDL_MouseWheelEvent *e):
     pos = (e.mouse_x, e.mouse_y)
     window = get_event_window(e.windowID)
 
-    return [
+    buttons = [
         EventType(SDL_EVENT_MOUSE_BUTTON_DOWN, which=e.which, button=btn, pos=pos, touch=touch, clicks=1, window=window),
         EventType(SDL_EVENT_MOUSE_BUTTON_UP, which=e.which, button=btn, pos=pos, touch=touch, clicks=1, window=window),
     ]
+
+    if smooth_scroll_events:
+        wheel_event = make_mousewheel_event(e)
+        for event in buttons:
+            event._smooth_scroll_event = wheel_event
+
+    return buttons
 
 cdef make_joyaxis_event(SDL_JoyAxisEvent *e):
     return EventType(e.type, joy=e.which, instance_id=e.which, axis=e.axis, value=e.value/32768.0)
@@ -1503,6 +1509,17 @@ def get_mousewheel_buttons():
     """
 
     return mousewheel_buttons
+
+def _set_smooth_scroll_events(flag):
+    """
+    Enables precise events alongside wheel buttons for the current interaction.
+    Returns the previous setting so a nested interaction can restore it.
+    """
+
+    global smooth_scroll_events
+    previous = smooth_scroll_events
+    smooth_scroll_events = flag
+    return previous
 
 def post(e):
     """
