@@ -9,16 +9,6 @@ Changelog (Ren'Py 7.x-)
 8.6.3
 =====
 
-Translations
-------------
-
-The Question has been translated into Arabic with an RTL layout.
-
-.. _renpy-8.6.3:
-
-8.6.3
-=====
-
 Fixes
 -----
 
@@ -38,6 +28,10 @@ Idle CPU usage no longer grows each time the game is reloaded, the language chan
 
 Changing the language correctly re-applies :var:`config.tts_substitutions`.
 
+Translations
+------------
+
+The Question has been translated into Arabic with an RTL layout.
 
 .. _renpy-8.6.2:
 
