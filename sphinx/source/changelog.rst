@@ -50,6 +50,14 @@ especially on mobile devices:
 * When the graphics driver supports it, Ren'Py tells the driver it can discard the contents of depth buffers once
   drawing is done, which saves memory bandwidth on mobile GPUs.
 
+Other Changes
+-------------
+
+Reading a configuration variable that doesn't exist, or setting one after init, raises an AttributeError. So
+``getattr(config, name, default)`` returns the default and ``hasattr(config, name)`` returns False, instead of
+raising an error. When the name is misspelled, the error message suggests the closest documented configuration
+variable.
+
 
 .. _renpy-8.6.2:
 

@@ -33,6 +33,46 @@ import collections
 import os
 import renpy
 
+# Names in this module that are not configuration variables (imports, plus the functions added at the end of the
+# file). They are never suggested for a misspelled config variable.
+_not_variables: set[str] = set(globals())
+
+# Configuration variables that are undocumented, and so are never suggested for a misspelled config variable. A
+# variable is undocumented if config.<name> appears nowhere in the documentation, is not used by the default GUI or
+# the bundled games and launcher, and is not widely used by games. Only undocumented variables within 8 edits of a
+# documented variable are listed, as other names are not plausible typos for a documented variable.
+# fmt: off
+_undocumented: frozenset[str] = frozenset({
+    "all_nodes_rollback", "allow_sysfonts", "allow_unfull_vpgrids", "atl_pos_only", "audio_directory",
+    "auto_clear_screenshot", "auto_voice_predict_callback", "build_styles_callbacks", "character_callback_compat",
+    "clear_lines", "commondir", "confirm_screen", "console_callback", "console_commands", "controller_repeat",
+    "debug_equality", "default_developer", "default_keymap", "default_mouse_move", "default_shader",
+    "default_sound_loop", "default_voice_sustain", "depth_size", "disable_file_pager", "disable_fullscreen_opt",
+    "dynamic_images", "early_developer", "early_script_version", "editor", "editor_transient", "equal_mono",
+    "expand_texture_bounds", "extra_savedirs", "fast_empty_window", "fast_skipping_callbacks", "fbo_size",
+    "file_page_cols", "file_page_names", "file_page_rows", "force_archives", "framerate", "frames", "ftfont_scale",
+    "game_menu", "game_menu_positions", "gl_enable", "gl_set_attributes", "gl_vsync", "has_afm", "has_cps",
+    "has_joystick", "has_skipping", "has_transitions", "hash_seen", "hyperlink_callback", "hyperlink_focus",
+    "hyperlink_sensitive", "hyperlink_styler", "idle_frame", "ignore_duplicate_labels", "image_buttons",
+    "image_labels", "inspector", "joystick", "joystick_keys", "key_aliases", "label_properties", "line_log",
+    "line_log_callbacks", "lint_ignore_replaces", "live2d_interpolate", "live2d_max_memory", "load_save_hover",
+    "load_save_idle", "load_save_slots", "locked", "log_gl_extensions", "log_to_stdout", "logdir", "main_menu",
+    "main_menu_ground", "main_menu_hotspots", "main_menu_idle", "main_menu_positions", "main_menu_selected",
+    "map_pad_event", "max_fit_size", "max_mipmap_level", "menu_actions", "merge_uniforms", "mesh_pad_compat",
+    "missing_hide", "missing_scene", "missing_show", "modal_blocks_timer", "module_version", "no_replay_seen",
+    "nointeract_callbacks", "old_names", "old_say_args", "overlay_functions", "performance_test",
+    "periodic_callback", "predict_callbacks", "predict_file_pages", "predict_screen_statements", "predict_screens",
+    "predict_start_labels", "preferences", "preload_threads", "preserve_zorder", "profile_reload",
+    "profile_screens", "profile_time", "profile_to_event", "raw_tracebacks", "recolor_sfonts", "reject_midi",
+    "relative_spacing", "reload_menu", "renderer", "save_callbacks", "scene_uses_tag_layer", "screen_cache_size",
+    "scrollbar_child_size", "scry_extend", "show_menu_enable", "skipping", "start_scene_black", "stderr_callbacks",
+    "stdout_callbacks", "sticky_positions", "sync_server", "text_layout", "text_tokenizer", "textshaders",
+    "time_format", "tl_directory", "translations", "translator", "transparent_tile", "tts_filter_tags",
+    "tts_function", "tts_queue", "tts_voice_channels", "use_cpickle", "voice_mixers", "voice_tag_callback",
+    "webaudio", "windows_icon",
+})
+# fmt: on
+
 # Can we add more config variables?
 locked = False
 
@@ -1840,3 +1880,20 @@ def post_init():
         renpy.config.raise_image_load_exceptions = renpy.config.developer
 
     renpy.display.im.thread_local.raise_image_load_exceptions = bool(renpy.config.raise_image_load_exceptions)
+
+
+def _get_suggestable_names() -> list[str]:
+    """
+    Returns the sorted names of the configuration variables that may be suggested when a game uses an unknown
+    configuration variable. This includes variables created by common scripts or the game during init, and excludes
+    private names, names in `_not_variables`, and undocumented variables in `_undocumented`.
+    """
+
+    return sorted(
+        name
+        for name in list(globals())
+        if not name.startswith("_") and name not in _not_variables and name not in _undocumented
+    )
+
+
+_not_variables |= {"init", "post_init"}

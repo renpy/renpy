@@ -89,15 +89,23 @@ class _Config(object):
         cvars = vars(_config)
 
         if name not in cvars:
-            raise Exception("config.%s is not a known configuration variable." % (name))
+            raise AttributeError(f"config.{name} is not a known configuration variable.", name=name, obj=self)
 
         return cvars[name]
+
+    def __dir__(self):
+        """
+        Lists the documented configuration variables, which error messages use to suggest a correction when an
+        unknown configuration variable is used.
+        """
+
+        return renpy.config._get_suggestable_names()
 
     def __setattr__(self, name, value):
         cvars = _config.__dict__
 
         if name not in cvars and renpy.config.locked:
-            raise Exception("config.%s is not a known configuration variable." % (name))
+            raise AttributeError(f"config.{name} is not a known configuration variable.", name=name, obj=self)
 
         if name == "script_version":
             renpy.store._set_script_version(value)  # type: ignore
