@@ -4,6 +4,31 @@ Changelog (Ren'Py 7.x-)
 
 *There is also a list of* :doc:`incompatible changes <incompatible>`
 
+.. _renpy-8.7.0:
+
+8.7.0
+=====
+
+Performance
+-----------
+
+Rendering to a texture, which Ren'Py does for meshes, many shaders, and :tpref:`mesh` transforms, is faster,
+especially on mobile devices:
+
+* Where the graphics driver allows it, Ren'Py draws directly into the texture, rather than drawing elsewhere and
+  copying the result into the texture.
+* Textures that are rendered to are reused from frame to frame, instead of being created again each frame.
+* When the graphics driver supports it, Ren'Py tells the driver it can discard the contents of depth buffers once
+  drawing is done, which saves memory bandwidth on mobile GPUs.
+
+Other Changes
+-------------
+
+Reading a configuration variable that doesn't exist, or setting one after init, raises an AttributeError. So
+``getattr(config, name, default)`` returns the default and ``hasattr(config, name)`` returns False, instead of
+raising an error. When the name is misspelled, the error message suggests the closest documented configuration
+variable.
+
 .. _renpy-8.6.3:
 
 8.6.3
@@ -32,32 +57,6 @@ Translations
 ------------
 
 The Question has been translated into Arabic with an RTL layout.
-
-.. _renpy-8.7.0:
-
-8.7.0
-=====
-
-Performance
------------
-
-Rendering to a texture, which Ren'Py does for meshes, many shaders, and :tpref:`mesh` transforms, is faster,
-especially on mobile devices:
-
-* Where the graphics driver allows it, Ren'Py draws directly into the texture, rather than drawing elsewhere and
-  copying the result into the texture.
-* Textures that are rendered to are reused from frame to frame, instead of being created again each frame.
-* When the graphics driver supports it, Ren'Py tells the driver it can discard the contents of depth buffers once
-  drawing is done, which saves memory bandwidth on mobile GPUs.
-
-Other Changes
--------------
-
-Reading a configuration variable that doesn't exist, or setting one after init, raises an AttributeError. So
-``getattr(config, name, default)`` returns the default and ``hasattr(config, name)`` returns False, instead of
-raising an error. When the name is misspelled, the error message suggests the closest documented configuration
-variable.
-
 
 .. _renpy-8.6.2:
 
