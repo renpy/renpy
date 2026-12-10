@@ -111,15 +111,26 @@ cdef object get_gl_string(GLenum name):
     return s.decode("utf-8", "replace")
 
 
-def supports_framebuffer_invalidation(gles, version, extensions):
+def supports_framebuffer_invalidation(gles, version, extensions, angle=False):
     """
-    Returns true if the context, described by `gles`, its GL_VERSION string
-    `version`, and its set of `extensions`, provides glInvalidateFramebuffer:
-    GLES 3.0 (including ANGLE and WebGL 2), desktop GL 4.3, or desktop GL with
-    GL_ARB_invalidate_subdata. The caller must also check the function was
-    loaded. The function pointer alone isn't trusted, as desktop drivers may
-    return one for functions they don't support.
+    Returns true if depth should be invalidated on the context, described by
+    `gles`, its GL_VERSION string `version`, its set of `extensions`, and
+    `angle`, true if the angle2 renderer is in use. This requires
+    glInvalidateFramebuffer: GLES 3.0 (including WebGL 2), desktop GL 4.3, or
+    desktop GL with GL_ARB_invalidate_subdata. The caller must also check the
+    function was loaded. The function pointer alone isn't trusted, as desktop
+    drivers may return one for functions they don't support.
+
+    ANGLE provides the function, but is excluded: Ren'Py uses it on Direct3D
+    11 with desktop GPUs, which gain nothing from invalidation, and discarding
+    depth and stencil there is suspected of corrupting the whole frame on
+    some drivers (#7587). Besides `angle`, ANGLE is recognized by its
+    GL_VERSION string, as the gles2 renderer on Windows can get an ANGLE
+    context too.
     """
+
+    if angle or "ANGLE" in (version or ""):
+        return False
 
     version = parse_glsl_version(version)
 
@@ -686,7 +697,7 @@ cdef class GL2Draw:
                 renpy.display.log.write("    %s", i)
 
         self.invalidate_depth_supported = (
-            supports_framebuffer_invalidation(self.gles, version, extensions)
+            supports_framebuffer_invalidation(self.gles, version, extensions, angle=self.angle)
             and glInvalidateFramebuffer != NULL)
         renpy.display.log.write(
             "Depth invalidation: %s", "supported" if self.invalidate_depth_supported else "not supported")

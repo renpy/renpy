@@ -673,24 +673,39 @@ def test_render_uses_depth_is_false_for_non_renders(what):
 
 
 @pytest.mark.parametrize(
-    "gles, version, extensions, expected",
+    "gles, version, extensions, angle, expected",
     [
-        pytest.param(True, "OpenGL ES 3.0 Mesa 24.0.5", set(), True, id="gles-3.0"),
-        pytest.param(True, "OpenGL ES 3.2 V@0502.0", set(), True, id="gles-3.2"),
-        pytest.param(True, "OpenGL ES 2.0 Mesa", {"GL_ARB_invalidate_subdata"}, False, id="gles-2.0"),
-        pytest.param(False, "4.3.0 NVIDIA 550.00", set(), True, id="desktop-4.3"),
-        pytest.param(False, "4.1 Metal - 88", set(), False, id="desktop-4.1"),
-        pytest.param(False, "3.3 (Compatibility Profile) Mesa", {"GL_ARB_invalidate_subdata"}, True, id="desktop-3.3-ext"),
-        pytest.param(False, "3.3 (Core Profile) Mesa", {"GL_ARB_get_program_binary"}, False, id="desktop-3.3-no-ext"),
-        pytest.param(False, None, {"GL_ARB_invalidate_subdata"}, False, id="no-version"),
-        pytest.param(True, "unknown", set(), False, id="unparseable-version"),
+        pytest.param(True, "OpenGL ES 3.0 Mesa 24.0.5", set(), False, True, id="gles-3.0"),
+        pytest.param(True, "OpenGL ES 3.2 V@0502.0", set(), False, True, id="gles-3.2"),
+        pytest.param(True, "OpenGL ES 2.0 Mesa", {"GL_ARB_invalidate_subdata"}, False, False, id="gles-2.0"),
+        pytest.param(
+            True, "OpenGL ES 3.0.0 (ANGLE 2.1.29766 git hash: 63ca6dbc76b6)", set(), True, False, id="angle-gles-3.0"
+        ),
+        # The gles2 renderer on Windows can get an ANGLE context without angle being set.
+        pytest.param(
+            True, "OpenGL ES 3.0.0 (ANGLE 2.1.29766 git hash: 63ca6dbc76b6)", set(), False, False, id="gles2-on-angle"
+        ),
+        # angle2 is excluded even if the version string doesn't name ANGLE.
+        pytest.param(True, "OpenGL ES 3.0 Mesa 24.0.5", set(), True, False, id="angle-flag-only"),
+        pytest.param(False, "4.3.0 NVIDIA 550.00", set(), False, True, id="desktop-4.3"),
+        pytest.param(False, "4.1 Metal - 88", set(), False, False, id="desktop-4.1"),
+        pytest.param(
+            False, "3.3 (Compatibility Profile) Mesa", {"GL_ARB_invalidate_subdata"}, False, True, id="desktop-3.3-ext"
+        ),
+        pytest.param(
+            False, "3.3 (Core Profile) Mesa", {"GL_ARB_get_program_binary"}, False, False, id="desktop-3.3-no-ext"
+        ),
+        pytest.param(False, None, {"GL_ARB_invalidate_subdata"}, False, False, id="no-version"),
+        pytest.param(True, "unknown", set(), False, False, id="unparseable-version"),
     ],
 )
-def test_supports_framebuffer_invalidation(gles, version, extensions, expected):
+def test_supports_framebuffer_invalidation(gles, version, extensions, angle, expected):
     """
     Depth is invalidated only on contexts that provide glInvalidateFramebuffer: GLES 3.0 and later, desktop GL 4.3
     and later, or desktop GL with GL_ARB_invalidate_subdata. The extension doesn't count on GLES, where the function
-    is part of the core version.
+    is part of the core version. ANGLE is excluded even though its GLES 3.0 context provides the function, as it
+    runs on desktop GPUs that gain nothing from invalidation, and discarding depth there is suspected of corrupting
+    the frame. It's recognized by the angle flag or by "ANGLE" in the version string.
     """
 
-    assert supports_framebuffer_invalidation(gles, version, extensions) is expected
+    assert supports_framebuffer_invalidation(gles, version, extensions, angle=angle) is expected
