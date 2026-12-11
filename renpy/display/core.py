@@ -3618,6 +3618,9 @@ class Interface:
                 # Handle skipping.
                 renpy.display.behavior.skipping(ev)
 
+                # End editing an input when the player clicks outside it.
+                renpy.display.behavior.input_pre_event(ev, x, y)
+
                 try:
                     if self.touch:
                         renpy.display.gesture.recognizer.event(ev, x, y)

@@ -1431,6 +1431,10 @@ INPUT_MOVES = (
     ("input_select_paragraph_down", "input_paragraph_down", True),
 )
 
+# The screen position of a mouse press that wasn't on the editable input, or None.
+# See input_pre_event().
+input_press_position: tuple[int, int] | None = None
+
 
 def input_pre_per_interact():
     global input_values
@@ -1440,6 +1444,50 @@ def input_pre_per_interact():
     input_values = []
     inputs = []
     default_input_value = None
+
+
+def input_pre_event(ev: renpy.pygame.event.EventType, x: int, y: int) -> None:
+    """
+    Called by the interface with each event before it is handled.
+
+    An input made editable by a Toggle() or Enable() action stops being
+    editable when the player clicks outside of it.
+    This is done here, rather than by the input, because the click target can
+    consume the event before the input sees it.
+
+    Record mouse position on click, and end editing on release if Input didn't clear it.
+    Dragging a viewport does not stop editing. A click on a button whose action belongs
+    to the same input value, like the button that toggles it, is left to that button.
+    """
+
+    global input_press_position
+
+    if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
+        input_press_position = (x, y)
+        return
+
+    if ev.type != pygame.MOUSEBUTTONUP or ev.button != 1 or input_press_position is None:
+        return
+
+    press_x, press_y = input_press_position
+    input_press_position = None
+
+    value = current_input_value
+
+    if value is None or not input_value_active or value.default:
+        return
+
+    if math.hypot(x - press_x, y - press_y) >= renpy.config.viewport_drag_radius:
+        return
+
+    action = getattr(renpy.display.focus.get_focused(), "action", None)
+    actions = action if isinstance(action, (list, tuple)) else [action]
+
+    for a in actions:
+        if getattr(a, "input_value", None) == value:
+            return
+
+    run(value.Disable())
 
 
 def input_post_per_interact():
@@ -2284,6 +2332,10 @@ class Input(renpy.text.text.Text):
         if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
             if self.caret_map is None or not self.inside(x, y):
                 return False
+
+            # The press is on this input, so it doesn't end editing.
+            global input_press_position
+            input_press_position = None
 
             clicks = getattr(ev, "clicks", 1)
 

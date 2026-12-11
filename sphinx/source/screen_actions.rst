@@ -195,6 +195,12 @@ all values also include Enable(), Disable(), and Toggle() methods that return
 actions that enable, disable, and toggle editing, respectively. See also
 the :func:`DisableAllInputValues` action.
 
+An input stops being editable if the player clicks outside of the input, and the
+input was made editable by one of these actions. Dragging, as when scrolling a
+viewport, does not stop editing. If the input is in a button and that button
+controls the input value (e.g. Toggle()), then clicking the input will
+trigger the action.
+
 .. include:: inc/input_value
 
 

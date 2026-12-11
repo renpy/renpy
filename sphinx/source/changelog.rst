@@ -18,6 +18,8 @@ The :ref:`input <sl-input>` displayable now edits text like the text boxes of ot
   On touch screens, dragging will scroll rather than selecting text.
 * **Keyboard**: Shift + arrow keys / Home / End selects text, as does select all (Ctrl+A, or Cmd+A on macOS).
 * The new :propref:`selection` style property determines how selected text is highlighted.
+* An input stops being editable when the player clicks elsewhere (only if the input was made
+  editable by the ``Enable`` or ``Toggle`` action in the input's value).
 * Changes can be undone and redone (Ctrl+Z and Ctrl+Y, or Cmd+Z and Cmd+Shift+Z on macOS).
 * Multiline inputs handle Up, Down, and other line movement commands.
 * The caret steps over accented letters and emojis correctly. Word movement passes over punctuation

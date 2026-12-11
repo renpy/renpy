@@ -81,6 +81,28 @@ screen input__viewport__screen():
             multiline True
 
 
+screen input__toggle__screen():
+    default input_value = "Page name"
+    default value = ScreenVariableInputValue("input_value", default=False)
+
+    hbox:
+        pos (100, 100)
+        spacing 50
+
+        button:
+            id "toggle_button"
+            padding (40, 10)
+            action value.Toggle()
+
+            input:
+                id "toggle_input"
+                value value
+
+        textbutton "Other":
+            id "other_button"
+            action NullAction()
+
+
 screen input__masked__screen(mask="*"):
     default input_value = ""
 
@@ -114,6 +136,14 @@ init python:
         """
 
         return renpy.get_screen(screen).scope["input_value"]
+
+    def input__toggle_editable():
+        """
+        Returns true if the input in input__toggle__screen is editable.
+        """
+
+        current, editable = renpy.get_editable_input_value()
+        return editable and current == renpy.get_screen("input__toggle__screen").scope["value"]
 
     def input__touch(screen, id, points):
         """
@@ -386,6 +416,37 @@ testsuite input:
         assert eval input__editing_value() == "Xhello world!"
 
         run Hide("input__editing__screen")
+
+    testcase input_toggled_input_ends_on_click_outside:
+        description "An input made editable by a button stays editable when clicked, and stops when the player clicks elsewhere."
+
+        run Show("input__toggle__screen")
+        assert id "toggle_button"
+
+        # The button's padding toggles the input on and off.
+        click id "toggle_button" pos (5, 5)
+        assert eval input__toggle_editable()
+        click id "toggle_button" pos (5, 5)
+        assert eval not input__toggle_editable()
+
+        # A click in the text places the caret, and leaves the input editable.
+        click id "toggle_button" pos (5, 5)
+        click id "toggle_input" pos (0.0, 0.5)
+        type "X"
+        assert eval input__toggle_editable()
+        assert eval input__screen_value("input__toggle__screen") == "XPage name"
+
+        # A click on another button, or on nothing, ends editing.
+        click id "other_button"
+        assert eval not input__toggle_editable()
+
+        # The center of the screen is empty. The main menu, with its Help button
+        # that opens the documentation in a browser, is at the bottom right.
+        click id "toggle_button" pos (5, 5)
+        click pos (0.5, 0.5)
+        assert eval not input__toggle_editable()
+
+        run Hide("input__toggle__screen")
 
     testcase input_mask_is_not_copied:
         description "Copying from a masked input, like a password, leaves the clipboard unchanged."

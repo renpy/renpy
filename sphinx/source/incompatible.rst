@@ -35,6 +35,9 @@ mouse and keyboard. This changes some existing behavior:
 * If an editable input is inside a button, a mouse click or drag is used by the
   input, and is not passed to the button. A button whose action is an input
   value's ``Toggle`` action is still toggled by a click outside the input.
+* If a player clicks outside of an input that is not editable by default
+  (e.g. page name in save/load screens), the input stops being editable.
+  Previously, it stayed editable until toggled off or until Enter was pressed.
 * On touch screens, dragging is always handled by scrolling and text is not selected.
 * In a multiline input, Home and End move to the start and end of the
   displayed line, rather than of all the text. Ctrl+Home and Ctrl+End
