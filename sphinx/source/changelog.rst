@@ -34,6 +34,9 @@ into the calling context, which could leave history recording off or overlays hi
 Names beginning with two underscores are munged inside f-string replacement fields, as they are elsewhere in a file,
 instead of raising an error.
 
+Jumping or calling to a label that does not exist with :func:`renpy.jump`, :func:`renpy.call`, or the :func:`Jump` and
+:func:`Call` actions shows the error screen, as the jump statement does, instead of ending the game with a traceback.
+
 Other Changes
 -------------
 
