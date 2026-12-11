@@ -64,6 +64,23 @@ screen input__wrapped__screen():
             xmaximum 150
 
 
+screen input__viewport__screen():
+    default input_value = "\n".join("Line {}".format(i) for i in range(40))
+    default yadj = ui.adjustment()
+
+    viewport:
+        id "input_viewport"
+        pos (100, 100)
+        xysize (400, 200)
+        draggable True
+        yadjustment yadj
+
+        input:
+            id "viewport_input"
+            value ScreenVariableInputValue("input_value")
+            multiline True
+
+
 screen input__masked__screen(mask="*"):
     default input_value = ""
 
@@ -97,6 +114,30 @@ init python:
         """
 
         return renpy.get_screen(screen).scope["input_value"]
+
+    def input__touch(screen, id, points):
+        """
+        Sends the input with `id` in `screen` a touch that starts at the first of
+        `points`, moves through the rest, and ends at the last. Points are relative
+        to the input.
+        """
+
+        d = renpy.get_displayable(screen, id)
+        pg = renpy.pygame
+
+        def send(ev, x, y):
+            try:
+                d.event(ev, x, y, 0)
+            except renpy.display.core.IgnoreEvent:
+                pass
+
+        x, y = points[0]
+        send(pg.event.Event(pg.MOUSEBUTTONDOWN, pos=(x, y), button=1, clicks=1, touch=True), x, y)
+
+        for x, y in points[1:]:
+            send(pg.event.Event(pg.MOUSEMOTION, pos=(x, y), rel=(0, 0), buttons=(1, 0, 0), touch=True), x, y)
+
+        send(pg.event.Event(pg.MOUSEBUTTONUP, pos=(x, y), button=1, clicks=1, touch=True), x, y)
 
     def input__drawn_scale(r, target, scale=1.0):
         """
@@ -215,6 +256,32 @@ testsuite input:
 
         run Hide("input__editing__screen")
 
+    testcase input_click_places_caret:
+        description "Clicking at the start of the text moves the caret there."
+
+        run Show("input__editing__screen")
+        assert id "editing_input"
+
+        type "hello"
+        click id "editing_input" pos (0.0, 0.5)
+        type "X"
+        assert eval input__editing_value() == "Xhello"
+
+        run Hide("input__editing__screen")
+
+    testcase input_drag_selects_text:
+        description "Dragging from the end of the text to its start selects it, so typing replaces it."
+
+        run Show("input__editing__screen")
+        assert id "editing_input"
+
+        type "hello world"
+        drag id "editing_input" pos (0.99, 0.5) to id "editing_input" pos (0.0, 0.5)
+        type "J"
+        assert eval input__editing_value() == "J"
+
+        run Hide("input__editing__screen")
+
     testcase input_selection_is_not_scaled_with_text:
         description "When text is drawn at a resolution other than the game's, the selection keeps its laid out size."
 
@@ -289,6 +356,37 @@ testsuite input:
 
         run Hide("input__multiline__screen")
 
+    testcase input_mouse_drag_in_viewport_selects_without_scrolling:
+        description "Dragging the mouse over an input in a draggable viewport selects text, and doesn't scroll."
+
+        run Show("input__viewport__screen")
+        assert id "viewport_input"
+
+        drag id "input_viewport" pos (50, 150) to id "input_viewport" pos (50, 20)
+        assert eval renpy.get_screen("input__viewport__screen").scope["yadj"].value == 0
+        assert eval renpy.get_displayable("input__viewport__screen", "viewport_input").get_selection() is not None
+
+        run Hide("input__viewport__screen")
+
+    testcase input_touch_taps_and_drags:
+        description "A tap places the caret. A touch that moves is a drag, which leaves the text and caret alone."
+
+        run Show("input__editing__screen")
+        assert id "editing_input"
+
+        type "hello world"
+        pause 0.1
+        $ input__touch("input__editing__screen", "editing_input", [ (200, 5), (1, 5) ])
+        assert eval renpy.get_displayable("input__editing__screen", "editing_input").get_selection() is None
+        type "!"
+        assert eval input__editing_value() == "hello world!"
+
+        $ input__touch("input__editing__screen", "editing_input", [ (1, 5) ])
+        type "X"
+        assert eval input__editing_value() == "Xhello world!"
+
+        run Hide("input__editing__screen")
+
     testcase input_mask_is_not_copied:
         description "Copying from a masked input, like a password, leaves the clipboard unchanged."
 
@@ -301,6 +399,23 @@ testsuite input:
         keysym "input_select_all"
         keysym "input_copy"
         assert eval input__clipboard() == "unchanged"
+
+        run Hide("input__masked__screen")
+
+    testcase input_long_mask_is_mapped:
+        description "With a mask longer than one character, clicking and dragging find the characters under the mouse."
+
+        run Show("input__masked__screen", mask="**")
+        assert id "masked_input"
+
+        type "abc"
+        click id "masked_input" pos (0.0, 0.5)
+        type "X"
+        assert eval input__screen_value("input__masked__screen") == "Xabc"
+
+        drag id "masked_input" pos (0.99, 0.5) to id "masked_input" pos (0.0, 0.5)
+        type "J"
+        assert eval input__screen_value("input__masked__screen") == "J"
 
         run Hide("input__masked__screen")
 

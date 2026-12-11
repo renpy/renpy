@@ -1542,6 +1542,19 @@ class Input(renpy.text.text.Text):
     # so it returns to the same column after passing a short line.
     goal_x: float | None = None
 
+    # What is being selected while the mouse button is held to select text.
+    # None when the mouse is not selecting.
+    drag_unit: renpy.text.edit.SelectionUnit | None = None
+
+    # The (start, end) of the text selected by the click that started a drag.
+    # Dragging extends the selection from this.
+    drag_origin: tuple[int, int] = (0, 0)
+
+    # While a finger touches the input, the (x, y, clicks, moved) of the touch,
+    # where moved is true once it has moved far enough to be a drag rather
+    # than a tap. None otherwise.
+    touch_start: tuple[int, int, int, bool] | None = None
+
     # A (text, prefix length, caret position, IME text length) tuple describing
     # the text being displayed, with tags removed. It's used to convert between
     # positions in the content and positions in the displayed text. It's set
@@ -1554,11 +1567,12 @@ class Input(renpy.text.text.Text):
     # character long. None if there is no mask.
     mask_index: list[int] | None = None
 
-    # The CaretMap of the last render. It's only valid for one layout, so it
-    # is not saved.
+    # The CaretMap of the last render, and the size of that render.
+    # These are only valid for one layout, so they are not saved.
     caret_map: renpy.text.edit.CaretMap | None = None
+    render_size: tuple[float, float] | None = None
 
-    nosave = ("caret_map",)
+    nosave = ("caret_map", "render_size")
 
     st = 0
 
@@ -1650,6 +1664,9 @@ class Input(renpy.text.text.Text):
             self.anchor_pos = replaces.anchor_pos
             self.history = replaces.history
             self.goal_x = replaces.goal_x
+            self.drag_unit = replaces.drag_unit
+            self.drag_origin = replaces.drag_origin
+            self.touch_start = replaces.touch_start
 
         self.update_text(self.content, self.editable)
 
@@ -2180,6 +2197,176 @@ class Input(renpy.text.text.Text):
 
         raise ValueError(f"Unknown move {move_name!r}.")
 
+    # Events.
+
+    @property
+    def _draggable(self) -> bool:
+        # A viewport doesn't start dragging while this holds the grab.
+        return self.drag_unit is not None
+
+    def inside(self, x: int, y: int) -> bool:
+        """
+        Returns true if (`x`, `y`) is inside the input as it was last rendered.
+        """
+
+        if self.render_size is None:
+            return False
+
+        width, height = self.render_size
+        return 0 <= x < width and 0 <= y < height
+
+    def click(
+        self, x: int, y: int, clicks: int, extend: bool = False
+    ) -> tuple[renpy.text.edit.SelectionUnit, tuple[int, int]]:
+        """
+        Places the caret for a click at (`x`, `y`), or selects the word or line
+        there for a double or triple click. If `extend` is true, a single click
+        extends the selection. Returns the (unit, (start, end)) that dragging
+        from the click extends the selection by.
+        """
+
+        # Android risk, untested: Android keyboards keep the word being typed
+        # in composition (TEXTEDITING) until it is finished, and SDL has no
+        # way to tell the input method that the caret moved. A click during
+        # composition moves the caret but leaves the composition going, so
+        # the word is finished at the new position rather than the old one.
+        # The same can happen with Chinese and Japanese input methods.
+
+        caret_map = self.caret_map
+
+        if caret_map is None:
+            raise RuntimeError("Clicking on an input with vertical text is not supported.")
+
+        pos = self.from_displayed(caret_map.index_at(x, y))
+
+        unit: renpy.text.edit.SelectionUnit
+        origin: tuple[int, int]
+
+        if clicks >= 3:
+            origin = renpy.text.edit.line_at(self.content, pos)
+            self.select(*origin)
+            unit = "line"
+
+        elif clicks == 2:
+            origin = self.word_at(pos)
+            self.select(*origin)
+            unit = "word"
+
+        else:
+            self.set_caret(pos, select=extend)
+
+            anchor = self.anchor_pos if self.anchor_pos is not None else pos
+            origin = (anchor, anchor)
+            unit = "char"
+
+        self.goal_x = None
+
+        return unit, origin
+
+    def end_drag(self) -> None:
+        """
+        Stops selecting text with the mouse.
+        """
+
+        if self.drag_unit is not None:
+            # Render again without the focus region.
+            self.drag_unit = None
+            renpy.display.render.redraw(self, 0)
+
+        if renpy.display.focus.get_grab() is self:
+            renpy.display.focus.set_grab(None)
+
+    def mouse_event(self, ev: renpy.pygame.event.EventType, x: int, y: int) -> bool:
+        """
+        Handles selecting text with the mouse. Returns true if the event was used.
+        """
+
+        if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
+            if self.caret_map is None or not self.inside(x, y):
+                return False
+
+            clicks = getattr(ev, "clicks", 1)
+
+            if getattr(ev, "touch", False):
+                # On a touch screen, dragging scrolls, and text isn't selected by dragging.
+                # A touch acts when the finger is lifted without moving, as a tap.
+                self.end_drag()
+                self.touch_start = (x, y, clicks, False)
+                return True
+
+            self.touch_start = None
+
+            self.drag_unit, self.drag_origin = self.click(
+                x, y, clicks, extend=bool(pygame.key.get_mods() & pygame.KMOD_SHIFT)
+            )
+
+            # The click redraws the input, which then adds the focus that keeps
+            # the grab. See render.
+            renpy.display.focus.set_grab(self)
+            return True
+
+        if self.touch_start is not None:
+            start_x, start_y, clicks, moved = self.touch_start
+
+            if ev.type == pygame.MOUSEMOTION:
+                if math.hypot(x - start_x, y - start_y) >= renpy.config.viewport_drag_radius:
+                    self.touch_start = (start_x, start_y, clicks, True)
+
+                return False
+
+            if ev.type == pygame.MOUSEBUTTONUP and ev.button == 1:
+                self.touch_start = None
+
+                if not moved and self.caret_map is not None:
+                    self.click(x, y, clicks)
+
+                # The release is used even after a drag,
+                # so that a button around the input isn't clicked.
+                return True
+
+            return False
+
+        if self.drag_unit is None:
+            return False
+
+        if ev.type == pygame.MOUSEBUTTONUP and ev.button == 1:
+            self.end_drag()
+            return True
+
+        if ev.type == pygame.MOUSEMOTION:
+            # The button may have been released while the input could not see
+            # the event, for example during another interaction.
+            buttons = getattr(ev, "buttons", None)
+
+            if buttons is not None and not buttons[0]:
+                self.end_drag()
+                return False
+
+            if self.caret_map is None:
+                return True
+
+            pos = self.from_displayed(self.caret_map.index_at(x, y))
+            origin_start, origin_end = self.drag_origin
+
+            if self.drag_unit == "char":
+                self.select(origin_start, pos)
+            else:
+                if self.drag_unit == "word":
+                    start, end = self.word_at(pos)
+                else:
+                    start, end = renpy.text.edit.line_at(self.content, pos)
+
+                if pos < origin_start:
+                    self.select(origin_end, start)
+                elif pos > origin_end:
+                    self.select(origin_start, end)
+                else:
+                    self.select(origin_start, origin_end)
+
+            return True
+
+        return False
+
     def event(self, ev, x, y, st):
         self.st = st
         self.old_caret_pos = self.caret_pos
@@ -2214,6 +2401,9 @@ class Input(renpy.text.text.Text):
                 raise renpy.display.core.IgnoreEvent()
 
             return None
+
+        if self.mouse_event(ev, x, y):
+            raise renpy.display.core.IgnoreEvent()
 
         content = self.content
         caret_pos = self.caret_pos
@@ -2407,6 +2597,8 @@ class Input(renpy.text.text.Text):
 
         rv = super(Input, self).render(width, height, st, at)
 
+        self.render_size = (max(rv.width, self.pixel_width or 0), rv.height)
+
         layout = self.get_layout() if self.editable else None
 
         if layout is None or self.inline_caret():
@@ -2432,6 +2624,14 @@ class Input(renpy.text.text.Text):
             self.render_selection(rv, st, at)
             rv.blit(text_render, (0, 0))
             self.render_caret(rv, width, st, at)
+
+            # While the mouse is selecting text, the input holds the focus grab,
+            # so that an enclosing viewport doesn't scroll and gestures aren't
+            # recognized. The grab is dropped unless its holder adds a focus, as
+            # Drag and AreaPicker do. Nothing takes the focus while the grab is
+            # held, so this region is never focused.
+            if self.drag_unit is not None:
+                rv.add_focus(self, None, 0, 0, rv.width, rv.height)
 
         if self.editable:
             rv.text_input = True

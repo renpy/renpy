@@ -32,6 +32,10 @@ The undocumented ``renpy.tfd`` module is planned to be removed in mid-2027.
 **Text Input** The input displayable now supports selecting text with the
 mouse and keyboard. This changes some existing behavior:
 
+* If an editable input is inside a button, a mouse click or drag is used by the
+  input, and is not passed to the button. A button whose action is an input
+  value's ``Toggle`` action is still toggled by a click outside the input.
+* On touch screens, dragging is always handled by scrolling and text is not selected.
 * In a multiline input, Home and End move to the start and end of the
   displayed line, rather than of all the text. Ctrl+Home and Ctrl+End
   (``input_document_start`` and ``input_document_end``) move to the start and
