@@ -247,6 +247,9 @@ def match_string(str data not None, Py_ssize_t prefix_pos, Py_ssize_t pos, /):
                 last_c = c
                 c = PyUnicode_READ(kind, buf, pos)
 
+                if last_c == '_' and c == '_':
+                    need_munge = True
+
                 # Inside a format spec everything is literal text, apart
                 # from nested replacement fields, i.e.
                 # `f"{x:#x}"` and `f"{x:'>10}"` are valid strings.

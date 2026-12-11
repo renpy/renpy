@@ -31,6 +31,9 @@ Changing the language correctly re-applies :var:`config.tts_substitutions`.
 :func:`renpy.invoke_in_new_context` restores dynamic variables when the function returns, instead of leaking them
 into the calling context, which could leave history recording off or overlays hidden after a yes/no prompt.
 
+Names beginning with two underscores are munged inside f-string replacement fields, as they are elsewhere in a file,
+instead of raising an error.
+
 Other Changes
 -------------
 
