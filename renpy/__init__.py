@@ -444,6 +444,7 @@ def import_all():
     import renpy.easy
     import renpy.ecsign
     import renpy.encryption
+    import renpy.mldsa
     import renpy.execution
     import renpy.lexer
     import renpy.loadsave
@@ -779,6 +780,7 @@ if typing.TYPE_CHECKING:
     from . import main as main
     from . import memory as memory
     from . import minstore as minstore
+    from . import mldsa as mldsa
     from . import object as object
     from . import parameter as parameter
     from . import parser as parser

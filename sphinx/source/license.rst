@@ -84,6 +84,7 @@ Ren'Py binaries can include source code from the following projects:
 * libyuv (Three clause BSD License)
 * MarkupSafe (BSD 3-Clause License)
 * MetalAngle (Three clause BSD License)
+* mldsa-native (MIT License)
 * Open Asset Import Library (assimp) (Three Clause BSD License)
 * OpenSSL (Apache License 2.0)
 * pefile (MIT License)
@@ -191,6 +192,9 @@ below.
     libyuv: Copyright 2011 The LibYuv Project Authors. All rights reserved.
 
     MarkupSafe: Copyright 2010 Pallets.
+
+    mldsa-native: Copyright (c) The mldsa-native project authors. Copyright (c) The mlkem-native project
+    authors. Copyright (c) 2020 Dougall Johnson. Copyright (c) 2022 Arm Limited.
 
     Moderncom: Originally developed by Alexander Bessonov. Copyright HHD Software Ltd.
 

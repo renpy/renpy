@@ -88,6 +88,7 @@ def _build():
     cython("renpy.pydict")
     cython("renpy.style")
     cython("renpy.encryption")
+    cython("renpy.mldsa")
     cython(
         "renpy.tfd",
         ["src/tinyfiledialogs/tinyfiledialogs.c"],
