@@ -268,8 +268,6 @@ def invoke_in_new_context(callable, *args, **kwargs):
 
     clear = kwargs.pop("_clear_layers", True)
 
-    restart_context = False
-
     if renpy.game.log.current is not None:
         renpy.game.log.complete()
 
@@ -290,6 +288,8 @@ def invoke_in_new_context(callable, *args, **kwargs):
         raise renpy.game.JumpException(e.args[0])
 
     finally:
+        context.pop_all_dynamic()
+
         contexts.pop()
         contexts[-1].do_deferred_rollback()
 
