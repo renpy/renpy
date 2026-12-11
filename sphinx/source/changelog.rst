@@ -56,6 +56,12 @@ Idle CPU usage no longer grows each time the game is reloaded, the language chan
 
 Changing the language correctly re-applies :var:`config.tts_substitutions`.
 
+Other Changes
+-------------
+
+Ren'Py includes an implementation of ML-DSA-65, a public-key signature algorithm designed to resist attacks by
+quantum computers, for use by future versions of features that sign data.
+
 Translations
 ------------
 
