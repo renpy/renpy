@@ -24,6 +24,20 @@ versions of Ren'Py.
 The undocumented ``renpy.tfd`` module is planned to be removed in mid-2027.
 
 
+.. _incompatible-8.7.0:
+
+8.7.0
+-----
+
+**Text Input** The input displayable now supports selecting text with the
+mouse and keyboard. This changes some existing behavior:
+
+* The caret is drawn over the text, with the height of the line, rather
+  than placed between the characters. A wide `caret` no longer moves the
+  text after it, and the text is no longer split at the caret, so kerning
+  and the joining of Arabic letters do not change as the caret moves.
+
+
 .. _incompatible-8.6.2:
 
 8.6.2

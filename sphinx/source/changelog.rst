@@ -9,6 +9,14 @@ Changelog (Ren'Py 7.x-)
 8.7.0
 =====
 
+Text Input
+----------
+
+The :ref:`input <sl-input>` displayable now edits text like the text boxes of other applications:
+
+* The caret is drawn over the text, so moving it no longer causes text jitter or changes how the text is shaped.
+* Caret selection supports RTL text.
+
 Performance
 -----------
 

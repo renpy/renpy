@@ -491,7 +491,8 @@ Text Style Properties
 .. style-property:: caret displayable or None
 
     If not None, this should be a displayable. The input widget will
-    use this as the caret at the end of the text. If None, a 1 pixel
+    use this as the caret, drawn at the caret position and rendered
+    with the height of the line. If None, a 1 pixel
     wide blinking line is used as the caret.
 
 .. style-property:: color color

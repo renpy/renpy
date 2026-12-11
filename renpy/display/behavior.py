@@ -1510,6 +1510,24 @@ class Input(renpy.text.text.Text):
     action = None
     arrowkeys = True
 
+    # A (text, prefix length, caret position, IME text length) tuple describing
+    # the text being displayed, with tags removed. It's used to convert between
+    # positions in the content and positions in the displayed text. It's set
+    # whenever the text is, and is only None for an input loaded from a save
+    # made before it existed, until per_interact sets it.
+    displayed: tuple[str, int, int, int] | None = None
+
+    # When a mask is used, the position in the displayed text of each position
+    # in the text before it was masked, as a mask may be more or less than one
+    # character long. None if there is no mask.
+    mask_index: list[int] | None = None
+
+    # The CaretMap of the last render. It's only valid for one layout, so it
+    # is not saved.
+    caret_map: renpy.text.edit.CaretMap | None = None
+
+    nosave = ("caret_map",)
+
     st = 0
 
     def __init__(
@@ -1640,22 +1658,55 @@ class Input(renpy.text.text.Text):
             edit_text = ""
 
         def set_content(content):
+            prefix = renpy.text.edit.plain_text(self.prefix)
+            suffix = renpy.text.edit.plain_text(self.suffix)
+
             if editable:
-                l = len(content)
-                caret_content = [
-                    self.prefix,
-                    content[0 : self.caret_pos].replace("{", "{{"),
-                    edit_text,
-                    caret,
-                    content[self.caret_pos : l].replace("{", "{{"),
-                    self.suffix,
-                ]
+                caret_pos = min(self.caret_pos, len(content))
+
+                if edit_text or self.inline_caret():
+                    caret_content = [
+                        self.prefix,
+                        content[:caret_pos].replace("{", "{{"),
+                        edit_text,
+                    ]
+
+                    if self.inline_caret():
+                        caret_content.append(caret)
+
+                    caret_content += [content[caret_pos:].replace("{", "{{"), self.suffix]
+
+                else:
+                    # The caret is drawn over the text by render_caret.
+                    # Splitting it at the caret would break kerning and joining of Arabic letters.
+                    caret_content = [self.prefix, content.replace("{", "{{"), self.suffix]
+
+                plain = prefix + content[:caret_pos] + self.edit_text + content[caret_pos:] + suffix
+                self.displayed = (plain, len(prefix), caret_pos, len(self.edit_text))
 
             else:
                 caret_content = [self.prefix, content.replace("{", "{{"), self.suffix]
+                self.displayed = (prefix + content + suffix, len(prefix), len(content), 0)
 
             if not content:
                 caret_content.append("{space=1}")
+
+            if self.mask is not None:
+                # Every character but a line break is displayed as the mask, so
+                # the displayed text is matched against that.
+                # Handles masks longer than one character, and masks that are empty strings.
+                plain = self.displayed[0]
+                masked: list[str] = []
+                self.mask_index = [0]
+
+                for c in plain:
+                    masked.append(c if c == "\n" else self.mask)
+                    self.mask_index.append(self.mask_index[-1] + len(masked[-1]))
+
+                self.displayed = ("".join(masked),) + self.displayed[1:]
+
+            else:
+                self.mask_index = None
 
             self.set_text(caret_content)
 
@@ -1711,6 +1762,39 @@ class Input(renpy.text.text.Text):
             self.update_text(self.content, self.editable)
 
             self.shown = True
+
+        elif self.displayed is None:
+            self.update_text(self.content, self.editable)
+
+    def inline_caret(self) -> bool:
+        """
+        Returns true if the caret is placed in the text, rather than drawn over it.
+        That's needed when positions in the text can't be mapped to the layout,
+        which is the case for vertical text.
+        """
+
+        return bool(self.style.vertical)
+
+    def to_displayed(self, pos: int, after_edit: bool = False) -> int:
+        """
+        Converts a position in the content to a position in the displayed text.
+
+        `after_edit`
+            If true and `pos` is at the caret, returns the position after the
+            text being composed with an input method, rather than before it.
+        """
+
+        _text, prefix_length, caret_pos, edit_length = self.displayed
+
+        if pos > caret_pos or (after_edit and pos == caret_pos):
+            pos += edit_length
+
+        pos += prefix_length
+
+        if self.mask_index is not None:
+            pos = self.mask_index[max(0, min(pos, len(self.mask_index) - 1))]
+
+        return pos
 
     def event(self, ev, x, y, st):
         self.st = st
@@ -1999,10 +2083,56 @@ class Input(renpy.text.text.Text):
 
         rv = super(Input, self).render(width, height, st, at)
 
+        layout = self.get_layout() if self.editable else None
+
+        if layout is None or self.inline_caret():
+            self.caret_map = None
+
+        else:
+            # Building the map takes time proportional to the length of the text,
+            # so it is only rebuilt when the layout or text change,
+            # and not when the caret blinks or moves.
+            text = self.displayed[0]
+
+            if (
+                self.caret_map is None
+                or self.caret_map.layout is not layout
+                or self.caret_map.text != text
+            ):
+                self.caret_map = renpy.text.edit.CaretMap(layout, text)
+
+            # The text render may draw at the drawable resolution, and scale
+            # what is blitted into it down to virtual pixels. The caret is sized
+            # in virtual pixels, so it's drawn into a render around it instead.
+            text_render = rv
+            rv = renpy.display.render.Render(text_render.width, text_render.height)
+
+            rv.blit(text_render, (0, 0))
+            self.render_caret(rv, width, st, at)
+
         if self.editable:
             rv.text_input = True
 
         return rv
+
+    def render_caret(self, rv: renpy.display.render.Render, width: float, st: float, at: float) -> None:
+        """
+        Draws the caret over the text in `rv`, at its position in the line it is on,
+        placed within the height of that line by its position properties.
+        """
+
+        caret = self.style.caret
+
+        if caret is None:
+            caret = self.caret
+
+        # The caret goes after text being composed with an input method.
+        x, y, line_height = self.caret_map.position(self.to_displayed(self.caret_pos, after_edit=True))
+
+        cr = renpy.display.render.render(caret, width, line_height, st, at)
+        xo, yo = renpy.display.displayable.place(cr.width, line_height, cr.width, cr.height, caret.get_placement())
+
+        rv.subpixel_blit(cr, (x + xo, y + yo), focus=False, main=False)
 
 
 # A map from adjustment to lists of displayables that want to be redrawn
