@@ -255,10 +255,22 @@ def upgrade_all_savefiles():
             renpy.display.log.write("Error upgrading save file:")
             renpy.display.log.exception()
 
-    upgraded = True
-
     with open(upgraded_txt, "a") as f:
         f.write(renpy.config.save_directory + "\n")
+
+
+def finish_upgrade():
+    """
+    Ends the upgrade period, after the startup scans of the save locations have upgraded and merged the pre-token
+    save files and persistent data. From then on, persistent data must be signed by a trusted key.
+
+    If there is no token directory, there are no keys to sign or verify with, so the exemption is kept.
+    """
+
+    global should_upgrade
+
+    if token_dir is not None:
+        should_upgrade = False
 
 
 def load_tokens(keys_fn):
