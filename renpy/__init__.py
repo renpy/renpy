@@ -503,6 +503,7 @@ def import_all():
     import renpy.text.texwrap
     import renpy.text.text
     import renpy.text.extras
+    import renpy.text.edit
     import renpy.text.shader
 
     sys.modules["renpy.display.text"] = renpy.text.text
