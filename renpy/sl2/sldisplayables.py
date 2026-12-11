@@ -197,6 +197,7 @@ Keyword("multiline")
 Keyword("action")
 Keyword("arrowkeys")
 Style("caret")
+Style("selection")
 add(text_properties)
 
 # Omit imagemap_compat for being too high level (and obsolete).

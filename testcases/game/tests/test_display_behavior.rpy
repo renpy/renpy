@@ -37,6 +37,116 @@ screen input__editing__screen():
             copypaste True
 
 
+screen input__multiline__screen():
+    default input_value = "one\ntwo\nthree\nfour"
+
+    frame:
+        xpos 100
+        ypos 100
+
+        input:
+            id "multiline_input"
+            value ScreenVariableInputValue("input_value")
+            multiline True
+
+
+screen input__wrapped__screen():
+    default input_value = "one two three four five six seven eight\nlast"
+
+    frame:
+        xpos 100
+        ypos 100
+
+        input:
+            id "wrapped_input"
+            value ScreenVariableInputValue("input_value")
+            multiline True
+            xmaximum 150
+
+
+screen input__masked__screen(mask="*"):
+    default input_value = ""
+
+    input:
+        id "masked_input"
+        value ScreenVariableInputValue("input_value")
+        copypaste True
+        mask mask
+
+
+init python:
+
+    def input__clipboard():
+        """
+        Returns the text on the clipboard.
+        """
+
+        rv = renpy.pygame.scrap.get(renpy.pygame.scrap.SCRAP_TEXT)
+        return rv.decode("utf-8") if rv is not None else None
+
+    def input__editing_value():
+        """
+        Returns the text of the input in input__editing__screen.
+        """
+
+        return renpy.get_screen("input__editing__screen").scope["input_value"]
+
+    def input__screen_value(screen):
+        """
+        Returns the text of the input in `screen`.
+        """
+
+        return renpy.get_screen(screen).scope["input_value"]
+
+    def input__drawn_scale(r, target, scale=1.0):
+        """
+        Returns how much the render of `target` is scaled when `r` is drawn, or None if
+        it is not inside `r`.
+        """
+
+        if r.reverse is not None:
+            scale *= r.reverse.xdx
+
+        for child, _x, _y, _focus, _main in r.children:
+            if not isinstance(child, renpy.display.render.Render):
+                continue
+
+            if target in child.render_of:
+                return scale
+
+            rv = input__drawn_scale(child, target, scale)
+
+            if rv is not None:
+                return rv
+
+        return None
+
+    def input__selection_scale(draw_per_virt):
+        """
+        Renders the input in input__editing__screen as if the window were `draw_per_virt`
+        times the size of the game, and returns how much its selection is scaled when drawn.
+        """
+
+        draw = renpy.display.draw
+        old = (draw.draw_per_virt, draw.virt_to_draw, draw.draw_to_virt)
+
+        try:
+            draw.draw_per_virt = draw_per_virt
+            draw.virt_to_draw = renpy.display.matrix.Matrix2D(draw_per_virt, 0, 0, draw_per_virt)
+            draw.draw_to_virt = renpy.display.matrix.Matrix2D(1.0 / draw_per_virt, 0, 0, 1.0 / draw_per_virt)
+            renpy.text.text.layout_cache_clear()
+
+            d = renpy.get_displayable("input__editing__screen", "editing_input")
+            renpy.display.render.invalidate(d)
+            rv = renpy.display.render.render(d, 800, 600, 0, 0)
+
+            return input__drawn_scale(rv, d.style.selection)
+
+        finally:
+            draw.draw_per_virt, draw.virt_to_draw, draw.draw_to_virt = old
+            renpy.text.text.layout_cache_clear()
+
+
 # ==============
 # === Tests ====
 # ==============
@@ -60,6 +170,63 @@ testsuite input:
 
         run Hide("input__mesh_property__screen")
 
+    testcase input_selection_is_replaced_by_typing_and_undone:
+        description "Shift+Left selects, typing replaces the selection, and undo and redo restore each step."
+
+        run Show("input__editing__screen")
+        assert id "editing_input"
+
+        type "hello world"
+        keysym "input_select_left" repeat 5
+        type "there"
+        assert eval input__editing_value() == "hello there"
+
+        keysym "input_undo"
+        assert eval input__editing_value() == "hello world"
+
+        keysym "input_undo"
+        assert eval input__editing_value() == ""
+
+        keysym "input_redo"
+        assert eval input__editing_value() == "hello world"
+
+        run Hide("input__editing__screen")
+
+    testcase input_word_and_line_keys:
+        description "Word jumps, word deletion, Home, End, and select all edit the expected text."
+
+        run Show("input__editing__screen")
+        assert id "editing_input"
+
+        type "one two three"
+        keysym "input_jump_word_left"
+        keysym "input_delete_word"
+        assert eval input__editing_value() == "one three"
+
+        keysym "input_home"
+        type ">"
+        keysym "input_end"
+        type "<"
+        assert eval input__editing_value() == ">one three<"
+
+        keysym "input_select_all"
+        keysym "input_backspace"
+        assert eval input__editing_value() == ""
+
+        run Hide("input__editing__screen")
+
+    testcase input_selection_is_not_scaled_with_text:
+        description "When text is drawn at a resolution other than the game's, the selection keeps its laid out size."
+
+        run Show("input__editing__screen")
+        assert id "editing_input"
+
+        type "hello world"
+        keysym "input_select_word_left"
+        assert eval input__selection_scale(0.75) == 1.0
+
+        run Hide("input__editing__screen")
+
     testcase input_caret_map_is_reused:
         description "Moving the caret doesn't rebuild the map from text to layout, which takes time for long text."
 
@@ -74,6 +241,84 @@ testsuite input:
         assert eval renpy.get_displayable("input__editing__screen", "editing_input").caret_map is caret_map
 
         run Hide("input__editing__screen")
+
+    testcase input_up_and_down_leave_selection_from_its_edge:
+        description "Up moves above the start of a selection, and Down below its end, wherever the caret is."
+
+        run Show("input__multiline__screen")
+        assert id "multiline_input"
+
+        # Select the second and third lines downward, so the caret is at the bottom.
+        keysym "input_document_start"
+        keysym "input_down"
+        keysym "input_select_down" repeat 2
+        keysym "input_up"
+        type "X"
+        assert eval input__screen_value("input__multiline__screen") == "Xone\ntwo\nthree\nfour"
+
+        # Select upward from the last line, so the caret is at the top.
+        keysym "input_document_start"
+        keysym "input_down" repeat 3
+        keysym "input_select_up" repeat 2
+        keysym "input_down"
+        type "Y"
+        assert eval input__screen_value("input__multiline__screen") == "Xone\ntwo\nthree\nfourY"
+
+        run Hide("input__multiline__screen")
+
+    testcase input_ctrl_shift_up_and_down_select_paragraphs:
+        description "Ctrl+Shift+Up and Down select to the previous or next line break, past wrapped lines."
+
+        run Show("input__wrapped__screen")
+        assert id "wrapped_input"
+
+        keysym "input_document_start"
+        keysym "ctrl_shift_K_DOWN"
+        type "X"
+        assert eval input__screen_value("input__wrapped__screen") == "Xlast"
+
+        run Hide("input__wrapped__screen")
+        run Show("input__multiline__screen")
+        assert id "multiline_input"
+
+        keysym "input_document_end"
+        keysym "ctrl_shift_K_UP"
+        keysym "ctrl_shift_K_UP"
+        type "Y"
+        assert eval input__screen_value("input__multiline__screen") == "one\ntwo\nY"
+
+        run Hide("input__multiline__screen")
+
+    testcase input_mask_is_not_copied:
+        description "Copying from a masked input, like a password, leaves the clipboard unchanged."
+
+        run Show("input__masked__screen")
+        assert id "masked_input"
+
+        $ renpy.pygame.scrap.put(renpy.pygame.scrap.SCRAP_TEXT, b"unchanged")
+
+        type "secret"
+        keysym "input_select_all"
+        keysym "input_copy"
+        assert eval input__clipboard() == "unchanged"
+
+        run Hide("input__masked__screen")
+
+    testcase input_empty_mask_is_mapped:
+        description "With an empty mask, the caret is drawn over the text rather than placed in it."
+
+        run Show("input__masked__screen", mask="")
+        assert id "masked_input"
+
+        type "abc"
+        keysym "input_left"
+        type "X"
+        assert eval input__screen_value("input__masked__screen") == "abXc"
+
+        pause 0.1
+        assert eval renpy.get_displayable("input__masked__screen", "masked_input").caret_map is not None
+
+        run Hide("input__masked__screen")
 
     testcase input_from_old_save_sets_displayed:
         description "An input from a save made before it had displayed text sets it before it is rendered again."

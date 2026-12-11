@@ -495,6 +495,14 @@ Text Style Properties
     with the height of the line. If None, a 1 pixel
     wide blinking line is used as the caret.
 
+.. style-property:: selection displayable or None
+
+    If not None, this should be a displayable. The input widget will draw
+    this behind the text the player has selected, sized on each line
+    to cover the selection. If None, the selection is not shown.
+
+    The default is a translucent blue :func:`Solid`.
+
 .. style-property:: color color
 
     The color the text is rendered in. When using a TrueType font,
