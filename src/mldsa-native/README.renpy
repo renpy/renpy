@@ -1,0 +1,12 @@
+This directory contains mldsa-native 2.1.0, from:
+
+    https://github.com/pq-code-package/mldsa-native/archive/refs/tags/v2.1.0.tar.gz
+
+It is the upstream mldsa/ directory and LICENSE file, unmodified, without the
+assembly backends: mldsa_native_asm.S, src/native/, and src/fips202/native/
+are left out, so only the portable C implementation is built.
+
+Ren'Py builds it through src/renpy_mldsa.h, which sets the configuration and
+includes mldsa_native.c as a single compilation unit. Do not edit these files;
+to upgrade, replace them with the same files from a newer release, and then
+rebuild with ./run.sh --clean --build.

@@ -29,6 +29,9 @@ Reading a configuration variable that doesn't exist, or setting one after init, 
 raising an error. When the name is misspelled, the error message suggests the closest documented configuration
 variable.
 
+Ren'Py includes an implementation of ML-DSA-65, a public-key signature algorithm designed to resist attacks by
+quantum computers, for use by future versions of features that sign data.
+
 .. _renpy-8.6.3:
 
 8.6.3
