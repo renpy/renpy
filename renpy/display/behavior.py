@@ -2072,11 +2072,11 @@ class Input(renpy.text.text.Text):
 
         return renpy.text.edit.word_left(self.content, pos)
 
-    def word_right(self, pos: int) -> int:
+    def word_right(self, pos: int, stop_at_end: bool | None = None) -> int:
         if self.mask is not None:
             return len(self.content)
 
-        return renpy.text.edit.word_right(self.content, pos)
+        return renpy.text.edit.word_right(self.content, pos, stop_at_end)
 
     def word_at(self, pos: int) -> tuple[int, int]:
         if self.mask is not None:
@@ -2206,17 +2206,13 @@ class Input(renpy.text.text.Text):
         caret_pos = self.caret_pos
         selection = self.get_selection()
 
-        if move_name == "input_left":
+        if move_name == "input_left" or move_name == "input_right":
+            step = -1 if move_name == "input_left" else 1
+
             if selection and not select:
-                return selection[0]
+                return self.selection_side(selection, step)
 
-            return renpy.text.edit.prev_grapheme(content, caret_pos)
-
-        elif move_name == "input_right":
-            if selection and not select:
-                return selection[1]
-
-            return renpy.text.edit.next_grapheme(content, caret_pos)
+            return self.horizontal_pos(step)
 
         elif move_name == "input_up" or move_name == "input_down":
             delta = -1 if move_name == "input_up" else 1
@@ -2229,9 +2225,17 @@ class Input(renpy.text.text.Text):
             return self.vertical_pos(delta)
 
         elif move_name == "input_jump_word_left":
+            # In a right-to-left paragraph, the word to the left is the next one,
+            # and the caret stops at its end, which is its left edge.
+            if self.caret_line_rtl():
+                return self.word_right(caret_pos, stop_at_end=True)
+
             return self.word_left(caret_pos)
 
         elif move_name == "input_jump_word_right":
+            if self.caret_line_rtl():
+                return self.word_left(caret_pos)
+
             return self.word_right(caret_pos)
 
         elif move_name == "input_home":
@@ -2253,6 +2257,107 @@ class Input(renpy.text.text.Text):
             return len(content)
 
         raise ValueError(f"Unknown move {move_name!r}.")
+
+    def caret_line_rtl(self) -> bool:
+        """
+        Returns true if the caret is on a line of a right-to-left paragraph.
+        """
+
+        caret_map = self.caret_map
+
+        if caret_map is None:
+            return False
+
+        return caret_map.line_rtl[caret_map.line_number(self.to_displayed(self.caret_pos))]
+
+    def line_screen_order(self, line_number: int) -> list[int]:
+        """
+        Returns the caret positions on line `line_number` of the caret map,
+        in their order on screen from left to right.
+        """
+
+        caret_map = self.caret_map
+        content = self.content
+
+        assert caret_map is not None
+
+        stops: list[tuple[float, int]] = []
+
+        for pos in range(len(content) + 1):
+            if not renpy.text.edit.is_grapheme_boundary(content, pos):
+                continue
+
+            index = self.to_displayed(pos)
+
+            if caret_map.line_number(index) == line_number:
+                stops.append((caret_map.position(index)[0], pos))
+
+        # Positions at the same place, like those of characters with no glyph,
+        # keep the order of the paragraph's direction.
+        if caret_map.line_rtl[line_number]:
+            stops.sort(key=lambda stop: (stop[0], -stop[1]))
+        else:
+            stops.sort()
+
+        return [pos for _x, pos in stops]
+
+    def horizontal_pos(self, step: int) -> int:
+        """
+        Returns the position the caret moves to when it moves one character to
+        the right on screen if `step` is 1, or to the left if it is -1.
+
+        At either end of a line, and in text that is all in one direction, it moves through the text
+        forward in the paragraph's direction. When a line is bidirectional, the caret moves to
+        the next position on screen, so that it crosses text in the other direction
+        from one edge to the other.
+        """
+
+        content = self.content
+        caret_pos = self.caret_pos
+        caret_map = self.caret_map
+        rtl = False
+
+        if caret_map is not None:
+            line_number = caret_map.line_number(self.to_displayed(caret_pos))
+            rtl = caret_map.line_rtl[line_number]
+
+            if caret_map.line_bidi[line_number]:
+                order = self.line_screen_order(line_number)
+
+                if caret_pos in order:
+                    i = order.index(caret_pos) + step
+
+                    if 0 <= i < len(order):
+                        return order[i]
+
+        if (step > 0) != rtl:
+            return renpy.text.edit.next_grapheme(content, caret_pos)
+        else:
+            return renpy.text.edit.prev_grapheme(content, caret_pos)
+
+    def selection_side(self, selection: tuple[int, int], step: int) -> int:
+        """
+        Determine which end of a selection to move to when the caret moves.
+        This handles RTL and LTR characters.
+        """
+
+        start, end = selection
+        caret_map = self.caret_map
+
+        if caret_map is not None:
+            start_line, start_x = caret_map.stops[self.to_displayed(start)]
+            end_line, end_x = caret_map.stops[self.to_displayed(end)]
+
+            if start_line == end_line and caret_map.line_bidi[start_line] and start_x != end_x:
+                if (end_x > start_x) == (step > 0):
+                    return end
+                else:
+                    return start
+
+            if caret_map.line_rtl[start_line]:
+                step = -step
+
+        return end if step > 0 else start
 
     # Events.
 

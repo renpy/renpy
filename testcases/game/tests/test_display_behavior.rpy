@@ -103,6 +103,18 @@ screen input__toggle__screen():
             action NullAction()
 
 
+screen input__bidi__screen(text):
+    default input_value = text
+
+    frame:
+        xpos 100
+        ypos 100
+
+        input:
+            id "bidi_input"
+            value ScreenVariableInputValue("input_value")
+
+
 screen input__masked__screen(mask="*"):
     default input_value = ""
 
@@ -130,6 +142,21 @@ init python:
 
         renpy.display.interface.text_editing = input__types.SimpleNamespace(text=text, start=len(text), length=0)
         d.update_text(d.content, d.editable)
+
+    def input__bidi():
+        """
+        Returns the input in input__bidi__screen.
+        """
+
+        return renpy.get_displayable("input__bidi__screen", "bidi_input")
+
+    def input__bidi_caret():
+        """
+        Returns the (x, position) of the caret of the input in input__bidi__screen.
+        """
+
+        d = input__bidi()
+        return (d.caret_map.position(d.to_displayed(d.caret_pos))[0], d.caret_pos)
 
     def input__clipboard():
         """
@@ -332,6 +359,65 @@ testsuite input:
         assert eval input__editing_value() == "akanabX"
 
         run Hide("input__editing__screen")
+
+    testcase input_right_crosses_rtl_word_on_screen:
+        description "In left-to-right text, Right moves the caret right on screen, across an Arabic word from its left edge to its right."
+
+        run Show("input__bidi__screen", text="ab \u0643\u064a\u0641 xy")
+        assert id "bidi_input"
+
+        keysym "input_home"
+        assert eval input__bidi().caret_map.line_bidi[0]
+        $ input__steps = [input__bidi_caret()]
+        keysym "input_right"
+        $ input__steps.append(input__bidi_caret())
+        keysym "input_right"
+        $ input__steps.append(input__bidi_caret())
+        keysym "input_right"
+        $ input__steps.append(input__bidi_caret())
+        keysym "input_right"
+        $ input__steps.append(input__bidi_caret())
+        keysym "input_right"
+        $ input__steps.append(input__bidi_caret())
+        keysym "input_right"
+        $ input__steps.append(input__bidi_caret())
+        keysym "input_right"
+        $ input__steps.append(input__bidi_caret())
+        keysym "input_right"
+        $ input__steps.append(input__bidi_caret())
+        keysym "input_right"
+        $ input__steps.append(input__bidi_caret())
+
+        assert eval [x for x, _pos in input__steps] == sorted(set(x for x, _pos in input__steps))
+        assert eval sorted(pos for _x, pos in input__steps) == list(range(10))
+
+        run Hide("input__bidi__screen")
+
+    testcase input_arrows_in_rtl_paragraph:
+        description "In a right-to-left paragraph, Left moves forward through the text and Right back, and word moves are swapped."
+
+        run Show("input__bidi__screen", text="\u0643\u064a\u0641 \u062d\u0627\u0644")
+        assert id "bidi_input"
+
+        keysym "input_home"
+        assert eval input__bidi().caret_map.line_rtl[0]
+        assert eval input__bidi().caret_pos == 0
+
+        keysym "input_left"
+        assert eval input__bidi().caret_pos == 1
+
+        keysym "input_right"
+        assert eval input__bidi().caret_pos == 0
+
+        # Left goes to the end of the word to the left, and Right to the start of the word to the right.
+        keysym "input_jump_word_left"
+        assert eval input__bidi().caret_pos == 3
+
+        keysym "input_end"
+        keysym "input_jump_word_right"
+        assert eval input__bidi().caret_pos == 4
+
+        run Hide("input__bidi__screen")
 
     testcase input_click_places_caret:
         description "Clicking at the start of the text moves the caret there."

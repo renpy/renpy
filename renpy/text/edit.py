@@ -600,6 +600,12 @@ class CaretMap:
         self.boxes: list[tuple[int, float, float] | None] = [None] * length
         "(line number, left, right) of each character's glyph, or None if it has no glyph."
 
+        self.line_rtl: list[bool] = []
+        "For each line, true if it is part of a right-to-left paragraph."
+
+        self.line_bidi: list[bool] = []
+        "For each line, true if it contains right-to-left text, so its order on screen isn't the text's order."
+
         self._line_stops: list[list[int]] | None = None
 
         xoffset = layout.xoffset
@@ -611,14 +617,34 @@ class CaretMap:
 
         glyphs: list[tuple[Glyph, bool, int]] = []
 
+        # For each line, the (left, right) of its glyphs.
+        extents: list[tuple[float, float]] = []
+
         for line_number, line in enumerate(layout.lines):
             top, height = layout.unscale_pair(line.y + yoffset, line.height)
             self.lines.append((top, height))
 
-            glyphs.extend((g, rtl, line_number) for g, rtl in logical_order(line.glyphs))
+            ordered = logical_order(line.glyphs)
+            glyphs.extend((g, rtl, line_number) for g, rtl in ordered)
+
+            self.line_rtl.append(any(g.rtl for g in line.glyphs))
+            self.line_bidi.append(any(rtl for _g, rtl in ordered))
+
+            if line.glyphs:
+                left = min(g.x for g in line.glyphs)
+                right = max(g.x + g.advance for g in line.glyphs)
+                extents.append(((left + xoffset) * xscale, (right + xoffset) * xscale))
+            else:
+                extents.append((0.0, 0.0))
 
         if not self.lines:
             self.lines.append((0.0, 0.0))
+            self.line_rtl.append(False)
+            self.line_bidi.append(False)
+            extents.append((0.0, 0.0))
+
+        # For each character, true if its glyph is right to left, or None if it has no glyph.
+        directions: list[bool | None] = [None] * length
 
         # The (line number, x) of the trailing edge of the last glyph seen.
         last: tuple[int, float] | None = None
@@ -666,6 +692,7 @@ class CaretMap:
 
                 self.stops[found] = (line_number, leading)
                 self.boxes[found] = (line_number, x0, x1)
+                directions[found] = rtl
                 pos = found + 1
 
             last = (line_number, trailing)
@@ -674,6 +701,55 @@ class CaretMap:
             last = (0, 0.0)
 
         self.stops[pos:] = [last] * (length + 1 - pos)
+
+        if any(self.line_bidi):
+            self._place_direction_changes(directions, extents)
+
+    def _place_direction_changes(self, directions: list[bool | None], extents: list[tuple[float, float]]) -> None:
+        """
+        Places the caret positions where the direction of the text changes.
+
+        A position between a left-to-right and a right-to-left character is
+        at two places on screen, one at the edge of each. It is placed at the
+        edge of the character that has the direction of the paragraph, so that
+        each edge of a run of text in the other direction has a position, and
+        moving the caret across the screen stops at both. A position at the
+        start or end of a line, next to text in the other direction, is placed
+        at that end of the line.
+        """
+
+        boxes = self.boxes
+        length = len(directions)
+
+        for p in range(length + 1):
+            before = boxes[p - 1] if p > 0 else None
+            after = boxes[p] if p < length else None
+
+            if before is not None and after is not None and before[0] != after[0]:
+                # p is at a line break made by wrapping, and is on the line of after.
+                before = None
+
+            if before is None and after is None:
+                continue
+
+            line_number = after[0] if after is not None else before[0]  # type: ignore
+            base = self.line_rtl[line_number]
+            left, right = extents[line_number]
+
+            before_dir = directions[p - 1] if before is not None else None
+            after_dir = directions[p] if after is not None else None
+
+            if before is not None and after is not None:
+                if before_dir != after_dir and before_dir == base:
+                    # The trailing edge of the character before.
+                    self.stops[p] = (line_number, before[1] if before_dir else before[2])
+
+            elif after is not None:
+                if after_dir != base:
+                    self.stops[p] = (line_number, right if base else left)
+
+            elif before is not None and self.stops[p][0] == line_number and before_dir != base:
+                self.stops[p] = (line_number, left if base else right)
 
     @property
     def line_stops(self) -> list[list[int]]:

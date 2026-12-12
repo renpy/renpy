@@ -462,26 +462,35 @@ def test_caret_map_hit_test_skips_positions_inside_characters():
 def test_caret_map_rtl_word_in_ltr_line():
     """
     An Arabic word in a left-to-right paragraph is laid out right to left,
-    though its glyphs are not marked rtl. The caret before its first letter is at
-    the word's right edge, and after its last letter at the word's left edge.
+    though its glyphs are not marked rtl. Where the direction changes, the caret
+    is at the edge of the left-to-right text, so the position after the space is
+    at the word's left edge, and the end of the line at its right edge. Each
+    edge of the word has a position.
     """
 
     # Text order is kaf, yeh, feh; on screen, feh is leftmost.
     cm = edit.CaretMap(make_layout(["ab فيك"]), "ab كيف")
 
-    assert [cm.position(i)[0] for i in range(3, 7)] == [60, 50, 40, 30]
+    assert [cm.position(i)[0] for i in range(7)] == [0, 10, 20, 30, 50, 40, 60]
+
+    # The space after the word is left to right, so the position before it is at the word's right edge.
+    cm = edit.CaretMap(make_layout(["ab فيك xy"]), "ab كيف xy")
+
+    assert [cm.position(i)[0] for i in range(10)] == [0, 10, 20, 30, 50, 40, 60, 70, 80, 90]
 
 
 def test_caret_map_ltr_word_in_rtl_line():
     """
     English in a right-to-left paragraph keeps its left-to-right order,
-    while the Arabic around it is right to left.
+    while the Arabic around it is right to left. Where the direction changes, the
+    caret is at the edge of the right-to-left text, so each gap on screen has a
+    position, and the end of the line is at its left end.
     """
 
     # Text order is alef, space, a, b. On screen, from the left: a, b, space, alef.
     cm = edit.CaretMap(make_layout(["ab ا"], rtl=True), "ا ab")
 
-    assert [cm.position(i)[0] for i in range(5)] == [40, 30, 0, 10, 20]
+    assert [cm.position(i)[0] for i in range(5)] == [40, 30, 20, 10, 0]
 
 
 def test_caret_map_selection_rects_cover_rtl_text():
