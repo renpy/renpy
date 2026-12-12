@@ -23,7 +23,7 @@
 
 from __future__ import division, absolute_import, with_statement, print_function, unicode_literals
 from renpy.compat import PY2, basestring, bchr, bord, chr, open, pystr, range, round, str, tobytes, unicode  # *
-from typing import Callable
+from typing import Any, Callable
 
 from bisect import bisect_right
 import json
@@ -1603,6 +1603,11 @@ class Input(renpy.text.text.Text):
     # than a tap. None otherwise.
     touch_start: tuple[int, int, int, bool] | None = None
 
+    # While a finger touches this input when it isn't editable, the action of
+    # the button around it that makes it editable, which is run if the touch
+    # is a tap. None otherwise. See start_editing().
+    touch_action = None
+
     # A (text, prefix length, caret position, IME text length) tuple describing
     # the text being displayed, with tags removed. It's used to convert between
     # positions in the content and positions in the displayed text. It's set
@@ -1715,6 +1720,7 @@ class Input(renpy.text.text.Text):
             self.drag_unit = replaces.drag_unit
             self.drag_origin = replaces.drag_origin
             self.touch_start = replaces.touch_start
+            self.touch_action = replaces.touch_action
 
         self.update_text(self.content, self.editable)
 
@@ -2472,6 +2478,74 @@ class Input(renpy.text.text.Text):
 
         return renpy.text.edit.snap_grapheme(self.content, rv)
 
+    def editing_action(self, x: int, y: int) -> Any:
+        """
+        Returns the action of the button that a click at (`x`, `y`) on this input clicks, if that
+        action only makes this input editable, as Toggle() and Enable() actions of its value do.
+        Otherwise, returns None.
+        """
+
+        if self.value is None or self.caret_map is None or not self.inside(x, y):
+            return None
+
+        action = getattr(renpy.display.focus.get_focused(), "action", None)
+        actions = action if isinstance(action, (list, tuple)) else [action]
+
+        if not actions:
+            return None
+
+        for a in actions:
+            if getattr(a, "input_value", None) != self.value:
+                return None
+
+            if getattr(a, "action", None) not in ("enable", "toggle"):
+                return None
+
+        return action
+
+    def start_editing(self, action: Any) -> None:
+        """
+        Runs `action`, the action of the button around this input that makes it editable,
+        and makes this input editable now, rather than when the interaction restarts.
+        This lets the click that made it editable place the caret, as clicking on a text box does in other programs.
+        """
+
+        focused = renpy.display.focus.get_focused()
+
+        if focused is not None:
+            renpy.exports.play(focused.style.activate_sound)
+
+        run(action)
+
+        # The caret map of the last render is kept, as the displayed text doesn't change when the input becomes
+        # editable: the caret is drawn over the text.
+        self.update_text(self.content, True)
+
+    def click_to_edit(self, ev: renpy.pygame.event.EventType, x: int, y: int) -> bool:
+        """
+        Called with events while this input isn't editable. When the mouse is pressed on it, and that
+        clicks a button that makes it editable, makes it editable and returns true, so that the press
+        places the caret and dragging selects text. Otherwise, returns false.
+        """
+
+        if ev.type != pygame.MOUSEBUTTONDOWN or ev.button != 1:
+            return False
+
+        action = self.editing_action(x, y)
+
+        if action is None:
+            return False
+
+        if getattr(ev, "touch", False):
+            # A touch may become a drag that scrolls, so the input is made editable when the finger is lifted,
+            # if the touch was a tap. The press is left to the button and any viewport around the input.
+            self.touch_start = (x, y, getattr(ev, "clicks", 1), False)
+            self.touch_action = action
+            return False
+
+        self.start_editing(action)
+        return True
+
     def end_drag(self) -> None:
         """
         Stops selecting text with the mouse.
@@ -2529,6 +2603,15 @@ class Input(renpy.text.text.Text):
 
             if ev.type == pygame.MOUSEBUTTONUP and ev.button == 1:
                 self.touch_start = None
+                action, self.touch_action = self.touch_action, None
+
+                if action is not None:
+                    # The input isn't editable. After a drag, the release is left to the button,
+                    # as it was before the touch reached this input.
+                    if moved:
+                        return False
+
+                    self.start_editing(action)
 
                 if not moved and self.caret_map is not None:
                     self.click(x, y, clicks)
@@ -2586,7 +2669,15 @@ class Input(renpy.text.text.Text):
         self.old_anchor_pos = self.anchor_pos
 
         if not self.editable:
-            return None
+            # A tap that may make this input editable.
+            if self.touch_action is not None:
+                if self.mouse_event(ev, x, y):
+                    raise renpy.display.core.IgnoreEvent()
+
+                return None
+
+            if not self.click_to_edit(ev, x, y):
+                return None
 
         edit_controls = any([
             map_event(ev, "input_jump_word_left"),
@@ -2812,7 +2903,9 @@ class Input(renpy.text.text.Text):
 
         self.render_size = (max(rv.width, self.pixel_width or 0), rv.height)
 
-        layout = self.get_layout() if self.editable else None
+        # An input with a value that isn't editable keeps its map too, as a click can make it editable.
+        # See start_editing.
+        layout = self.get_layout() if (self.editable or self.value is not None) else None
 
         if layout is None or self.inline_caret():
             self.caret_map = None
@@ -2830,6 +2923,7 @@ class Input(renpy.text.text.Text):
             ):
                 self.caret_map = renpy.text.edit.CaretMap(layout, text)
 
+        if self.caret_map is not None and self.editable:
             # Render the selection under the text and caret above the text
             text_render = rv
             rv = renpy.display.render.Render(text_render.width, text_render.height)

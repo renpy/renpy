@@ -103,6 +103,37 @@ screen input__toggle__screen():
             action NullAction()
 
 
+screen input__two_toggles__screen():
+    default first = "Eileen"
+    default last = "Sylvie"
+    default first_value = ScreenVariableInputValue("first", default=False)
+    default last_value = ScreenVariableInputValue("last", default=False)
+
+    vbox:
+        pos (100, 100)
+        spacing 20
+
+        button:
+            id "first_button"
+            xsize 300
+            action first_value.Toggle()
+
+            input:
+                id "first_input"
+                value first_value
+                xfill True
+
+        button:
+            id "last_button"
+            xsize 300
+            action last_value.Toggle()
+
+            input:
+                id "last_input"
+                value last_value
+                xfill True
+
+
 screen input__bidi__screen(text):
     default input_value = text
 
@@ -187,6 +218,29 @@ init python:
 
         current, editable = renpy.get_editable_input_value()
         return editable and current == renpy.get_screen("input__toggle__screen").scope["value"]
+
+    def input__two_toggles(name):
+        """
+        Returns the variable `name` of input__two_toggles__screen.
+        """
+
+        return renpy.get_screen("input__two_toggles__screen").scope[name]
+
+    def input__two_toggles_editable():
+        """
+        Returns "first" or "last", whichever input in input__two_toggles__screen is editable, or None.
+        """
+
+        current, editable = renpy.get_editable_input_value()
+
+        if not editable:
+            return None
+
+        for name in ("first", "last"):
+            if current == input__two_toggles(name + "_value"):
+                return name
+
+        return None
 
     def input__touch(screen, id, points):
         """
@@ -580,6 +634,57 @@ testsuite input:
         assert eval not input__toggle_editable()
 
         run Hide("input__toggle__screen")
+
+    testcase input_click_on_toggled_input_places_caret:
+        description "Clicking the text of an input in a button that toggles it makes it editable and places the caret where the player clicked, also when another input was being edited."
+
+        run Show("input__two_toggles__screen")
+        assert id "first_input"
+
+        click id "first_input" pos (0.0, 0.5)
+        type "X"
+        assert eval input__two_toggles("first") == "XEileen"
+
+        click id "last_input" pos (0.0, 0.5)
+        type "Y"
+        assert eval input__two_toggles("first") == "XEileen"
+        assert eval input__two_toggles("last") == "YSylvie"
+
+        # The release of the click isn't passed to the button, which would toggle the input off again.
+        assert eval input__two_toggles_editable() == "last"
+
+        run Hide("input__two_toggles__screen")
+
+    testcase input_drag_on_toggled_input_selects:
+        description "Dragging across the text of an input in a button that toggles it selects text from the press."
+
+        run Show("input__two_toggles__screen")
+        assert id "first_input"
+
+        drag id "first_input" pos (0.99, 0.5) to id "first_input" pos (0.0, 0.5)
+        type "J"
+        assert eval input__two_toggles("first") == "J"
+
+        run Hide("input__two_toggles__screen")
+
+    testcase input_tap_on_toggled_input_places_caret:
+        description "Tapping the text of an input in a button that toggles it makes it editable and places the caret, but a touch that moves doesn't."
+
+        run Show("input__two_toggles__screen")
+        assert id "first_input"
+
+        # input__touch sends events to the input alone, so the mouse focuses the button. It moves away first, as
+        # it may already be there.
+        move id "last_input" pos (0.0, 0.5)
+        move id "first_input" pos (0.0, 0.5)
+        $ input__touch("input__two_toggles__screen", "first_input", [ (1, 5), (100, 5) ])
+        assert eval input__two_toggles_editable() is None
+
+        $ input__touch("input__two_toggles__screen", "first_input", [ (1, 5) ])
+        type "X"
+        assert eval input__two_toggles("first") == "XEileen"
+
+        run Hide("input__two_toggles__screen")
 
     testcase input_mask_is_not_copied:
         description "Copying from a masked input, like a password, leaves the clipboard unchanged."
