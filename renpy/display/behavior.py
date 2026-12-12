@@ -2105,6 +2105,26 @@ class Input(renpy.text.text.Text):
 
         return pos
 
+    def unmask(self, pos: int) -> int:
+        """
+        Converts a position in the displayed text to a position in the
+        displayed text before the mask was applied.
+        """
+
+        mask_index = self.mask_index
+
+        if mask_index is None:
+            return pos
+
+        # Use the closest position before masking. Where the mask is empty,
+        # many positions are at the same place, and the last is used.
+        i = max(1, bisect_right(mask_index, pos))
+
+        if i < len(mask_index) and mask_index[i] - pos < pos - mask_index[i - 1]:
+            return i
+
+        return i - 1
+
     def from_displayed(self, pos: int) -> int:
         """
         Converts a position in the displayed text to a position in the content.
@@ -2112,18 +2132,7 @@ class Input(renpy.text.text.Text):
 
         _text, prefix_length, caret_pos, edit_length = self.displayed
 
-        if self.mask_index is not None:
-            # Use the closest position before masking. Where the mask is empty,
-            # many positions are at the same place, and the last is used.
-            mask_index = self.mask_index
-            i = max(1, bisect_right(mask_index, pos))
-
-            if i < len(mask_index) and mask_index[i] - pos < pos - mask_index[i - 1]:
-                pos = i
-            else:
-                pos = i - 1
-
-        pos -= prefix_length
+        pos = self.unmask(pos) - prefix_length
 
         if pos > caret_pos:
             pos = max(caret_pos, pos - edit_length)
@@ -2273,19 +2282,21 @@ class Input(renpy.text.text.Text):
         from the click extends the selection by.
         """
 
-        # Android risk, untested: Android keyboards keep the word being typed
-        # in composition (TEXTEDITING) until it is finished, and SDL has no
-        # way to tell the input method that the caret moved. A click during
-        # composition moves the caret but leaves the composition going, so
-        # the word is finished at the new position rather than the old one.
-        # The same can happen with Chinese and Japanese input methods.
-
         caret_map = self.caret_map
 
         if caret_map is None:
             raise RuntimeError("Clicking on an input with vertical text is not supported.")
 
-        pos = self.from_displayed(caret_map.index_at(x, y))
+        index = caret_map.index_at(x, y)
+
+        # Close the IME and commit the current text.
+        # On mobile platforms and the web, SDL can't close the input method,
+        # so a click during composition moves the caret, and the word is finished at
+        # the new position. This is untested on Android.
+        if self.edit_text and (renpy.windows or renpy.macintosh or renpy.linux):
+            pos = self.commit_composition(index)
+        else:
+            pos = self.from_displayed(index)
 
         unit: renpy.text.edit.SelectionUnit
         origin: tuple[int, int]
@@ -2310,6 +2321,51 @@ class Input(renpy.text.text.Text):
         self.goal_x = None
 
         return unit, origin
+
+    def commit_composition(self, index: int) -> int:
+        """
+        Ends composition with an input method. The text being composed is inserted at the
+        caret as if it had been typed, and the input method is closed.
+
+        Returns the position in the new content of `index`,
+        a position in the displayed text before the change.
+        """
+
+        _text, prefix_length, caret_pos, edit_length = self.displayed
+
+        # A position in the content with the composed text inserted at the caret.
+        pos = self.unmask(index) - prefix_length
+
+        text = self.filter_text(self.edit_text)
+        start, end = self.get_selection() or (caret_pos, caret_pos)
+
+        interface = renpy.display.interface
+        interface.text_editing = None
+        interface.set_text_editing_candidates(None)
+        pygame.key.clear_composition()
+
+        if text:
+            self.replace_selection(text, "insert")
+        else:
+            self.update_text(self.content, self.editable)
+            end = start
+
+        # Positions in the composed text are kept within the inserted text.
+        if caret_pos < pos < caret_pos + edit_length:
+            return start + min(pos - caret_pos, len(text))
+
+        if pos >= caret_pos + edit_length:
+            pos -= edit_length
+
+        # pos is now a position in the old content. Move it past the change.
+        if pos <= start:
+            rv = pos
+        elif pos >= end:
+            rv = pos - (end - start) + len(text)
+        else:
+            rv = start + len(text)
+
+        return renpy.text.edit.snap_grapheme(self.content, rv)
 
     def end_drag(self) -> None:
         """

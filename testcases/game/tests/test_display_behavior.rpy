@@ -115,6 +115,22 @@ screen input__masked__screen(mask="*"):
 
 init python:
 
+    import types as input__types
+
+    def input__compose(text, caret=None):
+        """
+        Makes the input in input__editing__screen show `text` as being composed with an input method,
+        as a TEXTEDITING event does.
+        """
+
+        d =renpy.get_displayable("input__editing__screen", "editing_input")
+
+        if caret is not None:
+            d.set_caret(caret)
+
+        renpy.display.interface.text_editing = input__types.SimpleNamespace(text=text, start=len(text), length=0)
+        d.update_text(d.content, d.editable)
+
     def input__clipboard():
         """
         Returns the text on the clipboard.
@@ -283,6 +299,37 @@ testsuite input:
         keysym "input_select_all"
         keysym "input_backspace"
         assert eval input__editing_value() == ""
+
+        run Hide("input__editing__screen")
+
+    testcase input_click_during_composition_inserts_it_first:
+        description "A click while an input method composes text inserts that text where it was typed, closes the input method, then moves the caret."
+
+        run Show("input__editing__screen")
+        assert id "editing_input"
+
+        type "ab"
+        $ input__compose("kana")
+        pause 0.1
+        click id "editing_input" pos (0.0, 0.5)
+        type "X"
+        assert eval input__editing_value() == "Xabkana"
+        assert eval renpy.display.interface.text_editing is None
+
+        run Hide("input__editing__screen")
+
+    testcase input_click_after_composition_lands_after_it:
+        description "A click after the text being composed puts the caret after it, once it is inserted."
+
+        run Show("input__editing__screen")
+        assert id "editing_input"
+
+        type "ab"
+        $ input__compose("kana", caret=1)
+        pause 0.1
+        click id "editing_input" pos (0.99, 0.5)
+        type "X"
+        assert eval input__editing_value() == "akanabX"
 
         run Hide("input__editing__screen")
 
