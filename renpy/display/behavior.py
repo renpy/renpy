@@ -1456,7 +1456,7 @@ def input_pre_event(ev: renpy.pygame.event.EventType, x: int, y: int) -> None:
     consume the event before the input sees it.
 
     Record mouse position on click, and end editing on release if Input didn't clear it.
-    Dragging a viewport does not stop editing. A click on a button whose action belongs
+    A click on a button whose action belongs
     to the same input value, like the button that toggles it, is left to that button.
     """
 

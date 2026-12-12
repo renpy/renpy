@@ -212,8 +212,7 @@ moves the caret and selects text rather than clicking the button.
 A click on the rest of the button, like its padding, stops editing.
 
 An input made editable by one of these actions also stops being editable when
-the player clicks anywhere other than the input. Dragging, as when scrolling a
-viewport, does not stop editing.
+the player clicks anywhere other than the input.
 
 .. include:: inc/input_value
 
