@@ -879,7 +879,9 @@ The input statement takes no parameters, and the following properties:
     An :ref:`input value <input-values>` object that this input uses.
     InputValue objects determine where the default value is taken from,
     what happens when the text is changed, what happens when enter is
-    pressed, and if the text is editable by default.
+    pressed, and if the text is editable by default. See
+    :ref:`input-values` for how to make an input editable only when the
+    player clicks a button.
 
     This should not be given at the same time as `default` and `changed`.
 
