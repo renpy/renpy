@@ -217,3 +217,46 @@ def test_renpy_statements_are_strict(parsed_expressions, mocker, statement):
 
     assert [(str(e), e.strict) for e, _ in parsed_expressions] == [("x = 1", True)]
     assert lexer.strict_expression is False
+
+
+# Name munging in string literals
+
+
+@pytest.mark.parametrize("munge_in_strings", [True, False])
+@pytest.mark.parametrize(
+    "source, expected_all, expected_attr_only",
+    [
+        # Plain strings are munged wherever they hold a name, as a control for the f-string cases.
+        ('$ x = "__x"', '$ x = "PFXx"', '$ x = "__x"'),
+        ('$ x = "{a.__b}"', '$ x = "{a.PFXb}"', '$ x = "{a.PFXb}"'),
+        # A name that appears only inside a replacement field is munged, like one anywhere else in the file.
+        ('$ x = f"{__secret}"', '$ x = f"{PFXsecret}"', '$ x = f"{__secret}"'),
+        ('$ x = f"{a.__b}"', '$ x = f"{a.PFXb}"', '$ x = f"{a.PFXb}"'),
+        ('$ x = f"{__a + __b}"', '$ x = f"{PFXa + PFXb}"', '$ x = f"{__a + __b}"'),
+        # The name follows a nested string, which has no `__` of its own.
+        ("$ x = f\"{d['k']}{__x}\"", "$ x = f\"{d['k']}{PFXx}\"", "$ x = f\"{d['k']}{__x}\""),
+        # A nested replacement field, inside a format spec.
+        ('$ x = f"{y:{__w}}"', '$ x = f"{y:{PFXw}}"', '$ x = f"{y:{__w}}"'),
+        # The name is outside the replacement field, which has always been munged.
+        ('$ x = f"__x{y}"', '$ x = f"PFXx{y}"', '$ x = f"__x{y}"'),
+        # A name is not munged when it is only part of a longer one.
+        ('$ x = f"{a__b}"', '$ x = f"{a__b}"', '$ x = f"{a__b}"'),
+    ],
+)
+def test_string_names_are_munged(mocker, munge_in_strings, source, expected_all, expected_attr_only):
+    """
+    A name beginning with two underscores is munged inside a string literal, including inside the replacement
+    fields of an f-string, so that `$ __secret = 1` and `f"{__secret}"` in one file refer to the same variable.
+
+    When config.munge_in_strings is false, only attribute and subscript forms (`.__b`, `[__b`) are munged. `PFX`
+    in the expected text stands for the filename prefix, which depends on the file name.
+    """
+
+    mocker.patch.object(renpy.config, "munge_in_strings", munge_in_strings)
+
+    prefix = renpy.lexer.munge_filename(renpy.lexer.elide_filename("game/x.rpy"))
+    expected = (expected_all if munge_in_strings else expected_attr_only).replace("PFX", prefix)
+
+    lines = renpy.lexer.list_logical_lines("game/x.rpy", source + "\n")
+
+    assert [text for _, _, text in lines] == [expected]

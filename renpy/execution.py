@@ -584,6 +584,10 @@ class Context(renpy.object.Object):
         if last:
             return
 
+        # These are called by run, which reports the script stack. Reporting it again would repeat it.
+        if name in ("handle_control_exception", "call"):
+            return []
+
         rv = []
 
         for i in self.call_location_stack:
@@ -696,6 +700,10 @@ class Context(renpy.object.Object):
 
             self.seen = False
 
+            # True if an exception handler has been given the chance to handle an error in this statement.
+            # A handler gets one chance, so one that jumps or calls to a missing label cannot loop.
+            handled = False
+
             try:
                 try:
                     check_infinite_loop()
@@ -728,31 +736,38 @@ class Context(renpy.object.Object):
                     # This could raise CONTROL_EXCEPTIONS that are handled
                     # as if it happened in node execute, or re-raise the
                     # original exception if no handler handled it.
+                    handled = True
                     self.handle_exception()
 
                 node = self.next_node
 
-            except renpy.game.JumpException as e:
-                node = renpy.game.script.lookup(e.args[0])
-                self.abnormal = True
+            except (renpy.game.JumpException, renpy.game.CallException) as e:
+                while True:
+                    try:
+                        node = self.handle_control_exception(e, node)
+                        break
 
-            except renpy.game.CallException as e:
-                if e.from_current:
-                    if (statement_start := getattr(node, "statement_start", None)) is None:
-                        statement_start = node
+                    except renpy.game.CONTROL_EXCEPTIONS:
+                        raise
 
-                    return_site = statement_start.name
+                    except Exception:
+                        # The target could not be resolved, such as a jump or call to a missing label. Handle it
+                        # as an error in the statement, so the creator and the player can recover from it, unless
+                        # a handler has already had its chance. In that case, the error is raised.
+                        if handled:
+                            raise
 
-                else:
-                    if self.next_node is None:
-                        raise Exception("renpy.call can't be used when the next node is undefined.")
+                        handled = True
 
-                    return_site = self.next_node.name
+                        try:
+                            self.handle_exception()
+                        except (renpy.game.JumpException, renpy.game.CallException) as handler_exception:
+                            # An exception handler jumped or called.
+                            e = handler_exception
+                            continue
 
-                node = self.call(e.label, return_site=return_site)
-                self.abnormal = True
-                renpy.store._args = e.args
-                renpy.store._kwargs = e.kwargs
+                        node = self.next_node
+                        break
 
             if self.seen:
                 if renpy.exports.is_seen_allowed():
@@ -768,6 +783,37 @@ class Context(renpy.object.Object):
 
         if self.rollback and renpy.game.log:
             renpy.game.log.complete()
+
+    def handle_control_exception(self, e, node):
+        """
+        Resolves the JumpException or CallException `e`, raised while executing `node`, and returns the node to
+        execute next. Raises an exception, with the context unchanged, if the target cannot be resolved, such as
+        when the label does not exist.
+        """
+
+        if isinstance(e, renpy.game.JumpException):
+            node = renpy.game.script.lookup(e.args[0])
+            self.abnormal = True
+            return node
+
+        if e.from_current:
+            if (statement_start := getattr(node, "statement_start", None)) is None:
+                statement_start = node
+
+            return_site = statement_start.name
+
+        else:
+            if self.next_node is None:
+                raise Exception("renpy.call can't be used when the next node is undefined.")
+
+            return_site = self.next_node.name
+
+        node = self.call(e.label, return_site=return_site)
+        self.abnormal = True
+        renpy.store._args = e.args
+        renpy.store._kwargs = e.kwargs
+
+        return node
 
     def mark_seen(self):
         """
@@ -787,6 +833,8 @@ class Context(renpy.object.Object):
         if return_site is None:
             return_site = self.current
 
+        previous = self.current
+
         self.call_location_stack.append(self.current)
 
         self.return_stack.append(return_site)
@@ -798,7 +846,17 @@ class Context(renpy.object.Object):
         renpy.store._args = None
         renpy.store._kwargs = None
 
-        return renpy.game.script.lookup(label)
+        try:
+            return renpy.game.script.lookup(label)
+        except renpy.game.CONTROL_EXCEPTIONS:
+            # config.missing_label_callback may jump elsewhere. Keep the frame, so a return from there comes back.
+            raise
+        except Exception:
+            # The label is looked up after the frame is pushed, as config.missing_label_callback may
+            # use renpy.dynamic. If that fails, remove the frame, so the context is as it was.
+            self.pop_call()
+            self.current = previous
+            raise
 
     def pop_call(self):
         """

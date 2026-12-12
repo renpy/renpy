@@ -56,6 +56,15 @@ Idle CPU usage no longer grows each time the game is reloaded, the language chan
 
 Changing the language correctly re-applies :var:`config.tts_substitutions`.
 
+:func:`renpy.invoke_in_new_context` restores dynamic variables when the function returns, instead of leaking them
+into the calling context, which could leave history recording off or overlays hidden after a yes/no prompt.
+
+Names beginning with two underscores are munged inside f-string replacement fields, as they are elsewhere in a file,
+instead of raising an error.
+
+Jumping or calling to a label that does not exist with :func:`renpy.jump`, :func:`renpy.call`, or the :func:`Jump` and
+:func:`Call` actions shows the error screen, as the jump statement does, instead of ending the game with a traceback.
+
 Other Changes
 -------------
 

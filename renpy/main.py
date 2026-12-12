@@ -531,6 +531,10 @@ def main():
         renpy.loadsave.init()
         log_clock("Reloading save slot metadata")
 
+        # The startup scans, including config.extra_savedirs added by init code, have now merged any pre-token
+        # persistent data. From here on, persistent data must carry a trusted signature.
+        renpy.savetoken.finish_upgrade()
+
         # Check some environment variables.
         renpy.game.less_memory = "RENPY_LESS_MEMORY" in os.environ
         renpy.game.less_mouse = "RENPY_LESS_MOUSE" in os.environ
