@@ -53,6 +53,7 @@
         import zipfile
 
         from renpy.ecsign import VerifyingKey
+        import renpy.mldsakey as mldsakey
         from renpy.update.common import FileList
         from renpy.update.update import Update
 
@@ -60,6 +61,11 @@
         index = (dest / "updates.json").read_bytes()
         key = VerifyingKey.from_pem((dest / "public_key.pem").read_bytes())
         key.verify((dest / "updates.ecdsa").read_bytes(), index)
+        mldsa_key = mldsakey.VerifyingKey.from_pem((dest / "public_key_mldsa.pem").read_bytes())
+
+        if not mldsa_key.verify((dest / "updates.mldsa").read_bytes(), index):
+            raise Exception("updates.mldsa does not verify with public_key_mldsa.pem.")
+
         packages = json.loads(index)
 
         class LocalUpdate(Update):

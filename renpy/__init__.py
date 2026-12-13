@@ -601,6 +601,7 @@ def import_all():
 
     import renpy.update
     import renpy.update.deferred
+    import renpy.update.signature
 
     try:
         import renpy.tfd

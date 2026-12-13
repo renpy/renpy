@@ -57,6 +57,14 @@ signature, and the persistent data is signed again. If a save file that needs ML
 the persistent data can't be written, this is done again the next time the game starts. On the web, where save files
 aren't checked, save files are left as they are, but the persistent data is still signed again.
 
+Updates built for games are also signed with ML-DSA-65, using a new ``update_mldsa.pem`` file that the launcher creates
+in the project's base directory the first time it builds updates, and that must be backed up with ``update.pem``. Upload
+the new ``updates.mldsa`` file with the other update files. Once a game has an ML-DSA public key
+(``update/key_mldsa.pem``, or ``public_key_mldsa.pem`` in a downloader game), it only installs updates with a valid
+``updates.mldsa``; games without one keep checking ``updates.ecdsa``. The updater uses the first place that has a key,
+so an upgraded downloader whose installed game still has only ``update/key.pem`` keeps using ECDSA until that game is
+updated. See :ref:`incompatible-8.6.3`.
+
 Translations
 ------------
 

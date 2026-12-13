@@ -808,7 +808,26 @@ init -1500 python in updater:
             if not os.path.exists(key):
                 key = os.path.join(config.basedir, "update", "key.pem")
 
-            if os.path.exists(key):
+            # If this game has an ML-DSA key, the ML-DSA signature is required, and
+            # the older ECDSA and RSA signatures are not consulted.
+            import renpy.update.signature as update_signature
+
+            mldsa_key = update_signature.find_key(self.updatedir, config.basedir)
+
+            if mldsa_key is not None:
+                require_verified = True
+
+                with open(mldsa_key, "rb") as f:
+                    mldsa_key_pem = f.read()
+
+                def fetch_mldsa_signature():
+                    # Reading one byte more than a signature lets verify detect a file that is too long.
+                    with urlopen(urlparse.urljoin(self.url, update_signature.SIGNATURE_FILENAME)) as sf:
+                        return sf.read(update_signature.SIGNATURE_BYTES + 1)
+
+                verified = update_signature.verify(updates_json, mldsa_key_pem, fetch_mldsa_signature, self.log)
+
+            if mldsa_key is None and os.path.exists(key):
                 require_verified = True
 
                 self.log.write("Verifying with ECDSA.\n")
@@ -837,7 +856,7 @@ init -1500 python in updater:
                         traceback.print_exc(None, self.log)
 
             # Old-style RSA signature.
-            if self.public_key is not None:
+            if mldsa_key is None and self.public_key is not None:
                 require_verified = True
 
                 self.log.write("Verifying with RSA.\n")

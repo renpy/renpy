@@ -113,6 +113,7 @@ cache/
 
 # Updater.
 update.pem
+update_mldsa.pem
 
 # Steam.
 steam_appid.txt
