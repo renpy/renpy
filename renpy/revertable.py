@@ -165,6 +165,7 @@ class RevertableList(list):
     __iadd__ = mutator(list.__iadd__)
     __imul__ = mutator(list.__imul__)
     append = mutator(list.append)
+    clear = mutator(list.clear)
     extend = mutator(list.extend)
     insert = mutator(list.insert)
     pop = mutator(list.pop)
@@ -198,9 +199,6 @@ class RevertableList(list):
 
     def copy(self):
         return self[:]
-
-    def clear(self):
-        del self[:]
 
     def _clean(self):
         """
