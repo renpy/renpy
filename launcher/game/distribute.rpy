@@ -716,6 +716,11 @@ fix_dlc("renios", "renios")
                 self.log.close()
                 return
 
+            # If no package being built has updates (like a web build), there is nothing to index, and writing an
+            # updates.json that lists no packages would replace the one an earlier build placed in the destination.
+            if not any(p["update"] for p in build_packages):
+                self.build_update = False
+
             if self.mldsa_pem_missing and self.needs_mldsa_pem(build_packages, force_format):
                 raise Exception(
                     "{} does not exist. It is used to sign updates with ML-DSA, and must be the same file for every "
@@ -820,9 +825,7 @@ fix_dlc("renios", "renios")
             update/key_mldsa.pem into a package. The latter must match the condition in make_package.
             """
 
-            # A build of packages that aren't updated (like web) still writes an updates.json that lists no
-            # packages. That file has nothing to protect, so it doesn't need the key.
-            if self.build_update and any(p["update"] for p in build_packages):
+            if self.build_update:
                 return True
 
             for p in build_packages:
@@ -1803,17 +1806,7 @@ fix_dlc("renios", "renios")
             with open(fn, "wb") as f:
                 f.write(signing_key.sign(update_data))
 
-            # Write the ML-DSA signature, which clients that have an ML-DSA public key require. The key is only
-            # missing when no package has updates (see needs_mldsa_pem).
-            if self.mldsa_pem_missing:
-
-                # A signature left by an earlier build doesn't match the updates.json just written.
-                fn = os.path.join(self.destination, "updates.mldsa")
-                if os.path.exists(fn):
-                    os.unlink(fn)
-
-                return
-
+            # Write the ML-DSA signature, which clients that have an ML-DSA public key require.
             import renpy.mldsakey as mldsakey
 
             with open(self.find_update_mldsa_pem(), "rb") as f:

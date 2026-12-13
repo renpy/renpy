@@ -66,6 +66,14 @@ new version of the game by other means. Games that have an ML-DSA public key
 check only ``update_mldsa.pem``, and other games check only ``update.pem``. Ren'Py does not include these files in
 the distributions it builds.
 
+The default :file:`.gitignore` for new projects excludes both files. If your
+project was created with Ren'Py 8.6.2 or earlier and is kept in Git, add them
+to its :file:`.gitignore`. Git keeps tracking a file that has already been
+committed, so if a key has been, also run ``git rm --cached update.pem`` (or
+``update_mldsa.pem``), which keeps your copy of the file, and commit the
+change. The key remains in the repository's history, where anyone with access
+to the repository can read it.
+
 .. warning::
 
     Ren'Py 8.6.2 and earlier don't know that ``update_mldsa.pem`` is private.

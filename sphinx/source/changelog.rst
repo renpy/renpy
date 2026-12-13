@@ -40,6 +40,13 @@ Jumping or calling to a label that does not exist with :func:`renpy.jump`, :func
 When a game has no ``input`` screen, :func:`renpy.input` now honors its `copypaste`, `mask`,
 `pixel_width`, and `multiline` arguments.
 
+Building a game for the web leaves the update files from an earlier build in place, instead of replacing
+``updates.json`` with one that lists no packages.
+
+The default :file:`.gitignore` for new projects excludes the private keys used to sign updates, ``update.pem`` and
+``update_mldsa.pem``. In an existing project that is kept in Git, add both files to :file:`.gitignore`, and see
+:doc:`updater` if either has already been committed.
+
 Other Changes
 -------------
 
