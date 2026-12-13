@@ -65,6 +65,9 @@ the new ``updates.mldsa`` file with the other update files. Once a game has an M
 so an upgraded downloader whose installed game still has only ``update/key.pem`` keeps using ECDSA until that game is
 updated. See :ref:`incompatible-8.6.3`.
 
+The launcher requires ML-DSA-65 signatures on the installer scripts it downloads to add extensions, such as Visual
+Studio Code support.
+
 Translations
 ------------
 

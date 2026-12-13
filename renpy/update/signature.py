@@ -90,7 +90,8 @@ def verify(
     log: TextIO | None = None,
 ) -> bool:
     """
-    Returns True if updates.json is signed with the ML-DSA-65 key `key_pem`.
+    Returns True if updates.json is signed with the ML-DSA-65 key `key_pem`. The launcher also uses this to verify
+    extension manifests, passing a manifest as `updates_json`.
 
     `updates_json`
         The bytes of updates.json, exactly as downloaded.

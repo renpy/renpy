@@ -455,22 +455,27 @@ def manifest(url, renpy=False, insecure=False):
         If true, verification is disabled.
     """
 
-    import renpy.ecsign as ecdsa
-
     download(url, "temp:manifest.py")
 
     with open(_path("temp:manifest.py"), "rb") as f:
         manifest = f.read()
 
     if not insecure:
-        download(url + ".sig", "temp:manifest.py.sig")
+        # The manifest must have a valid ML-DSA signature (url + ".mldsa"). The ECDSA signature (url + ".sig") is
+        # still published for older launchers, but is not checked, so that it can't be used to get around ML-DSA.
+        from renpy.update import signature
 
-        with open(_path("temp:manifest.py.sig"), "rb") as f:
+        # Downloaded here, rather than by verify, so that download errors are reported as such, and so that a quit
+        # or other control exception raised while the download progress is shown isn't taken as a bad signature.
+        download(url + ".mldsa", "temp:manifest.py.mldsa")
+
+        with open(_path("temp:manifest.py.mldsa"), "rb") as f:
             sig = f.read()
 
-        key = ecdsa.VerifyingKey.from_pem(_renpy.exports.open_file("renpy_ecdsa_public.pem").read())
+        with _renpy.exports.open_file("renpy_mldsa_public.pem") as f:
+            key_pem = f.read()
 
-        if not key.verify(sig, manifest):
+        if not signature.verify(manifest, key_pem, lambda: sig):
             error(_("The manifest signature is not valid."))
             return
 
