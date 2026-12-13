@@ -24,6 +24,7 @@ from typing import Any
 from concurrent.futures import Future
 import os
 import copy
+import hashlib
 import time
 import zlib
 import weakref
@@ -216,24 +217,91 @@ def find_changes():
     return rv
 
 
+def back_up_file(filename: str, data: bytes) -> None:
+    """
+    Keeps a copy of a persistent file that could not be loaded, as it will be
+    overwritten when the persistent data is next saved. `data` is the contents
+    of `filename`.
+
+    The copy is placed in the same directory, and is named for its contents,
+    as the same file is found again each time the save location is scanned.
+    The full path of the first copy is stored in
+    renpy.session["persistent_backup"]. The original is left in place, as the
+    directory may be synced with other devices.
+
+    An error is logged if possible, and not raised, so that the game still
+    starts.
+    """
+
+    if not data:
+        return
+
+    filename = os.path.abspath(filename)
+    digest = hashlib.sha256(data).hexdigest()[:16]
+    backup_fn = os.path.join(os.path.dirname(filename), f"persistent-{digest}.bak")
+    backup_tmp = backup_fn + renpy.savelocation.tmp
+
+    try:
+        with renpy.savelocation.disk_lock:
+            is_new = not os.path.exists(backup_fn)
+
+            if is_new:
+                try:
+                    with open(backup_tmp, "wb") as f:
+                        f.write(data)
+
+                    # Not every filesystem allows this, and the copy is more important.
+                    try:
+                        st = os.stat(filename)
+                        os.utime(backup_tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+                    except OSError:
+                        pass
+
+                    os.replace(backup_tmp, backup_fn)
+                except BaseException:
+                    renpy.savetoken.remove_temporary_file(backup_tmp)
+                    raise
+
+                renpy.util.expose_file(backup_fn)
+                renpy.savelocation.syncfs()
+
+        renpy.session.setdefault("persistent_backup", backup_fn)
+
+        if is_new:
+            renpy.display.log.write("Persistent data in %s was not loaded. It was copied to %s.", filename, backup_fn)
+
+    except Exception:
+        # The log can be on the same full disk.
+        try:
+            renpy.display.log.write("Backing up persistent data in %s:", filename)
+            renpy.display.log.exception()
+        except Exception:
+            pass
+
+
 def load(filename):
     """
     Loads persistence data from `filename`. Returns None if the data
     could not be loaded, or a Persistent object if it could be
-    loaded.
+    loaded. A file that exists but could not be loaded is backed up.
     """
 
     if not os.path.exists(filename):
         return None
 
+    data = b""
+
     # Unserialize the persistent data.
     try:
         with open(filename, "rb") as f:
-            do = zlib.decompressobj()
-            s = do.decompress(f.read())
+            data = f.read()
 
-            if not renpy.savetoken.check_persistent(s, do.unused_data.decode("utf-8")):
-                return None
+        do = zlib.decompressobj()
+        s = do.decompress(data)
+
+        if not renpy.savetoken.check_persistent(s, do.unused_data.decode("utf-8")):
+            back_up_file(filename, data)
+            return None
 
         persistent = loads(s)
 
@@ -244,6 +312,7 @@ def load(filename):
         except Exception:
             pass
 
+        back_up_file(filename, data)
         return None
 
     persistent._update()

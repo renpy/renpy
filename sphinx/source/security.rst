@@ -31,10 +31,12 @@ persistent files it creates with an ML-DSA-65 key kept on the player's
 computer. A file is trusted if it is signed with a key from this computer,
 a key the player chose to trust, or a key in :var:`config.save_token_keys`.
 Ren'Py asks the player before loading a save file that isn't trusted, and
-ignores persistent data that isn't. Save and persistent files written by
-Ren'Py 7.6 through 7.8 or 8.1 through 8.6.2 are signed with ECDSA, and those
-signatures are trusted unless :var:`config.save_token_ecdsa` is False. On the
-web, save files are not checked.
+ignores persistent data that isn't, after :ref:`backing it up <persistent-backup>`.
+Files are also signed with ECDSA, the only kind of signature written by
+Ren'Py 7.6 through 7.8 and 8.1 through 8.6.2, and either signature is enough
+for a file to be trusted. Setting :var:`config.save_token_ecdsa` to False stops
+Ren'Py from writing and trusting ECDSA signatures. On the web, save files are
+not checked.
 
 Save and persistent files are not designed to be shared between players,
 and so those files may contain information about you and your computer.

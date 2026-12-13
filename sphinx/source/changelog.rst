@@ -53,16 +53,14 @@ Other Changes
 Ren'Py includes an implementation of ML-DSA-65, a public-key signature algorithm designed to resist attacks by
 quantum computers. New save files and persistent data are signed with it.
 
-By default, ECDSA signatures are no longer written for new files, though existing save files keep theirs. Versions of
-Ren'Py with save tokens (7.6 through 7.8, and 8.1 through 8.6.2) refuse to load a save file with only ML-DSA signatures,
-even if the player confirms the warning, and discard persistent data with only ML-DSA signatures. Setting
-:var:`config.save_token_ecdsa_sign` to True also writes ECDSA signatures, which keeps the files compatible with those
-versions. :var:`config.save_token_ecdsa` controls whether ECDSA signatures are accepted.
+By default, these files are also signed with ECDSA, so that earlier versions of Ren'Py can load them, and the first time
+a game runs on a device, ML-DSA signatures are added to the existing save files that have a trusted signature, and the
+persistent data is signed again. Setting :var:`config.save_token_ecdsa` to False turns off both, and the player is then
+asked before loading a save file that only has an ECDSA signature. This is best for new games, as players who update a
+game released with an earlier version of Ren'Py would lose their persistent data.
 
-The first time a game starts after updating, ML-DSA signatures are added to the existing save files that have a trusted
-signature, and the persistent data is signed again. If a save file that needs ML-DSA signatures can't be rewritten, or
-the persistent data can't be written, this is done again the next time the game starts. On the web, where save files
-aren't checked, save files are left as they are, but the persistent data is still signed again.
+When persistent data can't be loaded, because it is damaged or isn't signed with a trusted key, Ren'Py keeps a copy of
+it, and stores the path of the copy in ``renpy.session["persistent_backup"]``. See :ref:`persistent-backup`.
 
 Updates built for games are also signed with ML-DSA-65, using a new ``update_mldsa.pem`` file that the launcher creates
 in the project's base directory the first time it builds updates, and that must be backed up with ``update.pem``. Upload

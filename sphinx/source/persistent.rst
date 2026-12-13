@@ -79,6 +79,19 @@ union of that set when merging data. ::
 
         renpy.register_persistent('endings', merge_endings)
 
+.. _persistent-backup:
+
+Persistent Data That Can't Be Loaded
+------------------------------------
+
+Ren'Py ignores a persistent file that is damaged, or that isn't signed with a
+trusted key, as described in :doc:`security`. As the file will be replaced when
+the persistent data is next saved, Ren'Py first copies it to a file in the same
+directory, named ``persistent-`` followed by 16 hexadecimal digits and
+``.bak``. Ren'Py never deletes these copies. They aren't included in Ren'Py Sync
+uploads, Wavedash cloud saves, or saves exported from the web version of a game.
+Other services that back up or sync the save directory may include them.
+
 Persistent Functions
 --------------------
 

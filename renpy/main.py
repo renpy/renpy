@@ -537,8 +537,8 @@ def main():
         renpy.savetoken.upgrade_all_savefiles_mldsa()
 
         # The startup scans, including config.extra_savedirs added by init code, have now merged any pre-token
-        # persistent data. Re-sign the persistent data in every location now, as the old signatures might not be
-        # accepted after this, and only record the one-time ML-DSA upgrade as done if that worked.
+        # persistent data. If the one-time ML-DSA upgrade is under way, re-sign the persistent data in every location,
+        # and only record the upgrade as done if that worked.
         # From here on, persistent data must carry a trusted signature.
         if renpy.savetoken.mldsa_upgrade:
             renpy.savetoken.finish_upgrade(record_mldsa=renpy.savetoken.resign_persistent())

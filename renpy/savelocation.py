@@ -817,7 +817,8 @@ def init():
 def zip_saves():
     """
     This is called directly from Javascript, to zip up the savegames
-    to /savegames.zip.
+    to /savegames.zip. This leaves out .bak files, which are backups of
+    persistent files that could not be loaded.
     """
 
     import zipfile
@@ -827,6 +828,9 @@ def zip_saves():
 
     with zipfile.ZipFile("savegames.zip", "w", zipfile.ZIP_DEFLATED) as zf:
         for fn in p.rglob("*"):
+            if fn.name.endswith(".bak"):
+                continue
+
             zf.write(fn, fn.relative_to(p))
 
     return True

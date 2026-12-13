@@ -56,7 +56,6 @@ def tokens(tmp_path, mocker):
     mocker.patch.object(renpy.savetoken, "should_upgrade", True)
     mocker.patch.object(renpy.savetoken, "mldsa_upgrade", False)
     mocker.patch.object(renpy.config, "save_token_ecdsa", True)
-    mocker.patch.object(renpy.config, "save_token_ecdsa_sign", False)
 
     renpy.savetoken.create_token(keys_fn)
     renpy.savetoken.load_tokens(keys_fn)
@@ -159,7 +158,7 @@ def test_finish_upgrade_without_token_dir_keeps_exemption(mocker):
 def sign_ecdsa(data, signing_key_der=None):
     """
     Returns a block holding only an ECDSA signature line of `data`, made with the current token's ECDSA signing key
-    or with `signing_key_der`, whatever config.save_token_ecdsa_sign is.
+    or with `signing_key_der`, whatever config.save_token_ecdsa is.
     """
 
     sk = ecdsa.SigningKey.from_der(signing_key_der or renpy.savetoken.signing_keys[0])
@@ -225,24 +224,23 @@ def old_verify_data(data, signatures, verifying_keys):
 # Signing.
 
 
-def test_sign_data_writes_only_mldsa_by_default(tokens):
+def test_sign_data_writes_only_mldsa_without_ecdsa(tokens):
     """
-    New data is signed with ML-DSA alone unless config.save_token_ecdsa_sign is set, so that it no longer carries
-    the older algorithm.
+    With config.save_token_ecdsa false, new data is signed with ML-DSA alone.
     """
+
+    renpy.config.save_token_ecdsa = False
 
     kinds = [renpy.savetoken.decode_line(i)[0] for i in renpy.savetoken.sign_data(DATA).splitlines()]
 
     assert kinds == ["mldsa-signature"]
 
 
-def test_sign_data_with_ecdsa_sign_is_readable_by_old_engines(tokens):
+def test_sign_data_with_ecdsa_is_readable_by_old_engines(tokens):
     """
-    With config.save_token_ecdsa_sign, the ECDSA signature comes first and the ML-DSA one follows, and a verifier
+    With config.save_token_ecdsa, the ECDSA signature comes first and the ML-DSA one follows, and a verifier
     that behaves like the earlier versions of Ren'Py accepts the result, ignoring the ML-DSA line.
     """
-
-    renpy.config.save_token_ecdsa_sign = True
 
     signatures = renpy.savetoken.sign_data(DATA)
     kinds = [renpy.savetoken.decode_line(i)[0] for i in signatures.splitlines()]
@@ -284,25 +282,11 @@ def test_ecdsa_rejected_when_disabled(tokens):
     assert not renpy.savetoken.verify_data(DATA, ecdsa_only)
     assert not renpy.savetoken.check_persistent(DATA, ecdsa_only)
 
-    renpy.config.save_token_ecdsa_sign = True
-    both = renpy.savetoken.sign_data(DATA)
+    both = ecdsa_only + renpy.savetoken.sign_mldsa(DATA)
 
     assert renpy.savetoken.check_persistent(DATA, both)
-    assert renpy.savetoken.check_persistent(DATA, renpy.savetoken.sign_data(DATA).splitlines()[1] + "\n")
+    assert renpy.savetoken.check_persistent(DATA, renpy.savetoken.sign_mldsa(DATA))
     assert not renpy.savetoken.check_persistent(b"other data", both)
-
-
-def test_ecdsa_accepted_during_mldsa_upgrade(tokens):
-    """
-    Until the one-time ML-DSA upgrade is finished, ECDSA signatures are accepted even if config.save_token_ecdsa is
-    false, as the existing saves have no other kind.
-    """
-
-    renpy.config.save_token_ecdsa = False
-    renpy.savetoken.mldsa_upgrade = True
-
-    assert renpy.savetoken.verify_data(DATA, sign_ecdsa(DATA))
-    assert not renpy.savetoken.verify_data(DATA, sign_ecdsa(DATA), allow_ecdsa=False)
 
 
 def test_allow_ecdsa_argument_overrides_config(tokens):
@@ -408,7 +392,6 @@ def init_env(tmp_path, mocker):
     mocker.patch.object(renpy.config, "save_directory", "test-game-1")
     mocker.patch.object(renpy.config, "save_token_keys", [])
     mocker.patch.object(renpy.config, "save_token_ecdsa", True)
-    mocker.patch.object(renpy.config, "save_token_ecdsa_sign", False)
 
     fake_main = types.SimpleNamespace(path_to_saves=lambda gamedir, *args: str(token_dir))
     mocker.patch.object(renpy, "__main__", fake_main, create=True)
@@ -485,7 +468,6 @@ def test_old_engines_can_read_new_files(init_env):
     the ECDSA kinds of line: it doesn't raise, and it finds the ECDSA key, and its signature when one is written.
     """
 
-    renpy.config.save_token_ecdsa_sign = True
     renpy.savetoken.init_tokens()
 
     keys_fn = str(init_env / "security_keys.txt")
@@ -612,16 +594,11 @@ def saves(init_env, tmp_path, mocker):
     return save_dir
 
 
-@pytest.mark.parametrize("ecdsa_sign", [False, True])
-def test_upgrade_adds_mldsa_signature_to_trusted_save(saves, ecdsa_sign):
+def test_upgrade_adds_mldsa_signature_to_trusted_save(saves):
     """
     The one-time upgrade keeps the save's ECDSA line byte for byte and adds an ML-DSA line that verifies, leaves the
-    other members, their dates and compression, and the modification time alone. This holds even when ECDSA is
-    neither accepted nor written, because the upgrade has to read the old signature.
+    other members, their dates and compression, and the modification time alone.
     """
-
-    renpy.config.save_token_ecdsa = False
-    renpy.config.save_token_ecdsa_sign = ecdsa_sign
 
     assert renpy.savetoken.mldsa_upgrade
 
@@ -711,6 +688,78 @@ def test_upgrade_runs_once_per_game(saves):
     renpy.savetoken.upgrade_all_savefiles_mldsa()
 
     assert b"mldsa-signature" in read_members(second)["signatures"][0]
+
+
+def test_no_upgrade_without_ecdsa(saves):
+    """
+    With config.save_token_ecdsa false, neither one-time upgrade happens, even for a game that has been through
+    neither: ECDSA-only and unsigned saves are not changed, persistent data signed only with ECDSA or not at all is
+    rejected from the start, and nothing is recorded. So if the game is later run with it true, the upgrades happen
+    then.
+    """
+
+    token_dir = Path(renpy.savetoken.token_dir)
+    (token_dir / "upgraded.txt").unlink()
+
+    log = b"the log"
+    signed = saves / "1-1.save"
+    unsigned = saves / "1-2.save"
+
+    make_save(str(signed), log, sign_ecdsa(log))
+    make_save(str(unsigned), log, None)
+
+    before = {i: i.read_bytes() for i in (signed, unsigned)}
+
+    def start_game():
+        """Does what main.py does to the tokens and save files as the game starts."""
+
+        renpy.savetoken.init_tokens()
+        renpy.savetoken.upgrade_all_savefiles()
+        renpy.savetoken.upgrade_all_savefiles_mldsa()
+
+    renpy.config.save_token_ecdsa = False
+    start_game()
+
+    assert not renpy.savetoken.check_persistent(DATA, "")
+    assert not renpy.savetoken.check_persistent(DATA, sign_ecdsa(DATA))
+    assert renpy.savetoken.check_persistent(DATA, renpy.savetoken.sign_data(DATA))
+
+    renpy.savetoken.finish_upgrade()
+
+    assert {i: i.read_bytes() for i in before} == before
+    assert not (token_dir / "upgraded.txt").exists()
+    assert not (token_dir / "upgraded_mldsa.txt").exists()
+
+    # A later version of the game allows ECDSA.
+    renpy.config.save_token_ecdsa = True
+    start_game()
+
+    assert renpy.savetoken.check_persistent(DATA, "")
+
+    renpy.savetoken.finish_upgrade()
+
+    for fn in before:
+        signatures = read_members(str(fn))["signatures"][0].decode()
+        assert renpy.savetoken.verify_data(log, signatures, allow_ecdsa=False)
+
+    assert (token_dir / "upgraded.txt").read_text() == "test-game-1\n"
+    assert (token_dir / "upgraded_mldsa.txt").read_text() == "test-game-1\n"
+
+
+def test_persistent_accepted_without_save_directory_or_ecdsa(init_env, mocker):
+    """
+    A game with no config.save_directory has no keys, so its persistent data is never signed, and has to be accepted
+    even when config.save_token_ecdsa is false.
+    """
+
+    mocker.patch.object(renpy.savetoken, "token_dir", None)
+    renpy.config.save_directory = None
+    renpy.config.save_token_ecdsa = False
+
+    renpy.savetoken.init_tokens()
+    renpy.savetoken.finish_upgrade()
+
+    assert renpy.savetoken.check_persistent(DATA, renpy.savetoken.sign_data(DATA))
 
 
 def test_upgrade_leaves_untrusted_and_unsigned_saves_alone(saves):
@@ -1013,7 +1062,7 @@ def test_upgrade_preserves_nanosecond_mtime_and_mode(saves):
 def resign(tokens, real_location, mocker):
     """
     Starts the ML-DSA upgrade of a game whose persistent data is in two save locations, as when one is the sync
-    directory, with ECDSA accepted only because of the upgrade. Returns the two directories.
+    directory. Returns the two directories.
     """
 
     other = real_location.parent / "sync-saves"
@@ -1021,7 +1070,6 @@ def resign(tokens, real_location, mocker):
 
     mocker.patch.object(renpy.savetoken, "mldsa_upgrade", True)
     mocker.patch.object(renpy.config, "save_directory", "test-game-1")
-    renpy.config.save_token_ecdsa = False
 
     # What startup records of the persistent data, to find out what changed.
     backup = {k: renpy.persistent.safe_deepcopy(v, k) for k, v in vars(renpy.game.persistent).items()}
@@ -1041,7 +1089,7 @@ def load_persistent_file(directory):
 def test_resign_persistent_signs_every_location(resign):
     """
     Persistent data that only has ECDSA signatures, in each active location, is written again with ML-DSA
-    signatures, which are still accepted once ECDSA ones aren't, and the upgrade can be recorded.
+    signatures, which are still accepted if the game stops accepting ECDSA ones, and the upgrade can be recorded.
     """
 
     import zlib
@@ -1056,7 +1104,6 @@ def test_resign_persistent_signs_every_location(resign):
 
     renpy.loadsave.location.scan()
 
-    # The old data is only accepted while the upgrade is under way.
     assert load_persistent_file(first) is not None
 
     signed = renpy.savetoken.resign_persistent()
@@ -1064,6 +1111,8 @@ def test_resign_persistent_signs_every_location(resign):
     assert signed
 
     renpy.savetoken.finish_upgrade(record_mldsa=signed)
+
+    renpy.config.save_token_ecdsa = False
 
     for directory in resign:
         loaded = load_persistent_file(directory)
@@ -1278,6 +1327,20 @@ def test_check_load_with_ecdsa_disabled_treats_ecdsa_save_as_unsigned(prompts, d
     assert ec_sk.verifying_key.to_der() not in renpy.savetoken.verifying_keys
 
 
+@pytest.mark.parametrize("accept", [True, False])
+def test_check_load_with_ecdsa_disabled_asks_about_unsigned_save(prompts, accept):
+    """
+    With config.save_token_ecdsa false, a save with no signatures loads only if the user accepts the warning.
+    """
+
+    renpy.config.save_token_ecdsa = False
+    renpy.savetoken.finish_upgrade()
+    prompts["unknown"] = accept
+
+    assert renpy.savetoken.check_load(DATA, "") == accept
+    assert prompts["asked"] == ["unknown"]
+
+
 def test_check_load_with_ecdsa_disabled_still_offers_mldsa_key(prompts):
     """
     With config.save_token_ecdsa false, a save with both kinds of signature offers only its ML-DSA key.
@@ -1395,6 +1458,7 @@ def real_location(tmp_path, mocker):
     mocker.patch.object(renpy.persistent, "pending_save", False)
     mocker.patch.object(renpy.persistent, "persistent_mtime", 0)
     mocker.patch.object(renpy, "emscripten", False)
+    mocker.patch.object(renpy, "session", {})
 
     persistent = renpy.persistent.Persistent()
     persistent.score = 42
@@ -1415,6 +1479,15 @@ def real_location(tmp_path, mocker):
     return directory
 
 
+def get_backups(directory):
+    """
+    Returns the paths of everything in `directory` that isn't the persistent file itself, which should only be the
+    backups of persistent files that could not be loaded.
+    """
+
+    return sorted(i for i in directory.iterdir() if i.name != "persistent")
+
+
 def get_kinds(signatures):
     """
     Returns the kinds of the lines of `signatures`.
@@ -1424,18 +1497,17 @@ def get_kinds(signatures):
 
 
 @pytest.mark.parametrize(
-    ("ecdsa_sign", "kinds"), [(False, ["mldsa-signature"]), (True, ["signature", "mldsa-signature"])]
+    ("use_ecdsa", "kinds"), [(False, ["mldsa-signature"]), (True, ["signature", "mldsa-signature"])]
 )
-@pytest.mark.parametrize("accept_ecdsa", [True, False])
-def test_save_round_trip(tokens, real_location, ecdsa_sign, kinds, accept_ecdsa):
+@pytest.mark.parametrize("later_ecdsa", [True, False])
+def test_save_round_trip(tokens, real_location, use_ecdsa, kinds, later_ecdsa):
     """
     A save written by SaveRecord through a FileLocation, then loaded from the location, is accepted by check_load
-    without a prompt, with the signatures that config.save_token_ecdsa_sign asks for, and whether or not ECDSA
-    signatures are accepted.
+    without a prompt, with the signatures that config.save_token_ecdsa asks for. This holds when a later release of
+    the game changes config.save_token_ecdsa before the save is loaded.
     """
 
-    renpy.config.save_token_ecdsa_sign = ecdsa_sign
-    renpy.config.save_token_ecdsa = accept_ecdsa
+    renpy.config.save_token_ecdsa = use_ecdsa
 
     log = b"the log of a real save"
     renpy.loadsave.location.save("1-1", renpy.loadsave.SaveRecord(None, "", "{}", log))
@@ -1444,6 +1516,9 @@ def test_save_round_trip(tokens, real_location, ecdsa_sign, kinds, accept_ecdsa)
 
     assert loaded_log == log
     assert get_kinds(signatures) == kinds
+
+    renpy.config.save_token_ecdsa = later_ecdsa
+
     assert renpy.savetoken.check_load(loaded_log, signatures)
 
     # A save that was changed after it was signed is not accepted without asking.
@@ -1451,23 +1526,27 @@ def test_save_round_trip(tokens, real_location, ecdsa_sign, kinds, accept_ecdsa)
         renpy.savetoken.check_load(b"tampered log", signatures)
 
 
-@pytest.mark.parametrize("ecdsa_sign", [False, True])
-@pytest.mark.parametrize("accept_ecdsa", [True, False])
-def test_persistent_round_trip(tokens, real_location, ecdsa_sign, accept_ecdsa):
+@pytest.mark.parametrize("use_ecdsa", [True, False])
+@pytest.mark.parametrize("later_ecdsa", [True, False])
+def test_persistent_round_trip(tokens, real_location, use_ecdsa, later_ecdsa):
     """
     Persistent data saved through renpy.persistent to a FileLocation loads again, with its value, whatever
-    config.save_token_ecdsa_sign and config.save_token_ecdsa are, since it always has an ML-DSA signature.
+    config.save_token_ecdsa is when it is saved and loaded, since it always has an ML-DSA signature. As it loads, it
+    isn't backed up.
     """
 
-    renpy.config.save_token_ecdsa_sign = ecdsa_sign
-    renpy.config.save_token_ecdsa = accept_ecdsa
+    renpy.config.save_token_ecdsa = use_ecdsa
 
     renpy.persistent.save()
+
+    renpy.config.save_token_ecdsa = later_ecdsa
 
     loaded = renpy.persistent.load(str(real_location / "persistent"))
 
     assert loaded is not None
     assert loaded.score == 42
+    assert get_backups(real_location) == []
+    assert "persistent_backup" not in renpy.session
 
 
 @pytest.mark.parametrize("accept_ecdsa", [True, False])
@@ -1487,3 +1566,179 @@ def test_persistent_with_only_an_ecdsa_signature(tokens, real_location, accept_e
     loaded = renpy.persistent.load(str(real_location / "persistent"))
 
     assert (loaded is not None) == accept_ecdsa
+
+
+# Backups of persistent files that could not be loaded.
+
+
+def make_untrusted_persistent(score):
+    """
+    Returns the contents of a valid persistent file with the given score, signed by another device.
+    """
+
+    import zlib
+
+    persistent = renpy.persistent.Persistent()
+    persistent.score = score
+    data = renpy.persistent.dumps(persistent, bad_reduction_name="persistent")
+
+    return zlib.compress(data) + sign_mldsa_with(data, mldsakey.SigningKey.generate()).encode("utf-8")
+
+
+def make_signed_garbage():
+    """
+    Returns the contents of a persistent file that this device signed, but that can't be unpickled.
+    """
+
+    import zlib
+
+    return zlib.compress(DATA) + renpy.savetoken.sign_data(DATA).encode("utf-8")
+
+
+@pytest.mark.parametrize("name", ["persistent", "persistent.new"])
+@pytest.mark.parametrize(
+    "make_contents",
+    [
+        pytest.param(lambda: make_untrusted_persistent(7), id="untrusted"),
+        pytest.param(lambda: b"not zlib data", id="not-compressed"),
+        pytest.param(make_signed_garbage, id="not-pickled"),
+    ],
+)
+def test_persistent_that_is_not_loaded_is_backed_up(tokens, real_location, name, make_contents):
+    """
+    When a save location finds a persistent file that can't be loaded, the file is left in place and copied exactly,
+    with its time, and the session has the full path of the copy. The copy is still there after the game replaces the
+    persistent file.
+    """
+
+    contents = make_contents()
+    fn = real_location / name
+    fn.write_bytes(contents)
+    os.utime(fn, (1_600_000_000, 1_600_000_000))
+
+    renpy.loadsave.location.scan()
+
+    assert renpy.loadsave.location.load_persistent() == []
+    assert fn.read_bytes() == contents
+
+    backup = Path(renpy.session["persistent_backup"])
+
+    assert backup.is_absolute()
+    assert backup.parent == real_location
+    assert backup != fn
+    assert backup.read_bytes() == contents
+    assert backup.stat().st_mtime == 1_600_000_000
+
+    renpy.persistent.save()
+
+    assert load_persistent_file(real_location).score == 42
+    assert backup.read_bytes() == contents
+
+
+def test_persistent_backup_is_made_at_startup(tokens, real_location, mocker):
+    """
+    The first load of the persistent data, before the save locations exist, also makes a backup, so that the session
+    has its path when the game's init code runs. The game starts with new persistent data.
+    """
+
+    mocker.patch.object(renpy.config, "savedir", str(real_location))
+    mocker.patch.object(renpy.config, "early_developer", False)
+    mocker.patch.object(renpy.persistent, "backup", {})
+
+    contents = make_untrusted_persistent(7)
+    (real_location / "persistent").write_bytes(contents)
+
+    assert renpy.persistent.init().score is None
+    assert Path(renpy.session["persistent_backup"]).read_bytes() == contents
+
+
+def test_persistent_backups_are_not_repeated_or_overwritten(tokens, real_location):
+    """
+    Scans run every few seconds and find the same file again, which must not make another copy, or write the first
+    one again, as its changed time shows. A file with other contents gets its own copy, while the session keeps the
+    path of the first.
+    """
+
+    first = make_untrusted_persistent(7)
+    second = make_untrusted_persistent(8)
+    fn = real_location / "persistent"
+
+    fn.write_bytes(first)
+    renpy.loadsave.location.scan()
+
+    (first_backup,) = get_backups(real_location)
+    os.utime(first_backup, (1_500_000_000, 1_500_000_000))
+
+    renpy.loadsave.location.scan()
+
+    assert get_backups(real_location) == [first_backup]
+    assert first_backup.stat().st_mtime == 1_500_000_000
+
+    fn.write_bytes(second)
+    renpy.loadsave.location.scan()
+
+    assert sorted(i.read_bytes() for i in get_backups(real_location)) == sorted([first, second])
+    assert renpy.session["persistent_backup"] == str(first_backup)
+    assert first_backup.read_bytes() == first
+
+
+def test_persistent_backup_found_at_next_start_is_reported(tokens, real_location):
+    """
+    If the persistent file wasn't replaced before the game quit, the next session finds the copy that was already
+    made, and has its path.
+    """
+
+    (real_location / "persistent").write_bytes(make_untrusted_persistent(7))
+    renpy.loadsave.location.scan()
+
+    path = renpy.session.pop("persistent_backup")
+    renpy.loadsave.location.scan()
+
+    assert renpy.session["persistent_backup"] == path
+    assert get_backups(real_location) == [Path(path)]
+
+
+@pytest.mark.parametrize("log_fails", [False, True])
+def test_failed_persistent_backup_does_not_stop_the_game(tokens, real_location, mocker, log_fails):
+    """
+    If the copy can't be moved into place, loading still reports that there's no persistent data, no partial file is
+    left, and the session doesn't name a backup that doesn't exist. This holds when the error can't be logged, as
+    when log.txt is on the same full disk.
+    """
+
+    if log_fails:
+        mocker.patch.object(renpy.display.log, "write", side_effect=OSError("disk full"))
+
+    (real_location / "persistent").write_bytes(make_untrusted_persistent(7))
+    replace = mocker.patch.object(renpy.persistent.os, "replace", side_effect=OSError("disk full"))
+
+    assert load_persistent_file(real_location) is None
+
+    assert replace.called
+    assert "persistent_backup" not in renpy.session
+    assert get_backups(real_location) == []
+
+
+def test_persistent_backup_is_reported_when_log_fails(tokens, real_location, mocker):
+    """
+    If the copy is made but that can't be logged, the session still has its path.
+    """
+
+    contents = make_untrusted_persistent(7)
+    (real_location / "persistent").write_bytes(contents)
+    mocker.patch.object(renpy.display.log, "write", side_effect=OSError("disk full"))
+
+    assert load_persistent_file(real_location) is None
+    assert Path(renpy.session["persistent_backup"]).read_bytes() == contents
+
+
+def test_empty_persistent_file_is_not_backed_up(tokens, real_location):
+    """
+    An empty file, as a crash can leave, has nothing to recover.
+    """
+
+    (real_location / "persistent").write_bytes(b"")
+    renpy.loadsave.location.scan()
+
+    assert "persistent_backup" not in renpy.session
+    assert get_backups(real_location) == []
