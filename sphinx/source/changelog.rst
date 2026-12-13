@@ -37,6 +37,9 @@ instead of raising an error.
 Jumping or calling to a label that does not exist with :func:`renpy.jump`, :func:`renpy.call`, or the :func:`Jump` and
 :func:`Call` actions shows the error screen, as the jump statement does, instead of ending the game with a traceback.
 
+When a game has no ``input`` screen, :func:`renpy.input` now honors its `copypaste`, `mask`,
+`pixel_width`, and `multiline` arguments.
+
 Other Changes
 -------------
 

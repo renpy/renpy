@@ -622,6 +622,7 @@ screen file_slots(title):
                 input:
                     style "page_label_text"
                     value page_name_value
+                    copypaste True
 
             ## The grid of file slots.
             grid gui.file_slot_cols gui.file_slot_rows:
