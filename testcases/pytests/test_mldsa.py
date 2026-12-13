@@ -185,3 +185,28 @@ def test_none_is_rejected():
 
     with pytest.raises(TypeError):
         mldsa.verify(PUBLIC_KEY, DIGEST, None)
+
+
+@pytest.mark.parametrize(("seed_length", "expanded_length"), [(31, 4032), (33, 4032), (32, 4031), (32, 4033), (0, 0)])
+def test_expanded_key_matches_wrong_lengths(seed_length: int, expanded_length: int):
+    """A seed that is not 32 bytes, or an expanded key that is not 4032 bytes, is rejected with ValueError."""
+
+    with pytest.raises(ValueError):
+        mldsa.expanded_key_matches(bytes(seed_length), bytes(expanded_length))
+
+
+def test_expanded_key_matches_none_is_rejected():
+    """Passing None for the seed or the expanded key raises TypeError, instead of crashing."""
+
+    with pytest.raises(TypeError):
+        mldsa.expanded_key_matches(None, bytes(4032))
+
+    with pytest.raises(TypeError):
+        mldsa.expanded_key_matches(PRIVATE_KEY, None)
+
+
+def test_expanded_key_matches_rejects_wrong_key():
+    """An expanded key of the right length that is not the seed's expansion does not match. The positive case, with
+    OpenSSL's expanded key, is covered in test_mldsakey."""
+
+    assert mldsa.expanded_key_matches(PRIVATE_KEY, bytes(4032)) is False

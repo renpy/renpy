@@ -44,7 +44,18 @@ Other Changes
 -------------
 
 Ren'Py includes an implementation of ML-DSA-65, a public-key signature algorithm designed to resist attacks by
-quantum computers, for use by future versions of features that sign data.
+quantum computers. New save files and persistent data are signed with it.
+
+By default, ECDSA signatures are no longer written for new files, though existing save files keep theirs. Versions of
+Ren'Py with save tokens (7.6 through 7.8, and 8.1 through 8.6.2) refuse to load a save file with only ML-DSA signatures,
+even if the player confirms the warning, and discard persistent data with only ML-DSA signatures. Setting
+:var:`config.save_token_ecdsa_sign` to True also writes ECDSA signatures, which keeps the files compatible with those
+versions. :var:`config.save_token_ecdsa` controls whether ECDSA signatures are accepted.
+
+The first time a game starts after updating, ML-DSA signatures are added to the existing save files that have a trusted
+signature, and the persistent data is signed again. If a save file that needs ML-DSA signatures can't be rewritten, or
+the persistent data can't be written, this is done again the next time the game starts. On the web, where save files
+aren't checked, save files are left as they are, but the persistent data is still signed again.
 
 Translations
 ------------

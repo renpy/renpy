@@ -462,6 +462,7 @@ def main():
         # Init save slots and save tokens.
         renpy.loadsave.init()
         renpy.savetoken.upgrade_all_savefiles()
+        renpy.savetoken.upgrade_all_savefiles_mldsa()
         log_clock("Loading save slot metadata")
 
         # Load persistent data from all save locations.
@@ -531,9 +532,18 @@ def main():
         renpy.loadsave.init()
         log_clock("Reloading save slot metadata")
 
+        # The save locations now include the directories init code added to config.extra_savedirs, such as the sync
+        # directory, so give the saves in them ML-DSA signatures too. Saves that already have them are skipped.
+        renpy.savetoken.upgrade_all_savefiles_mldsa()
+
         # The startup scans, including config.extra_savedirs added by init code, have now merged any pre-token
-        # persistent data. From here on, persistent data must carry a trusted signature.
-        renpy.savetoken.finish_upgrade()
+        # persistent data. Re-sign the persistent data in every location now, as the old signatures might not be
+        # accepted after this, and only record the one-time ML-DSA upgrade as done if that worked.
+        # From here on, persistent data must carry a trusted signature.
+        if renpy.savetoken.mldsa_upgrade:
+            renpy.savetoken.finish_upgrade(record_mldsa=renpy.savetoken.resign_persistent())
+        else:
+            renpy.savetoken.finish_upgrade()
 
         # Check some environment variables.
         renpy.game.less_memory = "RENPY_LESS_MEMORY" in os.environ
