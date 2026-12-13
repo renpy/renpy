@@ -113,6 +113,44 @@ def get_public_key(bytes private_key not None):
     return (<char *> pk)[:MLDSA65_PUBLICKEYBYTES]
 
 
+def expanded_key_matches(bytes private_key not None, bytes expanded_key not None):
+    """
+    Returns True if `expanded_key`, the FIPS 204 encoding of a full private key, is the one that expands from the
+    seed `private_key`, and False if it is not. The comparison takes the same time whatever the contents.
+
+    Raises ValueError if `private_key` is not PRIVATE_KEY_BYTES long, or `expanded_key` is not the length of an
+    expanded private key (4032 bytes).
+    """
+
+    if len(private_key) != MLDSA_SEEDBYTES:
+        raise ValueError("Private key must be %d bytes" % MLDSA_SEEDBYTES)
+
+    if len(expanded_key) != MLDSA65_SECRETKEYBYTES:
+        raise ValueError("Expanded private key must be %d bytes" % MLDSA65_SECRETKEYBYTES)
+
+    cdef uint8_t pk[MLDSA65_PUBLICKEYBYTES]
+    cdef uint8_t sk[MLDSA65_SECRETKEYBYTES]
+    cdef const uint8_t *seed = <const uint8_t *> <char *> private_key
+    cdef const uint8_t *expanded = <const uint8_t *> <char *> expanded_key
+    cdef uint8_t difference = 0
+    cdef size_t i
+    cdef int rv
+
+    with nogil:
+        rv = renpy_mldsa_keypair_internal(pk, sk, seed)
+
+        if rv == 0:
+            for i in range(MLDSA65_SECRETKEYBYTES):
+                difference |= sk[i] ^ expanded[i]
+
+        mld_zeroize(sk, sizeof(sk))
+
+    if rv != 0:
+        raise RuntimeError("ML-DSA key generation failed (%d)" % rv)
+
+    return difference == 0
+
+
 def sign(bytes private_key not None, bytes digest not None):
     """
     Returns a signature of `digest`, made with `private_key`.

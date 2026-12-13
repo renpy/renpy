@@ -53,6 +53,7 @@
         import zipfile
 
         from renpy.ecsign import VerifyingKey
+        import renpy.mldsakey as mldsakey
         from renpy.update.common import FileList
         from renpy.update.update import Update
 
@@ -60,6 +61,11 @@
         index = (dest / "updates.json").read_bytes()
         key = VerifyingKey.from_pem((dest / "public_key.pem").read_bytes())
         key.verify((dest / "updates.ecdsa").read_bytes(), index)
+        mldsa_key = mldsakey.VerifyingKey.from_pem((dest / "public_key_mldsa.pem").read_bytes())
+
+        if not mldsa_key.verify((dest / "updates.mldsa").read_bytes(), index):
+            raise Exception("updates.mldsa does not verify with public_key_mldsa.pem.")
+
         packages = json.loads(index)
 
         class LocalUpdate(Update):
@@ -139,6 +145,48 @@
                         raise Exception("renpy/LICENSE.txt in {} does not match license.rst.".format(package))
         finally:
             shutil.rmtree(tempdir)
+
+        return True
+
+    def check_web_keeps_updates():
+        """
+        Checks that building the web package, which has no updates, leaves the update index and signatures that an
+        earlier build placed in the build destination alone. Like a web build started from the launcher, this gives
+        packagedest and leaves build_update at its default. No files are packaged, as this blocks the event loop
+        while it runs. Returns True if so, and raises an exception otherwise.
+        """
+
+        from pathlib import Path
+        import tempfile
+
+        class EmptyFilter(object):
+            def filter(self, file, variant, format):
+                return False
+
+        dest = Path(project.current.parent_path) / project.current.dump["build"]["destination"]
+        before = { fn : (dest / fn).read_bytes() for fn in ("updates.json", "updates.ecdsa", "updates.mldsa") }
+
+        with tempfile.TemporaryDirectory(prefix="renpy-test-") as tempdir:
+            distribute.Distributor(project.current,
+                reporter=distribute.TextReporter(),
+                packages=[ "web" ],
+                noarchive=True,
+                packagedest=os.path.join(tempdir, "game"),
+                report_success=False,
+                scan=False,
+                files_filter=EmptyFilter(),
+                web_transform_renpy=True,
+                )
+
+            if not os.path.exists(os.path.join(tempdir, "game.zip")):
+                raise Exception("The web package was not built.")
+
+        for fn, data in before.items():
+            if not (dest / fn).exists():
+                raise Exception("The web build deleted {}.".format(fn))
+
+            if (dest / fn).read_bytes() != data:
+                raise Exception("The web build changed {}.".format(fn))
 
         return True
 
@@ -340,6 +388,7 @@ testsuite default:
 
         assert eval check_dists_license()
         assert eval check_updates()
+        assert eval check_web_keeps_updates()
         assert eval check_mobile_license()
 
 

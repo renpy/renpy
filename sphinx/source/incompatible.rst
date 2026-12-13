@@ -24,6 +24,43 @@ versions of Ren'Py.
 The undocumented ``renpy.tfd`` module is planned to be removed in mid-2027.
 
 
+.. _incompatible-8.6.3:
+
+8.6.3
+-----
+
+**Save Signatures** New save files and persistent data are signed with ML-DSA-65, and are no longer signed with ECDSA.
+Versions of Ren'Py with save tokens (7.6 through 7.8, and 8.1 through 8.6.2) refuse to load a save file written by
+8.6.3, even if the player confirms the warning, and discard persistent data written by 8.6.3, losing what it holds.
+(Earlier versions don't check signatures.) This matters if players move saves or persistent data from a newer version of
+the game back to an older one, or if the game is distributed in versions built with different versions of Ren'Py. Save
+files that already existed keep their ECDSA signatures. To also write ECDSA signatures, which keeps newly written files
+compatible with older versions::
+
+    define config.save_token_ecdsa_sign = True
+
+**Update Signatures** When updates are built, Ren'Py also writes ``updates.mldsa``, which is signed with
+``update_mldsa.pem``, a new key that the launcher creates in the project's base directory the first time it builds
+updates. A build from the command line that builds updates or includes the public key in the game fails if
+``update_mldsa.pem`` is missing. Upload ``updates.mldsa`` with ``updates.json``, and back up ``update_mldsa.pem`` with
+``update.pem``. A game built by 8.6.3 with :var:`build.include_update` set contains an ML-DSA public key
+(``update/key_mldsa.pem``), unless it is a Mac app, as does a downloader game that includes ``public_key_mldsa.pem``.
+These games verify updates with ML-DSA only, so an update that lacks a valid ``updates.mldsa`` is rejected by them, as
+is one signed with a different ``update_mldsa.pem``. Games that don't have an ML-DSA public key keep verifying updates
+with ECDSA. The updater looks for keys in the installed game's ``update`` directory first, then for a downloader's
+``public_key_mldsa.pem`` or ``public_key.pem``, and finally in the running game's own ``update`` directory, and the
+first place with either kind of key decides. So an upgraded downloader whose installed game still has only
+``update/key.pem`` keeps using ECDSA until that game is updated. See :doc:`updater`.
+
+Ren'Py 8.6.2 and earlier don't know that ``update_mldsa.pem`` is private, so building a project that has this file
+with one of those versions packages it with the game, unless the project excludes it. Older versions use the first
+pattern that matches a file, so the exclusion must come before any ``build.classify`` call that matches the file, such
+as ``build.classify("*.pem", "all")``::
+
+    init python:
+        build.classify("update_mldsa.pem", None)
+
+
 .. _incompatible-8.6.2:
 
 8.6.2

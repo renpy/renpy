@@ -22,7 +22,9 @@ SOURCE = [
 GITHUB_EXCLUDE = {
     "android-native-symbols.zip",
     "public_key.pem",
+    "public_key_mldsa.pem",
     "updates.ecdsa",
+    "updates.mldsa",
 }
 
 

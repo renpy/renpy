@@ -270,24 +270,51 @@ label start_update_old_game:
 label add_update_pem:
 
     python hide:
-        interface.info("You're trying to build an update, but an update.pem file doesn't exist.\n\nThis file is used to sign updates, and will be automatically created in your projects's base directory.\n\nYou'll need to back up update.pem and keep it safe.", cancel=Jump("build_distributions"))
+        if os.path.exists(os.path.join(project.current.path, "update_mldsa.pem")):
+            interface.info("You're trying to build an update, but an update.pem file doesn't exist.\n\nThis file is used to sign updates, and will be automatically created in your project's base directory.\n\nIf you have already released the game with an update.pem, cancel and restore that file from your backup instead.\n\nYou'll need to back up update.pem, together with update_mldsa.pem, and keep it safe.", cancel=Jump("build_distributions"))
+        else:
+            interface.info("You're trying to build an update, but an update.pem file doesn't exist.\n\nThis file is used to sign updates, and will be automatically created in your project's base directory, along with update_mldsa.pem.\n\nIf you have already released the game with an update.pem, cancel and restore it (and update_mldsa.pem, if you had one) from your backup instead.\n\nYou'll need to back up update.pem and update_mldsa.pem and keep them safe.", cancel=Jump("build_distributions"))
 
         import renpy.ecsign as ecdsa
         key = ecdsa.SigningKey.generate(curve=ecdsa.NIST256p).to_pem()
 
-        with open(os.path.join(project.current.path, "update.pem"), "wb") as f:
-            f.write(key)
+        distribute.write_private_key(os.path.join(project.current.path, "update.pem"), key)
+
+    return
+
+label add_update_mldsa_pem:
+
+    python hide:
+        interface.info("You're trying to build an update, but an update_mldsa.pem file doesn't exist.\n\nThis file is used to sign updates with ML-DSA, and will be automatically created in your project's base directory.\n\nIf you have already released the game or an update built with an update_mldsa.pem, cancel and restore that file from your backup instead. A new key would not be trusted by the games you've released.\n\nOtherwise, you'll need to back up update_mldsa.pem, together with update.pem, and keep it safe.", cancel=Jump("build_distributions"))
 
     return
 
 label start_distribute:
-    if project.current.dump["build"]["include_update"] and not os.path.exists(os.path.join(project.current.path, "update.pem")):
-        call add_update_pem
+    if project.current.dump["build"]["include_update"]:
+        if not os.path.exists(os.path.join(project.current.path, "update.pem")):
+            call add_update_pem
+
+            if not os.path.exists(os.path.join(project.current.path, "update_mldsa.pem")):
+                call create_update_mldsa_pem
+
+        elif not os.path.exists(os.path.join(project.current.path, "update_mldsa.pem")):
+            call add_update_mldsa_pem
+            call create_update_mldsa_pem
 
     if project.current.data["add_from"]:
         call add_from_common
 
     jump distribute
+
+label create_update_mldsa_pem:
+
+    python hide:
+        import renpy.mldsakey as mldsakey
+
+        key = mldsakey.SigningKey.generate().to_pem()
+        distribute.write_private_key(os.path.join(project.current.path, "update_mldsa.pem"), key)
+
+    return
 
 label build_update_dump:
     python:

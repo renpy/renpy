@@ -85,7 +85,7 @@ def write_full_build(directory, renpy_version=FULL_VERSION):
     ]:
         (directory / (base + fn)).write_bytes(b"data")
 
-    for fn in ["android-native-symbols.zip", "updates.ecdsa", "updates.json.sig"]:
+    for fn in ["android-native-symbols.zip", "updates.ecdsa", "updates.mldsa", "updates.json.sig"]:
         (directory / fn).write_bytes(b"data")
 
     (directory / "updates.json").write_text(json.dumps({"sdk": {"renpy_version": renpy_version}}))

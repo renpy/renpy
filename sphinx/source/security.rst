@@ -26,6 +26,16 @@ It's best to treat save and persistent files as if the files contained
 software, and only load them if you trust the creator of the file, and
 everyone that brought it to you.
 
+To reduce the risk of loading a malicious file, Ren'Py signs the save and
+persistent files it creates with an ML-DSA-65 key kept on the player's
+computer. A file is trusted if it is signed with a key from this computer,
+a key the player chose to trust, or a key in :var:`config.save_token_keys`.
+Ren'Py asks the player before loading a save file that isn't trusted, and
+ignores persistent data that isn't. Save and persistent files written by
+Ren'Py 7.6 through 7.8 or 8.1 through 8.6.2 are signed with ECDSA, and those
+signatures are trusted unless :var:`config.save_token_ecdsa` is False. On the
+web, save files are not checked.
+
 Save and persistent files are not designed to be shared between players,
 and so those files may contain information about you and your computer.
 We recommend that you do not share save and persistent files with

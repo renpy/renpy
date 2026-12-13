@@ -1457,18 +1457,56 @@ Saving and Loading
     If True, the physical size of the window will be saved in the
     preferences, and restored when the game resumes.
 
+.. var:: config.save_token_ecdsa = True
+
+    If True, Ren'Py accepts ECDSA signatures when it verifies save files and
+    persistent data. These are the signatures that versions of Ren'Py before
+    ML-DSA support wrote.
+
+    If False, only ML-DSA signatures are accepted. Save files that are signed
+    only with ECDSA are treated as unsigned, so the player is asked before
+    loading them, and persistent data that is signed only with ECDSA is not
+    loaded. The exception is the one-time upgrade when a game first starts
+    after updating, when Ren'Py accepts ECDSA signatures, adds ML-DSA signatures
+    to the existing save files that have a trusted ECDSA signature, and signs the
+    persistent data again. If a save file that needs ML-DSA signatures can't be
+    rewritten, or the persistent data can't be written, the upgrade is done again
+    the next time the game starts. On the web, where save files aren't checked,
+    save files are left as they are, but the persistent data is still signed
+    again.
+
+    This variable must be set with a define statement, or in a python early
+    block.
+
+.. var:: config.save_token_ecdsa_sign = False
+
+    If True, newly written save files and persistent data are signed with
+    ECDSA as well as ML-DSA, so that versions of Ren'Py before ML-DSA support
+    can load them. ML-DSA signatures are always written.
+
+    If False, versions of Ren'Py with save tokens (7.6 through 7.8, and 8.1 through 8.6.2)
+    refuse to load newly written save files, even if the player confirms the
+    warning, and discard newly written persistent data. Save files that were
+    written earlier keep their ECDSA signatures.
+
+    This variable must be set with a define statement, or in a python early
+    block.
+
 .. var:: config.save_token_keys = [ ]
 
     A list of keys that the game will trust when loading a save file. This can
     be used to allow the game's creator to distribute save files that will
-    be loaded without displaying a warning.
+    be loaded without displaying a warning. Each key can be an ECDSA or an
+    ML-DSA verifying key. A game that sets :var:`config.save_token_ecdsa` to
+    False should list its ML-DSA key, as the ECDSA key will no longer be
+    accepted.
 
     To allow the save token for the current computer to be trusted in this
     way, open the :ref:`console <console>` and run::
 
         print(renpy.get_save_token_keys())
 
-    This will print the keys out in log.txt. The value can then be used to
+    This will print the ECDSA and ML-DSA keys out in log.txt. The value can then be used to
     define this config.save_token_keys. This variable must be set with a define
     statement, or in a python early block.
 

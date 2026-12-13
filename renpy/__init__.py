@@ -252,6 +252,7 @@ name_blacklist = {
     "renpy.savelocation.scan_thread_condition",
     "renpy.savelocation.disk_lock",
     "renpy.savelocation.persistent_writes",
+    "renpy.savetoken.keys_lock",
     "renpy.character.TAG_RE",
     "renpy.display.im.cache",
     "renpy.display.im.thread_local",
@@ -445,6 +446,7 @@ def import_all():
     import renpy.ecsign
     import renpy.encryption
     import renpy.mldsa
+    import renpy.mldsakey
     import renpy.execution
     import renpy.lexer
     import renpy.loadsave
@@ -599,6 +601,7 @@ def import_all():
 
     import renpy.update
     import renpy.update.deferred
+    import renpy.update.signature
 
     try:
         import renpy.tfd
@@ -781,6 +784,7 @@ if typing.TYPE_CHECKING:
     from . import memory as memory
     from . import minstore as minstore
     from . import mldsa as mldsa
+    from . import mldsakey as mldsakey
     from . import object as object
     from . import parameter as parameter
     from . import parser as parser

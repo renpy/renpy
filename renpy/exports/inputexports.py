@@ -183,7 +183,17 @@ def input(
 
         renpy.ui.text(prompt, style="input_prompt")
 
-        inputwidget = renpy.ui.input(default, length=length, style="input_text", allow=allow, exclude=exclude)
+        inputwidget = renpy.ui.input(
+            default,
+            length=length,
+            style="input_text",
+            allow=allow,
+            exclude=exclude,
+            pixel_width=pixel_width,
+            mask=mask,
+            copypaste=copypaste,
+            multiline=multiline,
+        )
 
         # disable input in fixed rollback
         if fixed:
