@@ -160,6 +160,7 @@ init -1500 python in build:
         ( "**.rpe.py", None),
 
         ("update.pem", None),
+        ("update_mldsa.pem", None),
 
         ("lib/", None),
         ("renpy/", None),

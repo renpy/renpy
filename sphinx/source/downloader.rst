@@ -56,9 +56,10 @@ the other options are set as you like. The defaults are fine.
 Then run the build process.
 
 When the game is finished building, you'll have everything you need. You'll
-want to upload the ``updates.json``, ``updates.ecdsa``, and everything in the
-``rpu`` directory to your web server. (Make sure that the rpu directory is next to
-the two update files, and the .rpu files are inside the ``rpu`` directory.)
+want to upload the ``updates.json``, ``updates.ecdsa``, ``updates.mldsa``, and
+everything in the ``rpu`` directory to your web server. (Make sure that the rpu
+directory is next to the three update files, and the .rpu files are inside the
+``rpu`` directory.)
 
 
 Making a Downloader Game
@@ -73,9 +74,11 @@ At the same time, it should ask the player if they want to download, mention
 that this can cost money if they're not on WiFi, and then download the
 game.
 
-For the highest security, the ``public_key.pem`` file produced by building
-the main game should be copied to the base directory of the downloader game.
-This is the public key that will be used to verify the download.
+For the highest security, the ``public_key.pem`` and ``public_key_mldsa.pem``
+files produced by building the main game should be copied to the base directory
+of the downloader game. These are the public keys that will be used to verify
+the download. When ``public_key_mldsa.pem`` is present, the download must have a
+valid ``updates.mldsa`` signature.
 
 Here's an example script for a downloader game, using assets from the
 tutorial game::

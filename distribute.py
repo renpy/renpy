@@ -189,6 +189,7 @@ def verify_distribution(destination, version, full_version, fast=False, sign=Fal
             base + "windev.zip",
             "android-native-symbols.zip",
             "updates.ecdsa",
+            "updates.mldsa",
             "updates.json",
             "updates.json.sig",
         ])

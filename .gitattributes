@@ -1,1 +1,3 @@
 *.sh   eol=lf text
+testcases/pytests/mldsa/*.pem eol=lf text
+testcases/pytests/mldsa/*.bin binary

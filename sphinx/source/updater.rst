@@ -35,13 +35,56 @@ updates.json
    An index of available updates and their versions.
 
 updates.ecdsa
-   A signature of updates.json, used to verify that it has not been
-   tampered with.
+   An ECDSA signature of updates.json, used to verify that it has not been
+   tampered with. It is checked by games that don't have an ML-DSA public key,
+   including games built with Ren'Py 7.7 through 7.8, or 8.2 through 8.6.2.
+
+updates.mldsa
+   An ML-DSA-65 signature of updates.json. A game that has an ML-DSA public
+   key (``update/key_mldsa.pem``, or ``public_key_mldsa.pem`` in a downloader
+   game) requires this signature to be valid, and ignores updates.ecdsa. The
+   updater looks for keys in the installed game's ``update`` directory first,
+   then for a downloader's ``public_key_mldsa.pem`` or ``public_key.pem``, and
+   finally in the running game's own ``update`` directory. The first place with
+   either kind of key decides, so an upgraded downloader whose installed game
+   still has only ``update/key.pem`` keeps using ECDSA until that game is
+   updated.
 
 rpu/
    The rpu directory contains the metadata and data used by the updates.
 
 You should upload these to the same place on your webserver.
+
+The signatures are made with the ``update.pem`` and ``update_mldsa.pem`` files
+in your project's base directory. The launcher creates them the first time
+you build updates. A build from the command line that builds updates or
+includes the public keys in the game fails if a file is missing, so build once
+from the launcher, or restore your backups. You must back up both files and
+keep them private. If you lose the key that released games check, they
+can't verify updates signed with a new key, so you will have to distribute a
+new version of the game by other means. Games that have an ML-DSA public key
+check only ``update_mldsa.pem``, and other games check only ``update.pem``. Ren'Py does not include these files in
+the distributions it builds.
+
+The default :file:`.gitignore` for new projects excludes both files. If your
+project was created with Ren'Py 8.6.2 or earlier and is kept in Git, add them
+to its :file:`.gitignore`. Git keeps tracking a file that has already been
+committed, so if a key has been, also run ``git rm --cached update.pem`` (or
+``update_mldsa.pem``), which keeps your copy of the file, and commit the
+change. The key remains in the repository's history, where anyone with access
+to the repository can read it.
+
+.. warning::
+
+    Ren'Py 8.6.2 and earlier don't know that ``update_mldsa.pem`` is private.
+    If you build a project that has this file with one of those versions, the
+    file is packaged with the game unless the project excludes it. Those
+    versions use the first pattern that matches a file, so the exclusion must
+    come before any ``build.classify`` call that matches the file, such as
+    ``build.classify("*.pem", "all")``::
+
+        init python:
+            build.classify("update_mldsa.pem", None)
 
 Functions
 ---------

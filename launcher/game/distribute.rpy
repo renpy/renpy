@@ -61,6 +61,18 @@ init python in distribute:
             minor=sys.version_info.minor,
         )
 
+    def write_private_key(path, pem):
+        """
+        Writes the update signing key `pem` (bytes) to a new file at `path`. On POSIX systems, the file is
+        readable only by its owner. Raises an exception if `path` already exists, so that a key is never
+        overwritten.
+        """
+
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+
+        with os.fdopen(os.open(path, flags, 0o600), "wb") as f:
+            f.write(pem)
+
     # * Going from 7.4 to 7.5 or 8.0, the library directory changed.
     # * 7.7 called os.makedirs with exist_ok=True, even on Python 2.
     # * 8.2 wouldn't save the DLC state.
@@ -672,6 +684,10 @@ fix_dlc("renios", "renios")
             self.include_update = build['include_update']
             self.build_update = self.include_update and build_update
 
+            # True if update_mldsa.pem is missing from a project. This is only an error if the build needs the
+            # key, which is checked once the packages are known.
+            self.mldsa_pem_missing = False
+
             if self.include_update:
                 self.make_key_pem()
 
@@ -699,6 +715,17 @@ fix_dlc("renios", "renios")
                 self.reporter.info(_("No packages are selected, so there's nothing to do."), pause=True)
                 self.log.close()
                 return
+
+            # If no package being built has updates (like a web build), there is nothing to index, and writing an
+            # updates.json that lists no packages would replace the one an earlier build placed in the destination.
+            if not any(p["update"] for p in build_packages):
+                self.build_update = False
+
+            if self.mldsa_pem_missing and self.needs_mldsa_pem(build_packages, force_format):
+                raise Exception(
+                    "{} does not exist. It is used to sign updates with ML-DSA, and must be the same file for every "
+                    "build. Use Build Distributions in the launcher, which creates it, or restore the backup of "
+                    "it.".format(self.find_update_mldsa_pem()))
 
             self.scan_and_classify(project.path, build["base_patterns"])
 
@@ -791,6 +818,30 @@ fix_dlc("renios", "renios")
 
             if open_directory and not renpy.is_in_test():
                 renpy.run(store.OpenDirectory(self.destination, absolute=True))
+
+        def needs_mldsa_pem(self, build_packages, force_format):
+            """
+            Returns True if this build uses the ML-DSA key: if it builds updates of a package, or if it puts
+            update/key_mldsa.pem into a package. The latter must match the condition in make_package.
+            """
+
+            if self.build_update:
+                return True
+
+            for p in build_packages:
+                formats = p["formats"]
+                if force_format is not None:
+                    formats = [ force_format ]
+
+                for f in formats:
+                    # Update formats (for example, forced with --format) are signed or ship the public key.
+                    if f in ("rpu", "update"):
+                        return True
+
+                    if not p["dlc"] and not f.startswith("app-"):
+                        return True
+
+            return False
 
         def list_update_formats(self):
             """
@@ -1595,6 +1646,7 @@ fix_dlc("renios", "renios")
 
                     if not dlc:
                         fl.append(File("update/key.pem", self.temp_filename("key.pem"), False, False))
+                        fl.append(File("update/key_mldsa.pem", self.temp_filename("key_mldsa.pem"), False, False))
 
             # If we're not an update file, prepend the directory.
             if (not dlc) and prepend:
@@ -1625,6 +1677,12 @@ fix_dlc("renios", "renios")
                 if format == "rpu":
                     if os.path.exists(self.temp_filename("key.pem")):
                         shutil.copy(self.temp_filename("key.pem"), os.path.join(self.destination, "public_key.pem"))
+
+                    # Only a key made for this build, never one left in the tmp directory by an earlier build.
+                    if self.include_update and not self.mldsa_pem_missing:
+                        shutil.copy(
+                            self.temp_filename("key_mldsa.pem"),
+                            os.path.join(self.destination, "public_key_mldsa.pem"))
 
             if format == "tar.bz2" or format == "bare-tar.bz2":
                 pkg = TarPackage(path, "w:bz2")
@@ -1748,14 +1806,31 @@ fix_dlc("renios", "renios")
             with open(fn, "wb") as f:
                 f.write(signing_key.sign(update_data))
 
+            # Write the ML-DSA signature, which clients that have an ML-DSA public key require.
+            import renpy.mldsakey as mldsakey
+
+            with open(self.find_update_mldsa_pem(), "rb") as f:
+                mldsa_signing_key = mldsakey.SigningKey.from_pem(f.read())
+
+            fn = os.path.join(self.destination, "updates.mldsa")
+            with open(fn, "wb") as f:
+                f.write(mldsa_signing_key.sign(update_data))
+
         def find_update_pem(self):
             if self.build['renpy']:
                 return os.path.join(config.renpy_base, "update.pem")
             else:
                 return os.path.join(self.project.path, "update.pem")
 
+        def find_update_mldsa_pem(self):
+            if self.build['renpy']:
+                return os.path.join(config.renpy_base, "update_mldsa.pem")
+            else:
+                return os.path.join(self.project.path, "update_mldsa.pem")
+
         def make_key_pem(self):
             import renpy.ecsign as ecdsa
+            import renpy.mldsakey as mldsakey
 
             with open(self.find_update_pem(), "rb") as f:
                 signing_key = ecdsa.SigningKey.from_pem(f.read())
@@ -1763,6 +1838,33 @@ fix_dlc("renios", "renios")
             key_pem = self.temp_filename("key.pem")
             with open(key_pem, "wb") as f:
                 f.write(signing_key.verifying_key.to_pem())
+
+            mldsa_pem = self.find_update_mldsa_pem()
+
+            if not os.path.exists(mldsa_pem):
+                if self.build['renpy']:
+                    raise Exception(
+                        "{} does not exist. Updates of Ren'Py must be signed with ML-DSA. "
+                        "Create it with scripts/generate_mldsa_key.py.".format(mldsa_pem))
+
+                # Generating a key here would give every build of a project that lost its key (for example, in
+                # a CI job that restores only update.pem) a new key, and lock out players who have the old one.
+                # Only Build Distributions in the launcher creates it. Builds that don't use the key, like
+                # Android, iOS, and web, can proceed without it, so the caller raises if it is needed.
+                self.mldsa_pem_missing = True
+
+                # Don't let a public key left by an earlier build be shipped by this one.
+                if os.path.exists(self.temp_filename("key_mldsa.pem")):
+                    os.unlink(self.temp_filename("key_mldsa.pem"))
+
+                return
+
+            with open(mldsa_pem, "rb") as f:
+                mldsa_signing_key = mldsakey.SigningKey.from_pem(f.read())
+
+            key_mldsa_pem = self.temp_filename("key_mldsa.pem")
+            with open(key_mldsa_pem, "wb") as f:
+                f.write(mldsa_signing_key.verifying_key.to_pem())
 
         def dump(self):
             for k, v in sorted(self.file_lists.items()):

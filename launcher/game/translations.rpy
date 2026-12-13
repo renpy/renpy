@@ -117,6 +117,7 @@ screen translate:
                                 size 24
                                 color INPUT_COLOR
                                 allow interface.TRANSLATE_LETTERS
+                                copypaste True
                 # Left side.
                 frame:
                     style "l_indent"
@@ -395,6 +396,7 @@ screen extract_dialogue:
                         size 24
                         color INPUT_COLOR
                         allow interface.TRANSLATE_LETTERS
+                        copypaste True
 
 
     textbutton _("Cancel") action Jump("front_page") style "l_left_button"

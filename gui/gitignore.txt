@@ -28,3 +28,7 @@
 
 # Keystore files used for signing Android apps.
 /*.keystore
+
+# Private keys used for signing updates.
+/update.pem
+/update_mldsa.pem
