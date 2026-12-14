@@ -72,7 +72,7 @@ def location():
 def game_persistent():
     """Stands in for renpy.game.persistent, with no fields changed since the last save."""
 
-    return SimpleNamespace(_changed={}, value=1)
+    return SimpleNamespace(_changed={}, _preferences=renpy.game.preferences, value=1)
 
 
 @pytest.fixture(autouse=True)
@@ -86,7 +86,7 @@ def persistent_state(mocker, location, game_persistent):
     mocker.patch.object(renpy.loadsave, "location", location)
     mocker.patch.object(renpy.game, "persistent", game_persistent)
     mocker.patch.object(renpy.config, "save_persistent", True)
-    mocker.patch.object(persistent, "backup", {"value": 0})
+    mocker.patch.object(persistent, "backup", {"_preferences": renpy.game.preferences, "value": 0})
     mocker.patch.object(persistent, "persistent_mtime", 0)
     mocker.patch.object(persistent, "pending_save", False)
 
@@ -144,7 +144,8 @@ def test_sync_entry_points_and_restart(mocker, location, game_persistent, encodi
     long ago, so the merge keeps it. restart_interaction is patched because there is no interface to restart.
     """
 
-    location.data = [(5, SimpleNamespace(_changed={"extra": 1.0}, extra=3))]
+    other = SimpleNamespace(_changed={"extra": 1.0}, _preferences=renpy.game.preferences, extra=3)
+    location.data = [(5, other)]
     restart = mocker.patch.object(renpy.exports, "restart_interaction")
 
     assert persistent.check_update() is None

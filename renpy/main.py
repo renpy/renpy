@@ -441,11 +441,7 @@ def main():
     game.persistent = renpy.persistent.init()
     game.preferences = game.persistent._preferences
 
-    for i in renpy.game.script.translator.default_translates:
-        if (i in renpy.game.persistent._seen_translates) or (
-            renpy.astsupport.hash64(i) in renpy.game.persistent._seen_translates
-        ):
-            renpy.game.seen_translates_count += 1
+    renpy.persistent.count_seen_translates()
 
     if game.persistent._virtual_size:
         renpy.config.screen_width, renpy.config.screen_height = game.persistent._virtual_size

@@ -287,6 +287,33 @@ def get_keys_from_signatures(data, signatures, allow_ecdsa=True):
     return ecdsa_keys, mldsa_keys
 
 
+def get_rejection_reason(data, signatures):
+    """
+    Returns a string giving the reason that `data`, which was not accepted with `signatures`, isn't trusted:
+
+    "unknown_key"
+        It has a valid ML-DSA signature, from a key that isn't trusted.
+    "ecdsa_only"
+        It has a valid ECDSA signature, but no valid ML-DSA signature.
+    "unsigned"
+        It has no signatures.
+    "bad_signature"
+        It has signatures, but none are valid, so the data or the signatures have been changed.
+    """
+
+    if not signatures.strip():
+        return "unsigned"
+
+    ecdsa_keys, mldsa_keys = get_keys_from_signatures(data, signatures)
+
+    if mldsa_keys:
+        return "unknown_key"
+    elif ecdsa_keys:
+        return "ecdsa_only"
+    else:
+        return "bad_signature"
+
+
 def check_load(log, signatures):
     """
     This checks the token that was loaded from a save file to see if it's
@@ -587,9 +614,9 @@ def resign_persistent():
     one-time ML-DSA upgrade, so that it is still accepted if the game later sets config.save_token_ecdsa to False.
 
     Returns True if the upgrade can be recorded as done, and False if the persistent data could not be signed in
-    every location or there is no location to write to, so that the upgrade is tried again at the next start. An
-    error while writing is logged, rather than raised even when config.developer is true, so that the game still
-    starts.
+    every location, there is no location to write to, or the player has yet to be asked about an untrusted file, so that
+    the upgrade is tried again at the next start. An error while writing is logged, rather than raised even when
+    config.developer is true, so that the game still starts.
     """
 
     if not renpy.loadsave.location.active_locations():

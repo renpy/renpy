@@ -1484,19 +1484,21 @@ Saving and Loading
       player confirms the warning, and discard the persistent data.
     * Existing files are not upgraded. The player is asked before loading a
       save file that doesn't have a trusted ML-DSA signature.
-    * Persistent data that doesn't have a trusted ML-DSA signature is not
-      loaded, so the player starts with new persistent data. The old data is
-      :ref:`backed up <persistent-backup>`.
+    * The player is asked before loading persistent data that doesn't have a
+      trusted ML-DSA signature. If the player declines, and there is no other
+      persistent data, the game starts with new persistent data. The old data
+      is :ref:`backed up <persistent-backup>`.
 
     Whatever this is set to, save files aren't checked on the web, and neither
     save files nor persistent data are checked if :var:`config.save_directory`
     is None.
 
     False is best for new games. If a game was released with an earlier version
-    of Ren'Py, setting this to False makes players who update from that release
-    lose their preferences and other persistent data. Players who have run a
-    release with this set to True, made with Ren'Py 8.6.3 or later, keep
-    theirs.
+    of Ren'Py, setting this to False means that players who update from that
+    release are warned about their own persistent data, and lose it, including
+    their preferences, if they decline to load it. Players who have run a
+    release with this set to True, made with Ren'Py 8.6.3 or later, aren't
+    asked.
 
     This variable must be set with a define statement, or in a python early
     block.

@@ -333,6 +333,10 @@ def get_safe_mode() -> bool:
     Returns true if we should go into safe mode.
     """
 
+    # Set when Ren'Py restarts before the player has seen the screen that safe mode shows.
+    if renpy.session.pop("_safe_mode", False):
+        return True
+
     if renpy.safe_mode_checked:
         return False
 
