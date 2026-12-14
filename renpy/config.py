@@ -1441,13 +1441,10 @@ key_aliases = {
 # tokens. This lets the game's creator distribute blessed save files.
 save_token_keys = []
 
-# True if ECDSA signatures are accepted when verifying saves and persistent data. These are the signatures that
-# versions of Ren'Py before ML-DSA support write.
+# True if ECDSA signatures, which are the ones versions of Ren'Py before ML-DSA support use, are accepted and written
+# along with the ML-DSA ones, and existing saves and persistent data are upgraded once to have ML-DSA signatures. If
+# False, only ML-DSA signatures are used, and existing files are not upgraded.
 save_token_ecdsa = True
-
-# True if saves and persistent data are also signed with ECDSA, so that versions of Ren'Py before ML-DSA support can
-# load them. ML-DSA signatures are always written.
-save_token_ecdsa_sign = False
 
 # The amplitude of the viewport inertia. Tis is
 viewport_inertia_amplitude = 20.0

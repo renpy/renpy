@@ -73,11 +73,72 @@ union of that set when merging data. ::
             persistent.endings = set()
 
         def merge_endings(old, new, current):
-            current.update(old)
-            current.update(new)
+            if current is None:
+                current = set()
+
+            current.update(old or ())
+            current.update(new or ())
             return current
 
         renpy.register_persistent('endings', merge_endings)
+
+.. _persistent-backup:
+
+Persistent Data That Can't Be Loaded
+------------------------------------
+
+Ren'Py doesn't load a persistent file that is damaged, or that isn't signed with
+a trusted key, as described in :doc:`security`. As the file will be replaced when
+the persistent data is next saved, Ren'Py first copies it to a file in the same
+directory, named ``persistent-`` followed by 16 hexadecimal digits and
+``.bak``. Ren'Py never deletes these copies. They aren't included in Ren'Py Sync
+uploads, Wavedash cloud saves, or saves exported from the web version of a game.
+Other services that back up or sync the save directory may include them.
+
+If the file is intact but isn't trusted, as when it was copied from another
+device, Ren'Py asks the player if it should be loaded. This happens when the game
+starts, before the splashscreen, and after a Ren'Py Sync download. If the player
+agrees:
+
+* If Ren'Py hasn't loaded any other persistent data, the data in the file replaces
+  the persistent data, and Ren'Py restarts, so that init code runs with the new
+  data. After a Ren'Py Sync download, this only happens if the player is at the
+  main menu and hasn't seen any dialogue for the first time since the game
+  started. If the data can't be saved, Ren'Py uses it without restarting.
+
+* Otherwise, the data in the file is merged into the persistent data, and the game
+  continues.
+
+Persistent data in a sync from a trusted device is used in the same way, without
+asking the player.
+
+If the player declines, the game continues with the persistent data it has. The
+player isn't asked about the same data again until the next time the game runs,
+and only if the file is still there. Usually it has been replaced, and only the
+copy remains. If the player quits the game while being asked as it starts, the file
+is left in place, and the player is asked again the next time. The player isn't
+asked while testcases are running.
+
+When a copy has been made, ``renpy.session["persistent_backup"]`` is the full path
+of the first one, and ``renpy.session["persistent_backup_reason"]`` is the reason
+that file wasn't loaded:
+
+``"unknown_key"``
+    The file is signed with an ML-DSA key that isn't trusted.
+
+``"ecdsa_only"``
+    The file only has an ECDSA signature, and the key isn't trusted or
+    :var:`config.save_token_ecdsa` is False.
+
+``"unsigned"``
+    The file isn't signed.
+
+``"bad_signature"``
+    The file is signed, but was changed after that. The player isn't asked about
+    it.
+
+``"damaged"``
+    The file couldn't be read. The player isn't asked about it.
 
 Persistent Functions
 --------------------

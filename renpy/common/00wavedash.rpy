@@ -435,6 +435,10 @@ init -1499 python in wavedash:
             with zipfile.ZipFile(CLOUD_SAVE_FILE, "w", zipfile.ZIP_STORED) as zf:
                 for root, _, files in os.walk(savedir):
                     for name in files:
+                        # Backups of persistent files that could not be loaded.
+                        if name.endswith(".bak"):
+                            continue
+
                         full = os.path.join(root, name)
                         zf.write(full, os.path.relpath(full, savedir))
         except Exception:

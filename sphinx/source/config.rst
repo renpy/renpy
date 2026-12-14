@@ -1459,35 +1459,46 @@ Saving and Loading
 
 .. var:: config.save_token_ecdsa = True
 
-    If True, Ren'Py accepts ECDSA signatures when it verifies save files and
-    persistent data. These are the signatures that versions of Ren'Py before
-    ML-DSA support wrote.
+    Versions of Ren'Py with save tokens before 8.6.3 (7.6 through 7.8, and
+    8.1 through 8.6.2) sign save files and persistent data with ECDSA. Ren'Py
+    always signs them with ML-DSA, and this controls whether it uses ECDSA as
+    well.
 
-    If False, only ML-DSA signatures are accepted. Save files that are signed
-    only with ECDSA are treated as unsigned, so the player is asked before
-    loading them, and persistent data that is signed only with ECDSA is not
-    loaded. The exception is the one-time upgrade when a game first starts
-    after updating, when Ren'Py accepts ECDSA signatures, adds ML-DSA signatures
-    to the existing save files that have a trusted ECDSA signature, and signs the
-    persistent data again. If a save file that needs ML-DSA signatures can't be
-    rewritten, or the persistent data can't be written, the upgrade is done again
-    the next time the game starts. On the web, where save files aren't checked,
-    save files are left as they are, but the persistent data is still signed
-    again.
+    If True:
 
-    This variable must be set with a define statement, or in a python early
-    block.
+    * New save files and persistent data are signed with both ECDSA and
+      ML-DSA, so those versions of Ren'Py can load them.
+    * Trusted ECDSA signatures are accepted.
+    * The first time the game runs on a device, existing files are upgraded.
+      Save files with a trusted ECDSA signature are given ML-DSA signatures,
+      save files from before save tokens existed are signed, and the
+      persistent data is signed again. If ML-DSA signatures can't be written,
+      that's tried again the next time the game starts. On the web, where save
+      files aren't checked, save files with an ECDSA signature are left as they
+      are.
 
-.. var:: config.save_token_ecdsa_sign = False
+    If False:
 
-    If True, newly written save files and persistent data are signed with
-    ECDSA as well as ML-DSA, so that versions of Ren'Py before ML-DSA support
-    can load them. ML-DSA signatures are always written.
+    * New save files and persistent data are only signed with ML-DSA. The
+      versions of Ren'Py above refuse to load the save files, even if the
+      player confirms the warning, and discard the persistent data.
+    * Existing files are not upgraded. The player is asked before loading a
+      save file that doesn't have a trusted ML-DSA signature.
+    * The player is asked before loading persistent data that doesn't have a
+      trusted ML-DSA signature. If the player declines, and there is no other
+      persistent data, the game starts with new persistent data. The old data
+      is :ref:`backed up <persistent-backup>`.
 
-    If False, versions of Ren'Py with save tokens (7.6 through 7.8, and 8.1 through 8.6.2)
-    refuse to load newly written save files, even if the player confirms the
-    warning, and discard newly written persistent data. Save files that were
-    written earlier keep their ECDSA signatures.
+    Whatever this is set to, save files aren't checked on the web, and neither
+    save files nor persistent data are checked if :var:`config.save_directory`
+    is None.
+
+    False is best for new games. If a game was released with an earlier version
+    of Ren'Py, setting this to False means that players who update from that
+    release are warned about their own persistent data, and lose it, including
+    their preferences, if they decline to load it. Players who have run a
+    release with this set to True, made with Ren'Py 8.6.3 or later, aren't
+    asked.
 
     This variable must be set with a define statement, or in a python early
     block.

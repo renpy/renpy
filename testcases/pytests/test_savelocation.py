@@ -27,6 +27,7 @@ the scan thread publishes it, and the background worker that performs queued per
 import os
 import tempfile
 import threading
+import zipfile
 from collections import deque
 from concurrent.futures import Future
 from types import SimpleNamespace
@@ -65,6 +66,39 @@ def test_scan_does_not_list_leftover_as_a_slot(location, tmp_path):
 
     assert list(location.mtimes) == ["1-1"]
     assert aside.exists()
+
+
+def test_exported_saves_leave_out_persistent_backups(mocker, monkeypatch, tmp_path):
+    """
+    The zip that the web version of a game exports has the saves and persistent data, including those in
+    subdirectories, but not the copies of persistent files that could not be loaded.
+    """
+
+    savedir = tmp_path / "saves"
+    (savedir / "sync").mkdir(parents=True)
+
+    slot = f"1-1{renpy.savegame_suffix}"
+
+    for name in ["persistent", slot, "persistent-0123456789abcdef.bak"]:
+        (savedir / name).write_bytes(b"main " + name.encode())
+        (savedir / "sync" / name).write_bytes(b"sync " + name.encode())
+
+    mocker.patch.object(renpy.config, "savedir", str(savedir))
+
+    # The zip is written to the current directory.
+    monkeypatch.chdir(tmp_path)
+
+    assert savelocation.zip_saves()
+
+    with zipfile.ZipFile("savegames.zip") as zf:
+        contents = {i: zf.read(i) for i in zf.namelist() if not i.endswith("/")}
+
+    assert contents == {
+        "persistent": b"main persistent",
+        slot: b"main " + slot.encode(),
+        "sync/persistent": b"sync persistent",
+        f"sync/{slot}": b"sync " + slot.encode(),
+    }
 
 
 @pytest.fixture

@@ -37,6 +37,36 @@ quantum computers, for use by future versions of features that sign data.
 8.6.3
 =====
 
+Security
+--------
+
+Ren'Py includes an implementation of ML-DSA-65, a public-key signature algorithm designed to resist attacks by
+quantum computers.
+
+New save files and persistent data are signed with ML-DSA-65. By default, these files are also signed with ECDSA, so
+that earlier versions of Ren'Py can load them, and the first time a game runs on a device, ML-DSA signatures are added
+to the existing save files that have a trusted signature, and the persistent data is signed again. Setting
+:var:`config.save_token_ecdsa` to False turns off both, and the player is then asked before loading a save file or
+persistent data that only has an ECDSA signature.
+
+Newly created games set :var:`config.save_token_ecdsa` to False by default, as they will use ML-DSA-65 signatures from
+initial creation.
+
+When persistent data comes from another device, Ren'Py asks the player if it should be loaded, as it does for save files,
+when the game starts and after a Ren'Py Sync download. The prompt uses the new ``gui.UNKNOWN_PERSISTENT`` message. See
+:ref:`persistent-backup`.
+
+Updates built for games are also signed with ML-DSA-65, using a new ``update_mldsa.pem`` file that the launcher creates
+in the project's base directory the first time it builds updates, and that must be backed up with ``update.pem``. Upload
+the new ``updates.mldsa`` file with the other update files. Once a game has an ML-DSA public key
+(``update/key_mldsa.pem``, or ``public_key_mldsa.pem`` in a downloader game), it only installs updates with a valid
+``updates.mldsa``; games without one keep checking ``updates.ecdsa``. The updater uses the first place that has a key,
+so an upgraded downloader whose installed game still has only ``update/key.pem`` keeps using ECDSA until that game is
+updated. See :ref:`incompatible-8.6.3`.
+
+The launcher requires ML-DSA-65 signatures on the installer scripts it downloads to add extensions, such as Visual
+Studio Code support.
+
 Fixes
 -----
 
@@ -75,33 +105,11 @@ The default :file:`.gitignore` for new projects excludes the private keys used t
 ``update_mldsa.pem``. In an existing project that is kept in Git, add both files to :file:`.gitignore`, and see
 :doc:`updater` if either has already been committed.
 
-Other Changes
--------------
+Downloading a Ren'Py Sync that belongs to a different game leaves the game's files alone, instead of adding the other
+game's saves and persistent data after reporting the error. Persistent data in a sync from a trusted device is always
+used, instead of being ignored if the game had saved its own since the upload.
 
-Ren'Py includes an implementation of ML-DSA-65, a public-key signature algorithm designed to resist attacks by
-quantum computers. New save files and persistent data are signed with it.
-
-By default, ECDSA signatures are no longer written for new files, though existing save files keep theirs. Versions of
-Ren'Py with save tokens (7.6 through 7.8, and 8.1 through 8.6.2) refuse to load a save file with only ML-DSA signatures,
-even if the player confirms the warning, and discard persistent data with only ML-DSA signatures. Setting
-:var:`config.save_token_ecdsa_sign` to True also writes ECDSA signatures, which keeps the files compatible with those
-versions. :var:`config.save_token_ecdsa` controls whether ECDSA signatures are accepted.
-
-The first time a game starts after updating, ML-DSA signatures are added to the existing save files that have a trusted
-signature, and the persistent data is signed again. If a save file that needs ML-DSA signatures can't be rewritten, or
-the persistent data can't be written, this is done again the next time the game starts. On the web, where save files
-aren't checked, save files are left as they are, but the persistent data is still signed again.
-
-Updates built for games are also signed with ML-DSA-65, using a new ``update_mldsa.pem`` file that the launcher creates
-in the project's base directory the first time it builds updates, and that must be backed up with ``update.pem``. Upload
-the new ``updates.mldsa`` file with the other update files. Once a game has an ML-DSA public key
-(``update/key_mldsa.pem``, or ``public_key_mldsa.pem`` in a downloader game), it only installs updates with a valid
-``updates.mldsa``; games without one keep checking ``updates.ecdsa``. The updater uses the first place that has a key,
-so an upgraded downloader whose installed game still has only ``update/key.pem`` keeps using ECDSA until that game is
-updated. See :ref:`incompatible-8.6.3`.
-
-The launcher requires ML-DSA-65 signatures on the installer scripts it downloads to add extensions, such as Visual
-Studio Code support.
+Preference changes are saved after newer persistent data is merged into a running game, instead of being lost.
 
 Translations
 ------------

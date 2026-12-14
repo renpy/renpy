@@ -26,8 +26,10 @@ allowed to merge unsigned, pre-token data, and how ECDSA and ML-DSA signatures a
 
 import base64
 import os
+import time
 import types
 import zipfile
+import zlib
 from pathlib import Path
 
 import pytest
@@ -56,7 +58,6 @@ def tokens(tmp_path, mocker):
     mocker.patch.object(renpy.savetoken, "should_upgrade", True)
     mocker.patch.object(renpy.savetoken, "mldsa_upgrade", False)
     mocker.patch.object(renpy.config, "save_token_ecdsa", True)
-    mocker.patch.object(renpy.config, "save_token_ecdsa_sign", False)
 
     renpy.savetoken.create_token(keys_fn)
     renpy.savetoken.load_tokens(keys_fn)
@@ -159,7 +160,7 @@ def test_finish_upgrade_without_token_dir_keeps_exemption(mocker):
 def sign_ecdsa(data, signing_key_der=None):
     """
     Returns a block holding only an ECDSA signature line of `data`, made with the current token's ECDSA signing key
-    or with `signing_key_der`, whatever config.save_token_ecdsa_sign is.
+    or with `signing_key_der`, whatever config.save_token_ecdsa is.
     """
 
     sk = ecdsa.SigningKey.from_der(signing_key_der or renpy.savetoken.signing_keys[0])
@@ -225,24 +226,23 @@ def old_verify_data(data, signatures, verifying_keys):
 # Signing.
 
 
-def test_sign_data_writes_only_mldsa_by_default(tokens):
+def test_sign_data_writes_only_mldsa_without_ecdsa(tokens):
     """
-    New data is signed with ML-DSA alone unless config.save_token_ecdsa_sign is set, so that it no longer carries
-    the older algorithm.
+    With config.save_token_ecdsa false, new data is signed with ML-DSA alone.
     """
+
+    renpy.config.save_token_ecdsa = False
 
     kinds = [renpy.savetoken.decode_line(i)[0] for i in renpy.savetoken.sign_data(DATA).splitlines()]
 
     assert kinds == ["mldsa-signature"]
 
 
-def test_sign_data_with_ecdsa_sign_is_readable_by_old_engines(tokens):
+def test_sign_data_with_ecdsa_is_readable_by_old_engines(tokens):
     """
-    With config.save_token_ecdsa_sign, the ECDSA signature comes first and the ML-DSA one follows, and a verifier
+    With config.save_token_ecdsa, the ECDSA signature comes first and the ML-DSA one follows, and a verifier
     that behaves like the earlier versions of Ren'Py accepts the result, ignoring the ML-DSA line.
     """
-
-    renpy.config.save_token_ecdsa_sign = True
 
     signatures = renpy.savetoken.sign_data(DATA)
     kinds = [renpy.savetoken.decode_line(i)[0] for i in signatures.splitlines()]
@@ -284,25 +284,11 @@ def test_ecdsa_rejected_when_disabled(tokens):
     assert not renpy.savetoken.verify_data(DATA, ecdsa_only)
     assert not renpy.savetoken.check_persistent(DATA, ecdsa_only)
 
-    renpy.config.save_token_ecdsa_sign = True
-    both = renpy.savetoken.sign_data(DATA)
+    both = ecdsa_only + renpy.savetoken.sign_mldsa(DATA)
 
     assert renpy.savetoken.check_persistent(DATA, both)
-    assert renpy.savetoken.check_persistent(DATA, renpy.savetoken.sign_data(DATA).splitlines()[1] + "\n")
+    assert renpy.savetoken.check_persistent(DATA, renpy.savetoken.sign_mldsa(DATA))
     assert not renpy.savetoken.check_persistent(b"other data", both)
-
-
-def test_ecdsa_accepted_during_mldsa_upgrade(tokens):
-    """
-    Until the one-time ML-DSA upgrade is finished, ECDSA signatures are accepted even if config.save_token_ecdsa is
-    false, as the existing saves have no other kind.
-    """
-
-    renpy.config.save_token_ecdsa = False
-    renpy.savetoken.mldsa_upgrade = True
-
-    assert renpy.savetoken.verify_data(DATA, sign_ecdsa(DATA))
-    assert not renpy.savetoken.verify_data(DATA, sign_ecdsa(DATA), allow_ecdsa=False)
 
 
 def test_allow_ecdsa_argument_overrides_config(tokens):
@@ -408,7 +394,6 @@ def init_env(tmp_path, mocker):
     mocker.patch.object(renpy.config, "save_directory", "test-game-1")
     mocker.patch.object(renpy.config, "save_token_keys", [])
     mocker.patch.object(renpy.config, "save_token_ecdsa", True)
-    mocker.patch.object(renpy.config, "save_token_ecdsa_sign", False)
 
     fake_main = types.SimpleNamespace(path_to_saves=lambda gamedir, *args: str(token_dir))
     mocker.patch.object(renpy, "__main__", fake_main, create=True)
@@ -485,7 +470,6 @@ def test_old_engines_can_read_new_files(init_env):
     the ECDSA kinds of line: it doesn't raise, and it finds the ECDSA key, and its signature when one is written.
     """
 
-    renpy.config.save_token_ecdsa_sign = True
     renpy.savetoken.init_tokens()
 
     keys_fn = str(init_env / "security_keys.txt")
@@ -612,16 +596,11 @@ def saves(init_env, tmp_path, mocker):
     return save_dir
 
 
-@pytest.mark.parametrize("ecdsa_sign", [False, True])
-def test_upgrade_adds_mldsa_signature_to_trusted_save(saves, ecdsa_sign):
+def test_upgrade_adds_mldsa_signature_to_trusted_save(saves):
     """
     The one-time upgrade keeps the save's ECDSA line byte for byte and adds an ML-DSA line that verifies, leaves the
-    other members, their dates and compression, and the modification time alone. This holds even when ECDSA is
-    neither accepted nor written, because the upgrade has to read the old signature.
+    other members, their dates and compression, and the modification time alone.
     """
-
-    renpy.config.save_token_ecdsa = False
-    renpy.config.save_token_ecdsa_sign = ecdsa_sign
 
     assert renpy.savetoken.mldsa_upgrade
 
@@ -711,6 +690,78 @@ def test_upgrade_runs_once_per_game(saves):
     renpy.savetoken.upgrade_all_savefiles_mldsa()
 
     assert b"mldsa-signature" in read_members(second)["signatures"][0]
+
+
+def test_no_upgrade_without_ecdsa(saves):
+    """
+    With config.save_token_ecdsa false, neither one-time upgrade happens, even for a game that has been through
+    neither: ECDSA-only and unsigned saves are not changed, persistent data signed only with ECDSA or not at all is
+    rejected from the start, and nothing is recorded. So if the game is later run with it true, the upgrades happen
+    then.
+    """
+
+    token_dir = Path(renpy.savetoken.token_dir)
+    (token_dir / "upgraded.txt").unlink()
+
+    log = b"the log"
+    signed = saves / "1-1.save"
+    unsigned = saves / "1-2.save"
+
+    make_save(str(signed), log, sign_ecdsa(log))
+    make_save(str(unsigned), log, None)
+
+    before = {i: i.read_bytes() for i in (signed, unsigned)}
+
+    def start_game():
+        """Does what main.py does to the tokens and save files as the game starts."""
+
+        renpy.savetoken.init_tokens()
+        renpy.savetoken.upgrade_all_savefiles()
+        renpy.savetoken.upgrade_all_savefiles_mldsa()
+
+    renpy.config.save_token_ecdsa = False
+    start_game()
+
+    assert not renpy.savetoken.check_persistent(DATA, "")
+    assert not renpy.savetoken.check_persistent(DATA, sign_ecdsa(DATA))
+    assert renpy.savetoken.check_persistent(DATA, renpy.savetoken.sign_data(DATA))
+
+    renpy.savetoken.finish_upgrade()
+
+    assert {i: i.read_bytes() for i in before} == before
+    assert not (token_dir / "upgraded.txt").exists()
+    assert not (token_dir / "upgraded_mldsa.txt").exists()
+
+    # A later version of the game allows ECDSA.
+    renpy.config.save_token_ecdsa = True
+    start_game()
+
+    assert renpy.savetoken.check_persistent(DATA, "")
+
+    renpy.savetoken.finish_upgrade()
+
+    for fn in before:
+        signatures = read_members(str(fn))["signatures"][0].decode()
+        assert renpy.savetoken.verify_data(log, signatures, allow_ecdsa=False)
+
+    assert (token_dir / "upgraded.txt").read_text() == "test-game-1\n"
+    assert (token_dir / "upgraded_mldsa.txt").read_text() == "test-game-1\n"
+
+
+def test_persistent_accepted_without_save_directory_or_ecdsa(init_env, mocker):
+    """
+    A game with no config.save_directory has no keys, so its persistent data is never signed, and has to be accepted
+    even when config.save_token_ecdsa is false.
+    """
+
+    mocker.patch.object(renpy.savetoken, "token_dir", None)
+    renpy.config.save_directory = None
+    renpy.config.save_token_ecdsa = False
+
+    renpy.savetoken.init_tokens()
+    renpy.savetoken.finish_upgrade()
+
+    assert renpy.savetoken.check_persistent(DATA, renpy.savetoken.sign_data(DATA))
 
 
 def test_upgrade_leaves_untrusted_and_unsigned_saves_alone(saves):
@@ -1013,7 +1064,7 @@ def test_upgrade_preserves_nanosecond_mtime_and_mode(saves):
 def resign(tokens, real_location, mocker):
     """
     Starts the ML-DSA upgrade of a game whose persistent data is in two save locations, as when one is the sync
-    directory, with ECDSA accepted only because of the upgrade. Returns the two directories.
+    directory. Returns the two directories.
     """
 
     other = real_location.parent / "sync-saves"
@@ -1021,7 +1072,6 @@ def resign(tokens, real_location, mocker):
 
     mocker.patch.object(renpy.savetoken, "mldsa_upgrade", True)
     mocker.patch.object(renpy.config, "save_directory", "test-game-1")
-    renpy.config.save_token_ecdsa = False
 
     # What startup records of the persistent data, to find out what changed.
     backup = {k: renpy.persistent.safe_deepcopy(v, k) for k, v in vars(renpy.game.persistent).items()}
@@ -1041,7 +1091,7 @@ def load_persistent_file(directory):
 def test_resign_persistent_signs_every_location(resign):
     """
     Persistent data that only has ECDSA signatures, in each active location, is written again with ML-DSA
-    signatures, which are still accepted once ECDSA ones aren't, and the upgrade can be recorded.
+    signatures, which are still accepted if the game stops accepting ECDSA ones, and the upgrade can be recorded.
     """
 
     import zlib
@@ -1056,7 +1106,6 @@ def test_resign_persistent_signs_every_location(resign):
 
     renpy.loadsave.location.scan()
 
-    # The old data is only accepted while the upgrade is under way.
     assert load_persistent_file(first) is not None
 
     signed = renpy.savetoken.resign_persistent()
@@ -1064,6 +1113,8 @@ def test_resign_persistent_signs_every_location(resign):
     assert signed
 
     renpy.savetoken.finish_upgrade(record_mldsa=signed)
+
+    renpy.config.save_token_ecdsa = False
 
     for directory in resign:
         loaded = load_persistent_file(directory)
@@ -1278,6 +1329,20 @@ def test_check_load_with_ecdsa_disabled_treats_ecdsa_save_as_unsigned(prompts, d
     assert ec_sk.verifying_key.to_der() not in renpy.savetoken.verifying_keys
 
 
+@pytest.mark.parametrize("accept", [True, False])
+def test_check_load_with_ecdsa_disabled_asks_about_unsigned_save(prompts, accept):
+    """
+    With config.save_token_ecdsa false, a save with no signatures loads only if the user accepts the warning.
+    """
+
+    renpy.config.save_token_ecdsa = False
+    renpy.savetoken.finish_upgrade()
+    prompts["unknown"] = accept
+
+    assert renpy.savetoken.check_load(DATA, "") == accept
+    assert prompts["asked"] == ["unknown"]
+
+
 def test_check_load_with_ecdsa_disabled_still_offers_mldsa_key(prompts):
     """
     With config.save_token_ecdsa false, a save with both kinds of signature offers only its ML-DSA key.
@@ -1394,7 +1459,9 @@ def real_location(tmp_path, mocker):
     mocker.patch.object(renpy.persistent, "should_save_persistent", True)
     mocker.patch.object(renpy.persistent, "pending_save", False)
     mocker.patch.object(renpy.persistent, "persistent_mtime", 0)
+    mocker.patch.object(renpy.persistent, "starting", False)
     mocker.patch.object(renpy, "emscripten", False)
+    mocker.patch.object(renpy, "session", {})
 
     persistent = renpy.persistent.Persistent()
     persistent.score = 42
@@ -1415,6 +1482,15 @@ def real_location(tmp_path, mocker):
     return directory
 
 
+def get_backups(directory):
+    """
+    Returns the paths of everything in `directory` that isn't the persistent file itself, which should only be the
+    backups of persistent files that could not be loaded.
+    """
+
+    return sorted(i for i in directory.iterdir() if i.name != "persistent")
+
+
 def get_kinds(signatures):
     """
     Returns the kinds of the lines of `signatures`.
@@ -1424,18 +1500,17 @@ def get_kinds(signatures):
 
 
 @pytest.mark.parametrize(
-    ("ecdsa_sign", "kinds"), [(False, ["mldsa-signature"]), (True, ["signature", "mldsa-signature"])]
+    ("use_ecdsa", "kinds"), [(False, ["mldsa-signature"]), (True, ["signature", "mldsa-signature"])]
 )
-@pytest.mark.parametrize("accept_ecdsa", [True, False])
-def test_save_round_trip(tokens, real_location, ecdsa_sign, kinds, accept_ecdsa):
+@pytest.mark.parametrize("later_ecdsa", [True, False])
+def test_save_round_trip(tokens, real_location, use_ecdsa, kinds, later_ecdsa):
     """
     A save written by SaveRecord through a FileLocation, then loaded from the location, is accepted by check_load
-    without a prompt, with the signatures that config.save_token_ecdsa_sign asks for, and whether or not ECDSA
-    signatures are accepted.
+    without a prompt, with the signatures that config.save_token_ecdsa asks for. This holds when a later release of
+    the game changes config.save_token_ecdsa before the save is loaded.
     """
 
-    renpy.config.save_token_ecdsa_sign = ecdsa_sign
-    renpy.config.save_token_ecdsa = accept_ecdsa
+    renpy.config.save_token_ecdsa = use_ecdsa
 
     log = b"the log of a real save"
     renpy.loadsave.location.save("1-1", renpy.loadsave.SaveRecord(None, "", "{}", log))
@@ -1444,6 +1519,9 @@ def test_save_round_trip(tokens, real_location, ecdsa_sign, kinds, accept_ecdsa)
 
     assert loaded_log == log
     assert get_kinds(signatures) == kinds
+
+    renpy.config.save_token_ecdsa = later_ecdsa
+
     assert renpy.savetoken.check_load(loaded_log, signatures)
 
     # A save that was changed after it was signed is not accepted without asking.
@@ -1451,23 +1529,27 @@ def test_save_round_trip(tokens, real_location, ecdsa_sign, kinds, accept_ecdsa)
         renpy.savetoken.check_load(b"tampered log", signatures)
 
 
-@pytest.mark.parametrize("ecdsa_sign", [False, True])
-@pytest.mark.parametrize("accept_ecdsa", [True, False])
-def test_persistent_round_trip(tokens, real_location, ecdsa_sign, accept_ecdsa):
+@pytest.mark.parametrize("use_ecdsa", [True, False])
+@pytest.mark.parametrize("later_ecdsa", [True, False])
+def test_persistent_round_trip(tokens, real_location, use_ecdsa, later_ecdsa):
     """
     Persistent data saved through renpy.persistent to a FileLocation loads again, with its value, whatever
-    config.save_token_ecdsa_sign and config.save_token_ecdsa are, since it always has an ML-DSA signature.
+    config.save_token_ecdsa is when it is saved and loaded, since it always has an ML-DSA signature. As it loads, it
+    isn't backed up.
     """
 
-    renpy.config.save_token_ecdsa_sign = ecdsa_sign
-    renpy.config.save_token_ecdsa = accept_ecdsa
+    renpy.config.save_token_ecdsa = use_ecdsa
 
     renpy.persistent.save()
+
+    renpy.config.save_token_ecdsa = later_ecdsa
 
     loaded = renpy.persistent.load(str(real_location / "persistent"))
 
     assert loaded is not None
     assert loaded.score == 42
+    assert get_backups(real_location) == []
+    assert "persistent_backup" not in renpy.session
 
 
 @pytest.mark.parametrize("accept_ecdsa", [True, False])
@@ -1487,3 +1569,1230 @@ def test_persistent_with_only_an_ecdsa_signature(tokens, real_location, accept_e
     loaded = renpy.persistent.load(str(real_location / "persistent"))
 
     assert (loaded is not None) == accept_ecdsa
+
+
+# Backups of persistent files that could not be loaded.
+
+
+def make_untrusted_persistent(score):
+    """
+    Returns the contents of a valid persistent file with the given score, signed by another device.
+    """
+
+    import zlib
+
+    persistent = renpy.persistent.Persistent()
+    persistent.score = score
+    data = renpy.persistent.dumps(persistent, bad_reduction_name="persistent")
+
+    return zlib.compress(data) + sign_mldsa_with(data, mldsakey.SigningKey.generate()).encode("utf-8")
+
+
+def make_signed_garbage():
+    """
+    Returns the contents of a persistent file that this device signed, but that can't be unpickled.
+    """
+
+    import zlib
+
+    return zlib.compress(DATA) + renpy.savetoken.sign_data(DATA).encode("utf-8")
+
+
+@pytest.mark.parametrize("name", ["persistent", "persistent.new"])
+@pytest.mark.parametrize(
+    "make_contents",
+    [
+        pytest.param(lambda: make_untrusted_persistent(7), id="untrusted"),
+        pytest.param(lambda: b"not zlib data", id="not-compressed"),
+        pytest.param(make_signed_garbage, id="not-pickled"),
+    ],
+)
+def test_persistent_that_is_not_loaded_is_backed_up(tokens, real_location, name, make_contents):
+    """
+    When a save location finds a persistent file that can't be loaded, the file is left in place and copied exactly,
+    with its time, and the session has the full path of the copy. The copy is still there after the game replaces the
+    persistent file.
+    """
+
+    contents = make_contents()
+    fn = real_location / name
+    fn.write_bytes(contents)
+    os.utime(fn, (1_600_000_000, 1_600_000_000))
+
+    renpy.loadsave.location.scan()
+
+    assert renpy.loadsave.location.load_persistent() == []
+    assert fn.read_bytes() == contents
+
+    backup = Path(renpy.session["persistent_backup"])
+
+    assert backup.is_absolute()
+    assert backup.parent == real_location
+    assert backup != fn
+    assert backup.read_bytes() == contents
+    assert backup.stat().st_mtime == 1_600_000_000
+
+    renpy.persistent.save()
+
+    assert load_persistent_file(real_location).score == 42
+    assert backup.read_bytes() == contents
+
+
+def test_persistent_backup_is_made_at_startup(tokens, real_location, mocker):
+    """
+    The first load of the persistent data, before the save locations exist, also makes a backup, so that the session
+    has its path when the game's init code runs. The game starts with new persistent data.
+    """
+
+    mocker.patch.object(renpy.config, "savedir", str(real_location))
+    mocker.patch.object(renpy.config, "early_developer", False)
+    mocker.patch.object(renpy.persistent, "backup", {})
+
+    contents = make_untrusted_persistent(7)
+    (real_location / "persistent").write_bytes(contents)
+
+    assert renpy.persistent.init().score is None
+    assert Path(renpy.session["persistent_backup"]).read_bytes() == contents
+
+
+def test_persistent_backups_are_not_repeated_or_overwritten(tokens, real_location):
+    """
+    Scans run every few seconds and find the same file again, which must not make another copy, or write the first
+    one again, as its changed time shows. A file with other contents gets its own copy, while the session keeps the
+    path of the first.
+    """
+
+    first = make_untrusted_persistent(7)
+    second = make_untrusted_persistent(8)
+    fn = real_location / "persistent"
+
+    fn.write_bytes(first)
+    renpy.loadsave.location.scan()
+
+    (first_backup,) = get_backups(real_location)
+    os.utime(first_backup, (1_500_000_000, 1_500_000_000))
+
+    renpy.loadsave.location.scan()
+
+    assert get_backups(real_location) == [first_backup]
+    assert first_backup.stat().st_mtime == 1_500_000_000
+
+    fn.write_bytes(second)
+    renpy.loadsave.location.scan()
+
+    assert sorted(i.read_bytes() for i in get_backups(real_location)) == sorted([first, second])
+    assert renpy.session["persistent_backup"] == str(first_backup)
+    assert first_backup.read_bytes() == first
+
+
+def test_persistent_backup_found_at_next_start_is_reported(tokens, real_location):
+    """
+    If the persistent file wasn't replaced before the game quit, the next session finds the copy that was already
+    made, and has its path.
+    """
+
+    (real_location / "persistent").write_bytes(make_untrusted_persistent(7))
+    renpy.loadsave.location.scan()
+
+    path = renpy.session.pop("persistent_backup")
+    renpy.loadsave.location.scan()
+
+    assert renpy.session["persistent_backup"] == path
+    assert get_backups(real_location) == [Path(path)]
+
+
+@pytest.mark.parametrize("log_fails", [False, True])
+def test_failed_persistent_backup_does_not_stop_the_game(tokens, real_location, mocker, log_fails):
+    """
+    If the copy can't be moved into place, loading still reports that there's no persistent data, no partial file is
+    left, and the session doesn't name a backup that doesn't exist. This holds when the error can't be logged, as
+    when log.txt is on the same full disk.
+    """
+
+    if log_fails:
+        mocker.patch.object(renpy.display.log, "write", side_effect=OSError("disk full"))
+
+    (real_location / "persistent").write_bytes(make_untrusted_persistent(7))
+    replace = mocker.patch.object(renpy.persistent.os, "replace", side_effect=OSError("disk full"))
+
+    assert load_persistent_file(real_location) is None
+
+    assert replace.called
+    assert "persistent_backup" not in renpy.session
+    assert get_backups(real_location) == []
+
+
+def test_persistent_backup_is_reported_when_log_fails(tokens, real_location, mocker):
+    """
+    If the copy is made but that can't be logged, the session still has its path.
+    """
+
+    contents = make_untrusted_persistent(7)
+    (real_location / "persistent").write_bytes(contents)
+    mocker.patch.object(renpy.display.log, "write", side_effect=OSError("disk full"))
+
+    assert load_persistent_file(real_location) is None
+    assert Path(renpy.session["persistent_backup"]).read_bytes() == contents
+
+
+def test_empty_persistent_file_is_not_backed_up(tokens, real_location):
+    """
+    An empty file, as a crash can leave, has nothing to recover.
+    """
+
+    (real_location / "persistent").write_bytes(b"")
+    renpy.loadsave.location.scan()
+
+    assert "persistent_backup" not in renpy.session
+    assert get_backups(real_location) == []
+
+
+# Asking the player about persistent files from untrusted devices.
+
+
+class Prompts:
+    """
+    Answers the prompts about untrusted persistent data, and records the messages. Each message has one answer, used
+    every time it's shown.
+    """
+
+    def __init__(self, answers: dict[str, bool]):
+        self.answers = answers
+        self.asked: list[str] = []
+
+    def __call__(self, callable, screen, message: str) -> bool:
+        self.asked.append(message)
+        return self.answers[message]
+
+
+@pytest.fixture
+def ask(tokens, real_location, mocker):
+    """
+    Sets up a game that is starting on a device where no persistent data has been loaded. Returns a function that
+    takes the answers to the two prompts, answers with them from then on, and returns the Prompts.
+    """
+
+    # As at startup, except that the score has changed since.
+    backup = {k: renpy.persistent.safe_deepcopy(v, k) for k, v in vars(renpy.game.persistent).items() if k != "score"}
+
+    mocker.patch.object(renpy.persistent, "loaded", False)
+    mocker.patch.object(renpy.persistent, "backup", backup)
+    mocker.patch.object(renpy.game, "preferences", renpy.game.persistent._preferences)
+    mocker.patch.object(renpy.game, "new_translates_count", 0)
+    mocker.patch.object(renpy.game, "seen_translates_count", 0)
+    mocker.patch.object(renpy.persistent, "asking", False)
+    mocker.patch.object(renpy.persistent, "starting", True)
+    mocker.patch.object(renpy.persistent, "used_digests", set())
+    mocker.patch.object(renpy.config, "developer", False)
+
+    # The dialogue in the game, which is used to count the dialogue that has been seen.
+    translator = types.SimpleNamespace(default_translates={"line_1": None, "line_2": None})
+    mocker.patch.object(renpy.game, "script", types.SimpleNamespace(translator=translator))
+    mocker.patch.object(renpy.store, "main_menu", True, create=True)
+    mocker.patch.object(renpy.store, "layout", types.SimpleNamespace(yesno_prompt=1, invoke_yesno_prompt=1))
+    mocker.patch.object(
+        renpy.store, "gui", types.SimpleNamespace(UNKNOWN_PERSISTENT="unknown", TRUST_TOKEN="trust"), create=True
+    )
+
+    def answer(unknown: bool, trust: bool = False) -> Prompts:
+        prompts = Prompts({"unknown": unknown, "trust": trust})
+        mocker.patch.object(renpy.exports, "invoke_in_new_context", prompts)
+        return prompts
+
+    return answer
+
+
+def make_persistent_file(sign, changed: float = 1_000.0, text_cps: int = 77, **fields) -> bytes:
+    """
+    Returns the contents of a persistent file with the given fields, all changed at `changed`. `sign` is called with
+    the pickled data to get the signatures.
+    """
+
+    persistent = renpy.persistent.Persistent()
+    persistent._preferences.text_cps = text_cps
+
+    for k, v in fields.items():
+        setattr(persistent, k, v)
+        persistent._changed[k] = changed
+
+    persistent._changed["_preferences"] = changed
+    data = renpy.persistent.dumps(persistent, bad_reduction_name="persistent")
+
+    return zlib.compress(data) + sign(data).encode("utf-8")
+
+
+def make_mldsa_signer(sk=None):
+    """
+    Returns a function that signs data with `sk`, or with a new ML-DSA key, which stands for another device.
+    """
+
+    sk = sk or mldsakey.SigningKey.generate()
+
+    return lambda data: sign_mldsa_with(data, sk)
+
+
+def sign_with_new_ecdsa_key(data: bytes) -> str:
+    """
+    Signs data like another device that has an older version of Ren'Py.
+    """
+
+    return sign_ecdsa(data, ecdsa.SigningKey.generate(curve=ecdsa.NIST256p).to_der())
+
+
+def make_changed_file() -> bytes:
+    """
+    Returns the contents of a persistent file that was changed after another device signed it.
+    """
+
+    signatures = make_mldsa_signer()(b"the original data")
+
+    return make_persistent_file(lambda data: signatures, score=7)
+
+
+def make_truncated_file() -> bytes:
+    """
+    Returns the first part of a persistent file, which has lost its signatures and the end of its data.
+    """
+
+    return make_persistent_file(lambda data: "", score=7)[:-10]
+
+
+@pytest.mark.parametrize(
+    ("make_contents", "reason", "expected"),
+    [
+        pytest.param(
+            lambda: make_persistent_file(make_mldsa_signer()), "unknown_key", ["unknown", "trust"], id="unknown-key"
+        ),
+        pytest.param(lambda: make_persistent_file(sign_with_new_ecdsa_key), "ecdsa_only", ["unknown"], id="ecdsa-only"),
+        pytest.param(lambda: make_persistent_file(lambda data: ""), "unsigned", ["unknown"], id="unsigned"),
+        pytest.param(make_changed_file, "bad_signature", [], id="changed"),
+        pytest.param(make_truncated_file, "damaged", [], id="truncated"),
+        pytest.param(lambda: b"not zlib data", "damaged", [], id="not-compressed"),
+        pytest.param(make_signed_garbage, "damaged", [], id="not-pickled"),
+    ],
+)
+def test_untrusted_persistent_reason_and_prompts(ask, real_location, make_contents, reason, expected):
+    """
+    The session has the reason a persistent file wasn't loaded. The player is only asked about files that are intact,
+    and is only asked to trust the device when there is an ML-DSA key to trust.
+    """
+
+    (real_location / "persistent").write_bytes(make_contents())
+    renpy.loadsave.location.scan()
+
+    assert renpy.session["persistent_backup_reason"] == reason
+
+    prompts = ask(True, False)
+    renpy.persistent.loaded = True
+    renpy.persistent.ask_untrusted(startup=True)
+
+    assert prompts.asked == expected
+
+
+def test_backup_reason_describes_the_first_backup(ask, real_location):
+    """
+    When several files can't be loaded, the reason in the session goes with the path in the session.
+    """
+
+    fn = real_location / "persistent"
+
+    fn.write_bytes(b"not zlib data")
+    renpy.loadsave.location.scan()
+    fn.write_bytes(make_persistent_file(make_mldsa_signer()))
+    renpy.loadsave.location.scan()
+
+    assert Path(renpy.session["persistent_backup"]).read_bytes() == b"not zlib data"
+    assert renpy.session["persistent_backup_reason"] == "damaged"
+
+
+def test_declined_persistent_is_not_used_or_asked_about_again(ask, real_location):
+    """
+    If the player says no, the game goes on with its own data, and finding the same file again, as the scan thread
+    does, doesn't ask again. A different file does.
+    """
+
+    fn = real_location / "persistent"
+    fn.write_bytes(make_persistent_file(make_mldsa_signer(), score=7))
+    renpy.loadsave.location.scan()
+
+    prompts = ask(False)
+
+    assert not renpy.persistent.ask_untrusted(startup=True)
+    assert renpy.game.persistent.score == 42
+
+    renpy.loadsave.location.scan()
+
+    assert not renpy.persistent.ask_untrusted(startup=True)
+    assert prompts.asked == ["unknown"]
+
+    fn.write_bytes(make_persistent_file(make_mldsa_signer(), score=8))
+    renpy.loadsave.location.scan()
+    renpy.persistent.ask_untrusted(startup=True)
+
+    assert prompts.asked == ["unknown", "unknown"]
+
+
+@pytest.mark.parametrize("trust", [False, True])
+def test_accepted_persistent_replaces_defaults_and_restarts(ask, real_location, trust):
+    """
+    When no persistent file was loaded, accepted data replaces everything, including newer values and fields the
+    accepted data doesn't have, and Ren'Py restarts. The saved file is then trusted, whether or not the device is, and
+    has the original change times. The objects that the store refers to are still the ones in use. The device's ML-DSA
+    key is only stored if the player trusts it.
+    """
+
+    sk = mldsakey.SigningKey.generate()
+    (real_location / "persistent").write_bytes(make_persistent_file(make_mldsa_signer(sk), score=7))
+    renpy.loadsave.location.scan()
+
+    persistent = renpy.game.persistent
+    preferences = renpy.game.preferences
+    persistent.only_here = True
+    renpy.persistent.find_changes()
+
+    prompts = ask(True, trust)
+
+    with pytest.raises(renpy.game.UtterRestartException):
+        renpy.persistent.ask_untrusted(startup=True)
+
+    assert prompts.asked == ["unknown", "trust"]
+
+    # Ren'Py saves once more on its way out.
+    renpy.persistent.update(True)
+
+    assert renpy.game.persistent is persistent
+    assert persistent._preferences is renpy.game.preferences is preferences
+
+    loaded = load_persistent_file(real_location)
+
+    assert loaded.score == 7
+    assert loaded._changed["score"] == 1_000
+    assert loaded._preferences.text_cps == 77
+    assert not loaded._hasattr("only_here")
+
+    keys_fn = Path(renpy.savetoken.token_dir) / "security_keys.txt"
+    line = renpy.savetoken.encode_line("mldsa-verifying-key", sk.verifying_key.to_der())
+
+    assert (line in keys_fn.read_text()) == trust
+
+
+@pytest.mark.parametrize(
+    ("loaded", "startup", "main_menu", "new_dialogue"),
+    [
+        pytest.param(True, True, True, 0, id="other-data-loaded"),
+        pytest.param(True, False, True, 0, id="sync-with-other-data-loaded"),
+        pytest.param(False, False, False, 0, id="sync-while-playing"),
+        pytest.param(False, False, True, 1, id="sync-after-playing"),
+    ],
+)
+def test_accepted_persistent_is_merged(ask, real_location, loaded, startup, main_menu, new_dialogue):
+    """
+    When there is data to keep, accepted data is merged into it, with the newest value of each field winning, and is
+    saved without a restart. That includes the data of a first session in which the player has started the game. The
+    preferences object in use gets the merged values, and the count of seen dialogue includes the accepted data.
+    """
+
+    contents = make_persistent_file(
+        make_mldsa_signer(), score=7, other=8, _seen_ever={"there": True}, _seen_translates={"line_1"}
+    )
+    (real_location / "persistent").write_bytes(contents)
+    renpy.loadsave.location.scan()
+
+    renpy.persistent.loaded = loaded
+    renpy.store.main_menu = main_menu
+    renpy.game.new_translates_count = new_dialogue
+
+    persistent = renpy.game.persistent
+    preferences = renpy.game.preferences
+    persistent._seen_ever["here"] = True
+    renpy.persistent.find_changes()
+    persistent._changed["_preferences"] = 0
+
+    ask(True, True)
+
+    assert renpy.persistent.ask_untrusted(startup=startup)
+
+    assert renpy.game.seen_translates_count == 1
+
+    saved = load_persistent_file(real_location)
+
+    for i in (persistent, saved):
+        assert i.score == 42
+        assert i.other == 8
+        assert i._seen_ever == {"here": True, "there": True}
+        assert i._preferences.text_cps == 77
+
+    assert persistent._preferences is renpy.game.preferences is preferences
+
+
+@pytest.mark.parametrize(("startup", "score"), [(False, 50), (True, 7)])
+def test_unsaved_changes_when_accepted_persistent_is_merged(ask, real_location, startup, score):
+    """
+    A change the player made just before a sync is newer than the accepted data, so it's kept, though the game had not
+    yet noticed or saved it. At startup, such a change is a default value for a field that the saved data doesn't
+    have, so the accepted data's value is used.
+    """
+
+    (real_location / "persistent").write_bytes(make_persistent_file(make_mldsa_signer(), score=7))
+    renpy.loadsave.location.scan()
+    renpy.persistent.loaded = True
+    renpy.persistent.starting = startup
+    ask(True)
+
+    renpy.game.persistent.score = 50
+
+    assert renpy.persistent.ask_untrusted(startup=startup)
+    assert renpy.game.persistent.score == score
+
+
+def test_sync_before_playing_replaces_defaults(ask, real_location):
+    """
+    A sync downloaded from the main menu in the first session, before the player has started the game, replaces the
+    default values.
+    """
+
+    (real_location / "persistent").write_bytes(make_persistent_file(make_mldsa_signer(), score=7))
+    renpy.loadsave.location.scan()
+    ask(True)
+
+    with pytest.raises(renpy.game.UtterRestartException):
+        renpy.persistent.ask_untrusted()
+
+    assert load_persistent_file(real_location).score == 7
+
+
+def test_synced_persistent_from_trusted_device_is_used_without_asking(ask, real_location):
+    """
+    Persistent data in a sync from a device that is already trusted is used without asking. It replaces default values,
+    and is merged into other data.
+    """
+
+    sk = mldsakey.SigningKey.generate()
+    renpy.savetoken.add_verifying_keys(mldsa_keys=[sk.verifying_key.to_der()])
+    prompts = ask(False)
+
+    renpy.persistent.save()
+
+    fn = str(real_location / "sync" / "persistent")
+
+    with pytest.raises(renpy.game.UtterRestartException):
+        renpy.persistent.ask_untrusted(synced=(fn, make_persistent_file(make_mldsa_signer(sk), score=7)))
+
+    assert renpy.game.persistent.score == 7
+
+    contents = make_persistent_file(make_mldsa_signer(sk), 500, score=6, other=8)
+
+    assert renpy.persistent.ask_untrusted(synced=(fn, contents))
+    assert renpy.game.persistent.score == 7
+    assert renpy.game.persistent.other == 8
+    assert prompts.asked == []
+
+
+def break_save(mocker) -> None:
+    """
+    Makes writing the persistent data fail, as on a full disk.
+    """
+
+    mocker.patch.object(renpy.savelocation, "safe_rename", side_effect=OSError("disk full"))
+
+
+def disable_save(mocker) -> None:
+    """
+    Makes the game not save its persistent data.
+    """
+
+    mocker.patch.object(renpy.config, "save_persistent", False)
+
+
+def deactivate_locations(mocker) -> None:
+    """
+    Makes every save location one that can't be written to.
+    """
+
+    for i in renpy.loadsave.location.locations:
+        i.active = False
+
+
+def remove_signing_keys(mocker) -> None:
+    """
+    Makes the game unable to sign data, so that it would not trust its own file after a restart.
+    """
+
+    mocker.patch.object(renpy.savetoken, "signing_keys", [])
+    mocker.patch.object(renpy.savetoken, "mldsa_signing_keys", [])
+
+
+@pytest.mark.parametrize("break_game", [break_save, disable_save, deactivate_locations, remove_signing_keys])
+def test_accepted_persistent_is_used_without_restart_if_it_cannot_be_saved(ask, real_location, mocker, break_game):
+    """
+    If the accepted data would not be there after a restart, Ren'Py doesn't restart, as it would lose the data. The
+    data is used for the rest of the session.
+    """
+
+    (real_location / "persistent").write_bytes(make_persistent_file(make_mldsa_signer(), score=7))
+    renpy.loadsave.location.scan()
+    ask(True)
+    break_game(mocker)
+
+    assert renpy.persistent.ask_untrusted(startup=True)
+    assert renpy.game.persistent.score == 7
+
+
+def test_trusted_device_is_only_asked_about_once(ask, real_location):
+    """
+    Once the player trusts a device, a second file from it is used without asking, and both are used, with
+    the newest value of each field winning.
+    """
+
+    sign = make_mldsa_signer()
+    fn = real_location / "persistent"
+
+    fn.write_bytes(make_persistent_file(sign, 2_000, score=8))
+    os.utime(fn, (2_000, 2_000))
+    renpy.loadsave.location.scan()
+    fn.write_bytes(make_persistent_file(sign, 1_000, score=7, older=True))
+    os.utime(fn, (1_000, 1_000))
+    renpy.loadsave.location.scan()
+
+    prompts = ask(True, True)
+
+    with pytest.raises(renpy.game.UtterRestartException):
+        renpy.persistent.ask_untrusted(startup=True)
+
+    assert prompts.asked == ["unknown", "trust"]
+
+    loaded = load_persistent_file(real_location)
+
+    assert loaded.score == 8
+    assert loaded.older
+
+
+def test_accepted_persistent_that_cannot_be_unpickled_is_ignored(ask, real_location):
+    """
+    If the player accepts a file that then can't be unpickled, the game goes on with its own data.
+    """
+
+    sign = make_mldsa_signer()
+    (real_location / "persistent").write_bytes(zlib.compress(DATA) + sign(DATA).encode("utf-8"))
+    renpy.loadsave.location.scan()
+    ask(True, False)
+
+    assert not renpy.persistent.ask_untrusted(startup=True)
+    assert renpy.game.persistent.score == 42
+
+
+def test_wrong_kind_of_accepted_data_is_ignored(ask, real_location):
+    """
+    If the player accepts a file that holds something other than persistent data, the game goes on with its own data,
+    and the player isn't asked to trust the device that made it.
+    """
+
+    data = renpy.persistent.dumps(["not", "persistent"])
+    contents = zlib.compress(data) + make_mldsa_signer()(data).encode("utf-8")
+    (real_location / "persistent").write_bytes(contents)
+    renpy.loadsave.location.scan()
+    prompts = ask(True, True)
+
+    assert not renpy.persistent.ask_untrusted(startup=True)
+    assert renpy.game.persistent.score == 42
+    assert prompts.asked == ["unknown"]
+
+
+def test_same_file_in_two_locations_is_asked_about_once(ask, real_location, tmp_path):
+    """
+    Ren'Py writes the same file to every save location, so a save directory copied from another device can have the
+    same untrusted file twice. The player is asked about it once.
+    """
+
+    other = tmp_path / "other-saves"
+    renpy.loadsave.location.add(renpy.savelocation.FileLocation(str(other)))
+
+    contents = make_persistent_file(make_mldsa_signer(), score=7)
+    (real_location / "persistent").write_bytes(contents)
+    (other / "persistent").write_bytes(contents)
+    renpy.loadsave.location.scan()
+
+    prompts = ask(False)
+    renpy.persistent.ask_untrusted(startup=True)
+
+    assert prompts.asked == ["unknown"]
+
+
+@pytest.mark.parametrize(
+    "exception", [renpy.game.QuitException, renpy.game.UtterRestartException, KeyboardInterrupt, RuntimeError]
+)
+def test_leaving_while_being_asked_at_startup_keeps_the_question(ask, real_location, mocker, exception):
+    """
+    If the player quits or reloads instead of answering at startup, or asking fails, the saves that Ren'Py makes before
+    asking and on its way out don't replace the untrusted file, and the player is asked again. Once the player answers,
+    the persistent data is saved.
+    """
+
+    contents = make_persistent_file(make_mldsa_signer(), score=7)
+    (real_location / "persistent").write_bytes(contents)
+    renpy.loadsave.location.scan()
+
+    # The game makes changes before it can ask, such as setting default values.
+    renpy.game.persistent.score = 50
+    renpy.persistent.update()
+
+    assert (real_location / "persistent").read_bytes() == contents
+
+    mocker.patch.object(renpy.exports, "invoke_in_new_context", side_effect=exception())
+
+    with pytest.raises(exception):
+        renpy.persistent.ask_untrusted(startup=True)
+
+    renpy.persistent.update(True)
+
+    assert (real_location / "persistent").read_bytes() == contents
+
+    prompts = ask(False)
+    renpy.persistent.ask_untrusted(startup=True)
+
+    assert prompts.asked == ["unknown"]
+
+    renpy.persistent.update()
+
+    assert load_persistent_file(real_location).score == 50
+
+
+def test_quitting_while_being_asked_about_a_sync_saves(ask, real_location, mocker):
+    """
+    If the player quits when asked about a sync, the changes made in the session are still saved.
+    """
+
+    renpy.persistent.ask_untrusted(startup=True)
+    mocker.patch.object(renpy.exports, "invoke_in_new_context", side_effect=renpy.game.QuitException())
+
+    synced = (str(real_location / "persistent"), make_persistent_file(make_mldsa_signer(), score=7))
+
+    with pytest.raises(renpy.game.QuitException):
+        renpy.persistent.ask_untrusted(synced=synced)
+
+    renpy.persistent.update(True)
+
+    assert load_persistent_file(real_location).score == 42
+
+
+def test_upgrade_does_not_replace_a_file_not_yet_asked_about(ask, real_location):
+    """
+    The one-time ML-DSA upgrade runs before the player can be asked, so it doesn't write over an untrusted file, and
+    isn't recorded as done.
+    """
+
+    contents = make_persistent_file(make_mldsa_signer(), score=7)
+    (real_location / "persistent").write_bytes(contents)
+    renpy.loadsave.location.scan()
+
+    assert not renpy.savetoken.resign_persistent()
+    assert (real_location / "persistent").read_bytes() == contents
+
+    ask(False)
+    renpy.persistent.ask_untrusted(startup=True)
+
+    assert renpy.savetoken.resign_persistent()
+
+
+def test_upgrade_does_not_make_defaults_newer_than_accepted_data(ask, real_location):
+    """
+    When the one-time upgrade tries to save before the player is asked, it doesn't give a default value a new change
+    time, which would make the value replace the one in the accepted data.
+    """
+
+    (real_location / "persistent").write_bytes(make_persistent_file(make_mldsa_signer(), score=7))
+    renpy.loadsave.location.scan()
+    renpy.persistent.loaded = True
+    renpy.game.persistent.score = 50
+    renpy.savetoken.resign_persistent()
+    ask(True)
+
+    assert renpy.persistent.ask_untrusted(startup=True)
+    assert renpy.game.persistent.score == 7
+
+
+def test_changes_are_saved_before_asking_about_a_sync(ask, real_location, mocker):
+    """
+    The changes made in the session are on disk while the player is asked about a sync, as the game can be closed
+    without being able to save, such as by a mobile operating system.
+    """
+
+    renpy.persistent.ask_untrusted(startup=True)
+    renpy.game.persistent.score = 50
+    scores = []
+
+    def interact(callable, screen, message):
+        scores.append(load_persistent_file(real_location).score)
+        return False
+
+    mocker.patch.object(renpy.exports, "invoke_in_new_context", interact)
+
+    synced = (str(real_location / "synced"), make_persistent_file(make_mldsa_signer(), score=7))
+    renpy.persistent.ask_untrusted(synced=synced)
+
+    assert scores == [50]
+
+
+def test_data_scanned_while_asking_updates_preferences_in_use(ask, real_location, tmp_path, mocker):
+    """
+    Trusted data that is found while the player is being asked is merged after the player answers. The preferences and
+    the count of seen dialogue that are in use include it.
+    """
+
+    (real_location / "persistent").write_bytes(make_persistent_file(make_mldsa_signer(), score=7))
+    renpy.loadsave.location.scan()
+    renpy.persistent.loaded = True
+
+    other = tmp_path / "other-saves"
+    renpy.loadsave.location.add(renpy.savelocation.FileLocation(str(other)))
+
+    def interact(callable, screen, message):
+        found = make_persistent_file(renpy.savetoken.sign_data, 2_000, 88, _seen_translates={"line_1"})
+        (other / "persistent").write_bytes(found)
+        renpy.loadsave.location.scan()
+        return True
+
+    mocker.patch.object(renpy.exports, "invoke_in_new_context", interact)
+
+    assert renpy.persistent.ask_untrusted(startup=True)
+    assert renpy.game.persistent._preferences is renpy.game.preferences
+    assert renpy.game.preferences.text_cps == 88
+    assert renpy.game.seen_translates_count == 1
+
+
+def test_update_keeps_the_preferences_object_in_use(ask, real_location):
+    """
+    When a newer persistent file is found while the game runs, its preferences are copied into the preferences object
+    in use, so what the player changes after that is saved.
+    """
+
+    ask(True)
+    renpy.persistent.starting = False
+
+    (real_location / "persistent").write_bytes(make_persistent_file(renpy.savetoken.sign_data, text_cps=88))
+    renpy.loadsave.location.scan()
+    renpy.persistent.update()
+
+    assert renpy.game.preferences.text_cps == 88
+
+    renpy.game.preferences.text_cps = 99
+    renpy.persistent.update()
+
+    assert load_persistent_file(real_location)._preferences.text_cps == 99
+
+
+def test_file_found_during_update_is_not_replaced(ask, real_location):
+    """
+    If a scan finds an untrusted file while a startup update is under way, the update doesn't replace it, whichever of
+    its steps the scan comes after.
+    """
+
+    ask(True)
+    contents = make_persistent_file(make_mldsa_signer(), score=7)
+    steps = len(list(renpy.persistent.update_task(True, background=False)))
+
+    assert steps
+
+    for found_after in range(steps):
+        renpy.session.pop("_persistent_untrusted", None)
+        (real_location / "persistent").unlink()
+
+        for step, _ in enumerate(renpy.persistent.update_task(True, background=False)):
+            if step == found_after:
+                (real_location / "persistent").write_bytes(contents)
+                renpy.loadsave.location.scan()
+
+        assert (real_location / "persistent").read_bytes() == contents, f"found after step {found_after}"
+
+
+@pytest.mark.parametrize("starting, language", [(True, "french"), (False, "german")])
+def test_update_only_changes_the_language_at_startup(ask, real_location, starting, language):
+    """
+    Newer preferences found while the game runs don't change the language, as that would leave the styles and fonts of
+    the old one in use. Keeping it isn't a change to save, or two running copies of the game would keep replacing each
+    other's preferences. Before the game starts, the language is taken from the newer preferences.
+    """
+
+    ask(True)
+    renpy.persistent.starting = starting
+    renpy.game.preferences.language = "german"
+    renpy.game.preferences.resource_path_translations = {"images/": "german/"}
+    renpy.persistent.update()
+    renpy.game.persistent._changed["_preferences"] = 0
+
+    other = renpy.persistent.Persistent()
+    other._preferences.language = "french"
+    other._preferences.resource_path_translations = {"images/": "french/"}
+    other._preferences.text_cps = 88
+    other._changed["_preferences"] = 1_000.0
+    data = renpy.persistent.dumps(other, bad_reduction_name="persistent")
+    contents = zlib.compress(data) + renpy.savetoken.sign_data(data).encode("utf-8")
+
+    fn = real_location / "persistent"
+    fn.write_bytes(contents)
+    os.utime(fn, (time.time() + 10, time.time() + 10))
+    renpy.loadsave.location.scan()
+    renpy.persistent.update()
+
+    assert renpy.game.preferences.text_cps == 88
+    assert renpy.game.preferences.language == language
+    assert renpy.game.preferences.resource_path_translations == {"images/": f"{language}/"}
+
+    renpy.persistent.update()
+
+    assert fn.read_bytes() == contents
+
+
+def test_merged_preferences_keep_the_volumes_of_missing_mixers(ask, real_location):
+    """
+    Preferences from a version of the game without one of its mixers don't silence that mixer, and keep what the player
+    chose for it. The volumes they do have are used.
+    """
+
+    preferences = renpy.game.preferences
+    preferences.volumes.update(ambience=0.5, music=0.5)
+    preferences.mute.update(ambience=True, music=True)
+
+    other = renpy.persistent.Persistent()
+    other._preferences.volumes = {"music": 0.25}
+    other._preferences.mute = {"music": False}
+    other._changed["_preferences"] = 1_000.0
+    data = renpy.persistent.dumps(other, bad_reduction_name="persistent")
+
+    (real_location / "persistent").write_bytes(zlib.compress(data) + make_mldsa_signer()(data).encode("utf-8"))
+    renpy.loadsave.location.scan()
+    renpy.persistent.loaded = True
+    renpy.persistent.backup["_preferences"] = renpy.persistent.safe_deepcopy(preferences, "_preferences")
+    ask(True)
+
+    assert renpy.persistent.ask_untrusted(startup=True)
+
+    assert preferences.volumes["ambience"] == 0.5
+    assert preferences.mute["ambience"] is True
+    assert preferences.volumes["music"] == 0.25
+    assert preferences.mute["music"] is False
+
+
+@pytest.mark.parametrize("developer", [True, False])
+def test_failing_merge_function_does_not_lose_accepted_data(ask, real_location, mocker, developer):
+    """
+    A merge function can fail on data from another version of the game, where a field may be missing. Players get the
+    newer value of that field, and the rest of the data. Developers see the error. Either way, the preferences in use
+    are still the ones that are saved. What the function did to the value before failing is undone.
+    """
+
+    def merge_endings(old, new, current):
+        current.add("partial")
+        raise TypeError("'NoneType' object is not iterable")
+
+    mocker.patch.dict(renpy.persistent.registry, {"endings": merge_endings})
+    mocker.patch.object(renpy.config, "developer", developer)
+
+    (real_location / "persistent").write_bytes(make_persistent_file(make_mldsa_signer(), other=7))
+    renpy.loadsave.location.scan()
+    renpy.persistent.loaded = True
+    renpy.game.persistent.endings = {"good"}
+    ask(True)
+
+    if developer:
+        with pytest.raises(TypeError):
+            renpy.persistent.ask_untrusted(startup=True)
+    else:
+        assert renpy.persistent.ask_untrusted(startup=True)
+        assert renpy.game.persistent.endings == {"good"}
+        assert renpy.game.persistent.other == 7
+
+    assert renpy.game.persistent._preferences is renpy.game.preferences
+
+
+@pytest.mark.parametrize("path", ["german/", "french/"])
+def test_accepted_path_translations_clear_loaded_images(ask, real_location, mocker, path):
+    """
+    If merging accepted data changes the resource path translations, the images already loaded through the old ones are
+    cleared, so that the game doesn't show a mix of the two. They are kept if nothing changed.
+    """
+
+    free_memory = mocker.patch.object(renpy.exports, "free_memory")
+    renpy.game.preferences.resource_path_translations = {"images/": "german/"}
+    renpy.persistent.backup["_preferences"] = renpy.persistent.safe_deepcopy(renpy.game.preferences, "_preferences")
+    renpy.persistent.loaded = True
+
+    other = renpy.persistent.Persistent()
+    other._preferences.resource_path_translations = {"images/": path}
+    other._changed["_preferences"] = 1_000.0
+    data = renpy.persistent.dumps(other, bad_reduction_name="persistent")
+
+    (real_location / "persistent").write_bytes(zlib.compress(data) + make_mldsa_signer()(data).encode("utf-8"))
+    renpy.loadsave.location.scan()
+    ask(True)
+
+    assert renpy.persistent.ask_untrusted(startup=True)
+    assert renpy.game.preferences.resource_path_translations == {"images/": path}
+    assert free_memory.called == (path == "french/")
+
+
+def test_file_found_while_being_asked_is_asked_about(ask, real_location, mocker):
+    """
+    If a scan finds another untrusted file while the player is answering at startup, the player is asked about it too,
+    before it can be replaced.
+    """
+
+    fn = real_location / "persistent"
+    fn.write_bytes(make_persistent_file(make_mldsa_signer(), first=1))
+    renpy.loadsave.location.scan()
+
+    answers = [False, True, False]
+    asked = []
+
+    def prompt(callable, screen, message):
+        if not asked:
+            fn.write_bytes(make_persistent_file(make_mldsa_signer(), second=2))
+            renpy.loadsave.location.scan()
+
+        asked.append(message)
+        return answers.pop(0)
+
+    renpy.persistent.loaded = True
+    mocker.patch.object(renpy.exports, "invoke_in_new_context", prompt)
+
+    assert renpy.persistent.ask_untrusted(startup=True)
+    assert asked == ["unknown", "unknown", "trust"]
+    assert renpy.game.persistent.first is None
+    assert renpy.game.persistent.second == 2
+
+
+def test_same_sync_is_not_merged_again_after_its_restart(ask, real_location, mocker):
+    """
+    If using a sync restarted Ren'Py, which keeps the session but resets the module, downloading the same sync again
+    doesn't merge the data into itself.
+    """
+
+    mocker.patch.dict(renpy.persistent.registry, {"count": lambda old, new, current: (old or 0) + (new or 0)})
+
+    sk = mldsakey.SigningKey.generate()
+    renpy.savetoken.add_verifying_keys(mldsa_keys=[sk.verifying_key.to_der()])
+    synced = (str(real_location / "synced"), make_persistent_file(make_mldsa_signer(sk), count=3))
+
+    with pytest.raises(renpy.game.UtterRestartException):
+        renpy.persistent.ask_untrusted(synced=synced)
+
+    renpy.persistent.used_digests = set()
+    renpy.persistent.loaded = True
+    renpy.game.persistent.count = 4
+
+    assert not renpy.persistent.ask_untrusted(synced=synced)
+    assert renpy.game.persistent.count == 4
+
+
+def test_sync_without_persistent_data_asks_about_files_already_found(ask, real_location):
+    """
+    A sync with no persistent data still asks about an untrusted file found since the game started.
+    """
+
+    renpy.persistent.starting = False
+    renpy.persistent.loaded = True
+    (real_location / "persistent").write_bytes(make_persistent_file(make_mldsa_signer(), other=7))
+    renpy.loadsave.location.scan()
+    prompts = ask(True)
+
+    assert renpy.persistent.ask_untrusted(synced=None)
+    assert prompts.asked == ["unknown", "trust"]
+    assert renpy.game.persistent.other == 7
+
+
+@pytest.mark.parametrize("safe_mode", [True, False])
+def test_restart_keeps_safe_mode(ask, real_location, mocker, safe_mode):
+    """
+    If the player started the game in safe mode, it's still in safe mode after the restart, so the player gets to
+    choose the renderer. It isn't entered again by later restarts.
+    """
+
+    mocker.patch.object(renpy, "safe_mode_checked", True)
+    mocker.patch.object(renpy.display, "interface", types.SimpleNamespace(safe_mode=safe_mode))
+
+    (real_location / "persistent").write_bytes(make_persistent_file(make_mldsa_signer(), score=7))
+    renpy.loadsave.location.scan()
+    ask(True)
+
+    with pytest.raises(renpy.game.UtterRestartException):
+        renpy.persistent.ask_untrusted(startup=True)
+
+    assert renpy.display.core.get_safe_mode() == safe_mode
+    assert not renpy.display.core.get_safe_mode()
+
+
+def test_interactions_while_asking_do_not_update_persistent(ask, real_location, mocker):
+    """
+    The interaction that shows a prompt runs the tasks that update and save the persistent data. They do nothing until
+    the player has answered, so the file isn't replaced, and default values don't become newer than the accepted data.
+    """
+
+    contents = make_persistent_file(make_mldsa_signer(), score=7)
+    (real_location / "persistent").write_bytes(contents)
+    renpy.loadsave.location.scan()
+    renpy.persistent.loaded = True
+
+    def interact(callable, screen, message):
+        renpy.asynctask.run_sync(renpy.persistent.check_update_task())
+        renpy.persistent.update(True)
+        assert (real_location / "persistent").read_bytes() == contents
+        return True
+
+    mocker.patch.object(renpy.exports, "invoke_in_new_context", interact)
+
+    assert renpy.persistent.ask_untrusted(startup=True)
+    assert renpy.game.persistent.score == 7
+    assert load_persistent_file(real_location).score == 7
+
+
+def test_second_import_does_not_replace_the_first(ask, real_location, mocker):
+    """
+    If accepted data was used without a restart, as it could not be saved, a later sync is merged into it.
+    """
+
+    (real_location / "persistent").write_bytes(make_persistent_file(make_mldsa_signer(), first=1))
+    renpy.loadsave.location.scan()
+    ask(True)
+    disable_save(mocker)
+    renpy.persistent.ask_untrusted(startup=True)
+
+    synced = (str(real_location / "synced"), make_persistent_file(make_mldsa_signer(), second=2))
+    renpy.persistent.ask_untrusted(synced=synced)
+
+    assert renpy.game.persistent.first == 1
+    assert renpy.game.persistent.second == 2
+
+
+@pytest.mark.parametrize("can_save", [True, False])
+def test_accepted_persistent_is_merged_once_when_its_device_is_trusted(ask, real_location, mocker, can_save):
+    """
+    Trusting the device makes its file, which is still in the save location, one that a scan can load. The data isn't
+    merged again because of that, which matters to merge functions that add values. This holds when the file could
+    not be replaced.
+    """
+
+    if not can_save:
+        disable_save(mocker)
+
+    mocker.patch.dict(renpy.persistent.registry, {"count": lambda old, new, current: (old or 0) + (new or 0)})
+
+    (real_location / "persistent").write_bytes(make_persistent_file(make_mldsa_signer(), count=3))
+    renpy.loadsave.location.scan()
+    renpy.game.persistent.count = 2
+    renpy.persistent.loaded = True
+    add_keys = renpy.savetoken.add_verifying_keys
+
+    def add_keys_and_scan(**kwargs):
+        add_keys(**kwargs)
+        renpy.loadsave.location.scan()
+
+    mocker.patch.object(renpy.savetoken, "add_verifying_keys", add_keys_and_scan)
+    ask(True, True)
+
+    assert renpy.persistent.ask_untrusted(startup=True)
+
+    renpy.persistent.update()
+
+    assert renpy.game.persistent.count == 5
+
+
+def test_same_sync_is_merged_once(ask, real_location, mocker):
+    """
+    Downloading the same sync from a trusted device again doesn't merge it again, while an older one that wasn't used is
+    still merged.
+    """
+
+    mocker.patch.dict(renpy.persistent.registry, {"count": lambda old, new, current: (old or 0) + (new or 0)})
+
+    sk = mldsakey.SigningKey.generate()
+    renpy.savetoken.add_verifying_keys(mldsa_keys=[sk.verifying_key.to_der()])
+    renpy.persistent.loaded = True
+    renpy.game.persistent.count = 2
+
+    fn = str(real_location / "synced")
+    contents = make_persistent_file(make_mldsa_signer(sk), count=3)
+
+    assert renpy.persistent.ask_untrusted(synced=(fn, contents))
+    assert not renpy.persistent.ask_untrusted(synced=(fn, contents))
+    assert renpy.game.persistent.count == 5
+
+    assert renpy.persistent.ask_untrusted(synced=(fn, make_persistent_file(make_mldsa_signer(sk), 500, count=10)))
+    assert renpy.game.persistent.count == 15
+
+
+def test_accepted_persistent_is_used_if_the_key_cannot_be_stored(ask, real_location, mocker):
+    """
+    If security_keys.txt can't be written, the accepted data is still used.
+    """
+
+    (real_location / "persistent").write_bytes(make_persistent_file(make_mldsa_signer(), score=7))
+    renpy.loadsave.location.scan()
+    mocker.patch.object(renpy.savetoken, "open_keys_for_append", side_effect=OSError("read-only"))
+    ask(True, True)
+
+    with pytest.raises(renpy.game.UtterRestartException):
+        renpy.persistent.ask_untrusted(startup=True)
+
+    assert load_persistent_file(real_location).score == 7
+
+
+@pytest.mark.parametrize("reason", ["in-test", "no-prompt"])
+def test_player_is_not_asked_when_there_is_no_one_or_no_way_to_ask(ask, real_location, mocker, reason):
+    """
+    The player isn't asked while testcases run, as that would stop them, or in a game without a yes/no prompt. The
+    game goes on with its own data.
+    """
+
+    (real_location / "persistent").write_bytes(make_persistent_file(make_mldsa_signer(), score=7))
+    renpy.loadsave.location.scan()
+    prompts = ask(True)
+
+    if reason == "in-test":
+        mocker.patch.object(renpy.exports, "is_in_test", return_value=True)
+    else:
+        mocker.patch.object(renpy.store, "layout", types.SimpleNamespace())
+
+    assert not renpy.persistent.ask_untrusted(startup=True)
+    assert prompts.asked == []
+    assert renpy.game.persistent.score == 42
+
+
+def test_untrusted_persistent_is_not_unpickled_before_the_player_agrees(ask, real_location, mocker):
+    """
+    Unpickling can run code in the file, so it doesn't happen until the player has agreed.
+    """
+
+    (real_location / "persistent").write_bytes(make_persistent_file(make_mldsa_signer()))
+    loads = mocker.patch.object(renpy.persistent, "loads", side_effect=AssertionError("Unpickled."))
+    renpy.loadsave.location.scan()
+    ask(False)
+    renpy.persistent.ask_untrusted(startup=True)
+
+    assert not loads.called
+
+
+def test_declined_sync_is_not_marked_as_used(ask, real_location, mocker):
+    """
+    If the player accepts one file and declines a sync, the sync can still be used later, as when its device has been
+    trusted since.
+    """
+
+    (real_location / "persistent").write_bytes(make_persistent_file(make_mldsa_signer(), first=1))
+    renpy.loadsave.location.scan()
+    renpy.persistent.loaded = True
+    renpy.persistent.starting = False
+
+    sk = mldsakey.SigningKey.generate()
+    synced = (str(real_location / "synced"), make_persistent_file(make_mldsa_signer(sk), second=2))
+
+    # Load the first file, without trusting its device, and then decline the sync.
+    mocker.patch.object(renpy.exports, "invoke_in_new_context", side_effect=[True, False, False])
+
+    assert renpy.persistent.ask_untrusted(synced=synced)
+    assert renpy.game.persistent.first == 1
+    assert renpy.game.persistent.second is None
+
+    renpy.savetoken.add_verifying_keys(mldsa_keys=[sk.verifying_key.to_der()])
+
+    assert renpy.persistent.ask_untrusted(synced=synced)
+    assert renpy.game.persistent.second == 2

@@ -229,6 +229,19 @@ label _start:
 
     scene black
 
+    # If persistent data from another device was found, ask if it should be used. This can restart Ren'Py. If it
+    # doesn't, the language preference may have changed. Nothing is saved until this has run, so it comes before
+    # _gl_test, which lets the player change the renderer and quit.
+    python hide:
+        language = _preferences.language
+
+        if renpy.persistent.starting and renpy.persistent.ask_untrusted(startup=True):
+            if _preferences.language != language:
+                _init_language()
+
+    # If asking failed, and the player chose to ignore the error, this lets persistent data be saved.
+    $ renpy.persistent.starting = False
+
     if not _restart:
         call _gl_test
 

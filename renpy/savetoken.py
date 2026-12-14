@@ -52,11 +52,12 @@ mldsa_signing_keys = []  # type: list[bytes]
 # A list of the ML-DSA keys used to verify saves, stored as DER-encoded SubjectPublicKeyInfo strings.
 mldsa_verifying_keys = []  # type: list[bytes]
 
-# True if the save files and persistent data should be upgraded.
+# True if the save files and persistent data should be upgraded from before save tokens existed, so unsigned saves are
+# signed and unsigned persistent data is accepted. If there are keys, this is only true if config.save_token_ecdsa is.
 should_upgrade = False  # type: bool
 
-# True if this game has not yet been through the one-time upgrade that adds ML-DSA signatures to existing saves,
-# and ECDSA signatures are accepted regardless of config.save_token_ecdsa until that upgrade is done.
+# True if config.save_token_ecdsa is true, and this game has not yet been through the one-time upgrade that adds ML-DSA
+# signatures to existing saves.
 mldsa_upgrade = False  # type: bool
 
 # True if a save file that should have been given ML-DSA signatures could not be rewritten, so the one-time upgrade
@@ -107,12 +108,12 @@ def sign_data(data):
     """
     Signs `data` with the signing keys and returns the signatures, as text. ML-DSA signatures are always written.
     ECDSA signatures, which let older versions of Ren'Py load the data, are written first if
-    config.save_token_ecdsa_sign is true. If there are no signing keys, returns the empty string.
+    config.save_token_ecdsa is true. If there are no signing keys, returns the empty string.
     """
 
     rv = ""
 
-    if renpy.config.save_token_ecdsa_sign:
+    if renpy.config.save_token_ecdsa:
         for i in signing_keys:
             sk = ecdsa.SigningKey.from_der(i)
 
@@ -220,12 +221,11 @@ def verify_data(data, signatures, check_verifying=True, allow_ecdsa=None):
         If true, the key must be one that is trusted. If false, any valid signature is accepted.
 
     `allow_ecdsa`
-        If true, ECDSA signatures are accepted. If None, they are accepted if config.save_token_ecdsa is true, or
-        if the one-time ML-DSA upgrade of this game has not yet been done.
+        If true, ECDSA signatures are accepted. If None, they are accepted if config.save_token_ecdsa is true.
     """
 
     if allow_ecdsa is None:
-        allow_ecdsa = bool(renpy.config.save_token_ecdsa or mldsa_upgrade)
+        allow_ecdsa = renpy.config.save_token_ecdsa
 
     for i in signatures.splitlines():
         kind, key, sig = decode_line(i)
@@ -287,6 +287,33 @@ def get_keys_from_signatures(data, signatures, allow_ecdsa=True):
     return ecdsa_keys, mldsa_keys
 
 
+def get_rejection_reason(data, signatures):
+    """
+    Returns a string giving the reason that `data`, which was not accepted with `signatures`, isn't trusted:
+
+    "unknown_key"
+        It has a valid ML-DSA signature, from a key that isn't trusted.
+    "ecdsa_only"
+        It has a valid ECDSA signature, but no valid ML-DSA signature.
+    "unsigned"
+        It has no signatures.
+    "bad_signature"
+        It has signatures, but none are valid, so the data or the signatures have been changed.
+    """
+
+    if not signatures.strip():
+        return "unsigned"
+
+    ecdsa_keys, mldsa_keys = get_keys_from_signatures(data, signatures)
+
+    if mldsa_keys:
+        return "unknown_key"
+    elif ecdsa_keys:
+        return "ecdsa_only"
+    else:
+        return "bad_signature"
+
+
 def check_load(log, signatures):
     """
     This checks the token that was loaded from a save file to see if it's
@@ -321,8 +348,7 @@ def check_load(log, signatures):
     if not ask(renpy.store.gui.UNKNOWN_TOKEN):
         return False
 
-    allow_ecdsa = bool(renpy.config.save_token_ecdsa or mldsa_upgrade)
-    sig_ecdsa_keys, sig_mldsa_keys = get_keys_from_signatures(log, signatures, allow_ecdsa)
+    sig_ecdsa_keys, sig_mldsa_keys = get_keys_from_signatures(log, signatures, renpy.config.save_token_ecdsa)
 
     new_ecdsa_keys = [i for i in sig_ecdsa_keys if i not in verifying_keys]
     new_mldsa_keys = [i for i in sig_mldsa_keys if i not in mldsa_verifying_keys]
@@ -585,12 +611,12 @@ def upgrade_all_savefiles_mldsa():
 def resign_persistent():
     """
     Writes the persistent data to every active save location, signed with this device's keys, at the end of the
-    one-time ML-DSA upgrade, as the ECDSA signatures on the existing copies might not be accepted from then on.
+    one-time ML-DSA upgrade, so that it is still accepted if the game later sets config.save_token_ecdsa to False.
 
     Returns True if the upgrade can be recorded as done, and False if the persistent data could not be signed in
-    every location or there is no location to write to, so that the upgrade is tried again at the next start. An
-    error while writing is logged, rather than raised even when config.developer is true, so that the game still
-    starts.
+    every location, there is no location to write to, or the player has yet to be asked about an untrusted file, so that
+    the upgrade is tried again at the next start. An error while writing is logged, rather than raised even when
+    config.developer is true, so that the game still starts.
     """
 
     if not renpy.loadsave.location.active_locations():
@@ -619,10 +645,9 @@ def finish_upgrade(record_mldsa=True):
 
     If there is no token directory, there are no keys to sign or verify with, so the exemption is kept.
 
-    This also ends the period in which ECDSA signatures are accepted regardless of config.save_token_ecdsa, and
-    records that the game's save files have been given ML-DSA signatures. The record is not made, so that the
-    upgrade is tried again at the next start, if `record_mldsa` is false, as when the persistent data could not be
-    signed, or if a save file could not be upgraded.
+    If the one-time ML-DSA upgrade was under way, this also records that the game's save files have been given ML-DSA
+    signatures. The record is not made, so that the upgrade is tried again at the next start, if `record_mldsa` is
+    false, as when the persistent data could not be signed, or if a save file could not be upgraded.
     """
 
     global should_upgrade
@@ -765,6 +790,13 @@ def init_tokens():
         else:
             verifying_keys.append(k)  # type: ignore
 
+    # If the game doesn't use ECDSA, neither upgrade is done. Nothing is recorded, so they're done if that changes.
+
+    if not renpy.config.save_token_ecdsa:
+        mldsa_upgrade = False
+        should_upgrade = False
+        return
+
     # Determine if we need to add ML-DSA signatures to the current game's saves.
 
     upgraded_mldsa_txt = os.path.join(token_dir, "upgraded_mldsa.txt")
@@ -787,10 +819,7 @@ def init_tokens():
     else:
         upgraded_games = []
 
-    if renpy.config.save_directory in upgraded_games:
-        return
-
-    should_upgrade = True
+    should_upgrade = renpy.config.save_directory not in upgraded_games
 
 
 def init():
