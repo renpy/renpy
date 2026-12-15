@@ -364,6 +364,53 @@ label atl__child_transition__start:
     "Dissolving."
     return
 
+# ----------------------------------------------------------------------------
+# Fixtures: ATL in a screen that is shown again while it is showing
+# ----------------------------------------------------------------------------
+
+default atl__items = [1]
+
+transform atl__slide:
+    xoffset 0
+    linear 10.0 xoffset 1000
+
+screen atl__sliding_items():
+    for i index i in atl__items:
+        text "[i]" at atl__slide
+
+init python:
+    def atl__item_offsets():
+        """
+        Returns the sorted xoffsets of the atl__slide transforms in the atl__sliding_items screen.
+        """
+
+        rv = []
+
+        def visit(d):
+            if isinstance(d, renpy.display.transform.ATLTransform):
+                rv.append(d.state.xoffset)
+
+        renpy.get_screen("atl__sliding_items").visit_all(visit)
+
+        return sorted(rv)
+
+label atl__screen_reshow__start:
+    $ atl__items = [1]
+    show screen atl__sliding_items
+
+    "One item."
+
+    # The first show_screen makes a screen that is replaced by the second before it is rendered.
+    python:
+        atl__items.append(2)
+        renpy.show_screen("atl__sliding_items")
+        renpy.show_screen("atl__sliding_items")
+
+    "Two items."
+
+    hide screen atl__sliding_items
+    return
+
 
 # ==============
 # === Tests ====
@@ -509,6 +556,26 @@ testsuite atl:
             assert eval atl__transition_started() timeout 1.0
             pause 0.3
             assert eval (atl__pixel()[0] > 200 and atl__pixel()[1] < 160)
+
+    # ------------------------------------------------------------------------
+    # ATL in screens
+    # ------------------------------------------------------------------------
+
+    testcase screen_reshow:
+        description "ATL on a displayable added to a showing screen starts when the displayable appears"
+        # GH-7595: Showing a screen that is already showing copies the old screen. When the old screen
+        # had not been rendered, that ran the new displayable's ATL as if it began with the screen.
+        # https://github.com/renpy/renpy/issues/7595
+        run Start("atl__screen_reshow__start")
+        advance until "One item."
+        pause 0.5
+        advance until "Two items."
+        pause 0.1
+
+        # The items move at 100 pixels a second, and the second was added at least 0.5 seconds after
+        # the first. ATL that began with the screen puts both at the same offset.
+        assert eval (len(atl__item_offsets()) == 2)
+        assert eval (atl__item_offsets()[1] - atl__item_offsets()[0] > 25)
 
     # A duplicatable displayable has to be duplicated wherever it's shown, so that each place it's
     # shown runs its own ATL.
