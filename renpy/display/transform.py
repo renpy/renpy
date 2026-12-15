@@ -1309,27 +1309,50 @@ class Transform(Container):
     def _in_current_store(self):
 
         if not self.active:
-            self.update_state()
+            target = self()
+            target.take_state(self)
 
-        if self.child is None:
-            return self
+            if isinstance(self, ATLTransform):
+                assert isinstance(target, ATLTransform)
+                target.block = self.block
 
-        child = self.child._in_current_store()
-        if child is self.child:
-            return self
+            target.take_execution_state(self)
+            target.st = self.st
+            target.at = self.at
+
+            if isinstance(self, ATLTransform) and self.block is None:
+                assert isinstance(target, ATLTransform)
+                target.transform_event = self.transform_event
+                target.last_transform_event = self.last_transform_event
+                target.last_child_transform_event = self.last_child_transform_event
+                target.st_offset = self.st_offset
+                target.at_offset = self.at_offset
+                target.atl_st_offset = self.atl_st_offset
+
+            target.update_state()
+            target._unique()
+        else:
+            target = self
+
+        if target.child is None:
+            return target
+
+        child = target.child._in_current_store()
+        if child is target.child:
+            return target
 
         # This forestalls any _duplicate attempts while building the transform.
         child._unique()
 
-        rv = self(child=child)
-        if isinstance(self, ATLTransform):
+        rv = target(child=child)
+        if isinstance(target, ATLTransform):
             assert isinstance(rv, ATLTransform)
-            rv.block = self.block.in_current_store()
+            rv.block = target.block.in_current_store()
 
-        rv.take_execution_state(self)
+        rv.take_execution_state(target)
         rv._unique()
 
-        rv.raw_child = self.raw_child
+        rv.raw_child = target.raw_child
         rv.child_in_current_store = child
 
         return rv
