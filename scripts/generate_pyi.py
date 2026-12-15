@@ -219,7 +219,9 @@ def generate_namespace(out: TextIO, prefix: str, namespace: types.ModuleType | t
         missing_types.discard(k)
 
     # _types declaration.
-    _types = getattr(namespace, "_types", "")
+    # Only get the namespace's own _types, so a subclass doesn't repeat the base _types
+    # if they are not imported
+    _types = namespace.__dict__.get("_types", "")
     _types = textwrap.dedent(_types.strip("\n"))
     missing_types.discard("_types")
 

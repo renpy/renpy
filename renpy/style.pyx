@@ -854,7 +854,6 @@ def restore(o):
         s.properties = copy_properties(properties)
 
 _types = """
-Style : Any
 prefixed_all_properties : set
 all_properties : dict[str, list[str]]
 prefix_priority : dict[str, int]
