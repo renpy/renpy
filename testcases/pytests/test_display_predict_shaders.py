@@ -106,6 +106,28 @@ def test_displayable_prediction_composes_shaders_across_render_boundaries(predic
     ]
 
 
+def test_prediction_counts_repeatable_part_once_per_displayable(prediction_cache) -> None:
+    """
+    Prediction lists a repeatable part once for each nested displayable that uses it, even when one displayable lists it
+    twice, as rendering does. Otherwise, the shader that was compiled during prediction wouldn't be the one used.
+    """
+
+    renpy.exports.register_shader("test_predict_shaders.repeat", glsl=300, local=[], fragment_600="")
+
+    repeated = ["test_predict_shaders.repeat", "test_predict_shaders.repeat"]
+
+    model = renpy.display.model.Model()
+    model.shader("renpy.texture")
+
+    for i in repeated:
+        model.shader(i)
+
+    predict.displayable(renpy.display.transform.Transform(model, shader=repeated))
+    renpy.asynctask.run_sync(predict.predict_pending())
+
+    assert list(prediction_cache.predicted) == [prediction_key("renpy.texture", *repeated)]
+
+
 def test_shader_prediction_can_be_started_and_stopped(mocker, prediction_cache) -> None:
     """
     renpy.start_predict_shader adds shader combinations to the set that is predicted every interaction,

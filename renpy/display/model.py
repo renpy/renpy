@@ -177,7 +177,8 @@ class Model(renpy.display.displayable.Displayable):
         return self
 
     def predict_shaders(self, shaders):
-        renpy.gl2.gl2shadercache.predict_shader(shaders + tuple(self.shaders))
+        # Render.add_shader adds each shader once.
+        renpy.gl2.gl2shadercache.predict_shader(shaders + tuple(dict.fromkeys(self.shaders)))
 
         return ()
 

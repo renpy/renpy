@@ -62,7 +62,7 @@ from renpy.gl2.gl2model cimport GL2Model
 from renpy.gl2.gl2texture import Texture, TextureLoader
 from renpy.gl2.gl2shader cimport Program
 from renpy.gl2.gl2shader import supports_program_binaries
-from renpy.gl2.gl2shadercache import ShaderCache, parse_glsl_version
+from renpy.gl2.gl2shadercache import ShaderCache, localize_uniforms, parse_glsl_version
 from renpy.gl2.gl2statecache cimport GLStateCache
 
 try:
@@ -2263,14 +2263,15 @@ cdef class GL2DrawingContext:
         if model.reverse is not IDENTITY:
             self.model_matrix.inplace_multiply(model.reverse)
 
+        # This needs the shaders from before the model's are added, to find which instances the model creates.
+        if model.uniforms:
+            self.merge_uniforms(localize_uniforms(model.uniforms, self.shaders, model.shaders))
+
         if model.shaders:
             if self.shaders:
                 self.shaders = self.shaders + model.shaders
             else:
                 self.shaders = model.shaders
-
-        if model.uniforms:
-            self.merge_uniforms(model.uniforms)
 
         if self.debug:
             import renpy.gl2.gl2debug as gl2debug
@@ -2400,12 +2401,8 @@ cdef class GL2DrawingContext:
         if has_reverse:
             self.pixel_perfect = False
 
-        if r.shaders is not None:
-            if self.shaders:
-                self.shaders = self.shaders + r.shaders
-            else:
-                self.shaders = r.shaders
-
+        # A cached model has the same shaders and uniforms as r, and draw_model adds both. Adding the shaders here as
+        # well would make repeatable shader parts run twice.
         if r.cached_model is not None:
             if not has_reverse: # fast path: with no reverse transform, the model can be drawn directly
                 self.draw_model(r.cached_model)
@@ -2436,8 +2433,15 @@ cdef class GL2DrawingContext:
                 ctx.draw_model(r.cached_model)
 
         else:
+            # This needs the shaders from before r's are added, to find which instances r creates.
             if r.uniforms:
-                self.merge_uniforms(r.uniforms)
+                self.merge_uniforms(localize_uniforms(r.uniforms, self.shaders, r.shaders))
+
+            if r.shaders is not None:
+                if self.shaders:
+                    self.shaders = self.shaders + r.shaders
+                else:
+                    self.shaders = r.shaders
 
             children = r.children
 

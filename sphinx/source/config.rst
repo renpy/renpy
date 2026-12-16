@@ -481,6 +481,13 @@ Display
     shader part names. It should return a new tuple of shader parts
     that will be used.
 
+    The tuple can contain a name more than once, with the outermost use
+    first. For a :ref:`repeatable shader part <repeatable-shader-parts>`, each
+    copy is an instance, and the function should keep or remove all copies of
+    the name. If only some are removed, the innermost instances are the ones
+    that are lost, and an instance that is added uses the default values of
+    its uniforms.
+
 
 File I/O
 --------

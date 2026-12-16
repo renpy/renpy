@@ -1,5 +1,5 @@
-# This file tests the GLSL dialects shader parts can be written in and the
-# translation between them.
+# This file tests the GLSL dialects shader parts can be written in, the
+# translation between them, and repeatable shader parts.
 
 # ==============
 # == Fixtures ==
@@ -83,6 +83,180 @@ init python:
         fragment_600="fragment_color = test_shaders_helper_scale(fragment_color);\n",
     )
 
+    # A repeatable part that multiplies the color, then adds to it, so the order the instances run in matters. This uses
+    # every kind of local name: a uniform, a varying, a GLSL variable, and functions, in both stages.
+    renpy.register_shader(
+        "test_shaders.layer", glsl=300, local=["u__multiply", "u__add", "layer_color"],
+        variables="""
+            uniform vec4 u__multiply;
+            uniform vec4 u__add;
+            out vec4 v__add;
+        """,
+        vertex_functions="vec4 l__get_add() { return u__add; }",
+        vertex_300="v__add = l__get_add();\n",
+        fragment_functions="vec4 l__multiply(vec4 color) { return color * u__multiply; }",
+        fragment_300="""
+            vec4 layer_color = l__multiply(fragment_color);
+            fragment_color = layer_color + v__add;
+        """,
+        default_u__multiply=(0.0, 0.0, 0.0, 1.0),
+        default_u__add=(0.0, 1.0, 0.0, 0.0),
+    )
+
+    # A repeatable part in the older dialect.
+    renpy.register_shader(
+        "test_shaders.legacy_layer", glsl=100, local=["u__add"],
+        variables="uniform vec4 u__add;",
+        fragment_300="gl_FragColor += u__add;\n",
+    )
+
+    # A repeatable part with nothing local, that changes red to blue, blue to green, and green to red.
+    renpy.register_shader(
+        "test_shaders.rotate", glsl=300, local=[],
+        fragment_functions="vec4 test_shaders_rotate(vec4 color) { return color.gbra; }",
+        fragment_300="fragment_color = test_shaders_rotate(fragment_color);\n",
+    )
+
+    # A repeatable part that adds the color of a texture, if its operations match its virtual size, which is given as
+    # a uniform. The resolution depends on the size of the window, but its aspect ratio doesn't.
+    renpy.register_shader(
+        "test_shaders.stamp", glsl=300, local=["u__tex", "u__size"],
+        variables="""
+            uniform sampler2D u__tex;
+            uniform vec2 u__tex__res;
+            uniform vec2 u__tex__virtual_size;
+            uniform vec2 u__size;
+        """,
+        fragment_300="""
+            if (distance(u__tex__virtual_size, u__size) < 0.5
+                    && abs(u__tex__res.x / u__tex__res.y - u__size.x / u__size.y) < 0.1) {
+                fragment_color.rgb += texture(u__tex, vec2(0.5, 0.5)).rgb;
+            }
+        """,
+    )
+
+    class test_shaders__SizedSolid(renpy.Displayable):
+        """
+        A solid that is always `size`, for use as a texture uniform.
+        """
+
+        def __init__(self, color, size):
+            super(test_shaders__SizedSolid, self).__init__()
+            self.child = Solid(color)
+            self.size = size
+
+        def render(self, width, height, st, at):
+            width, height = self.size
+            rv = renpy.Render(width, height)
+            rv.blit(renpy.render(self.child, width, height, st, at), (0, 0))
+            return rv
+
+    class test_shaders__Mesh(renpy.Displayable):
+        """
+        Draws `child` into a mesh with a Render that itself lists the `shader` part and sets `uniforms`. A transform
+        can't do this, as it puts them on a Render that contains the mesh.
+        """
+
+        def __init__(self, child, shader, **uniforms):
+            super(test_shaders__Mesh, self).__init__()
+            self.child = renpy.displayable(child)
+            self.shader = shader
+            self.uniforms = uniforms
+
+        def render(self, width, height, st, at):
+            cr = renpy.render(self.child, width, height, st, at)
+            rv = renpy.Render(*cr.get_size())
+            rv.mesh = True
+            rv.add_shader("renpy.texture")
+            rv.add_shader(self.shader)
+            for k, v in self.uniforms.items():
+                rv.add_uniform(k, v)
+            rv.blit(cr, (0, 0))
+            return rv
+
+    def test_shaders__layer(child, multiply=None, add=None, **kwargs):
+        """
+        Applies the test_shaders.layer part to `child`. `multiply` and `add` are RGB tuples, or None to leave the
+        uniform unset.
+        """
+
+        if multiply is not None:
+            kwargs["u_test_shaders_layer_multiply"] = multiply + (1.0,)
+
+        if add is not None:
+            kwargs["u_test_shaders_layer_add"] = add + (0.0,)
+
+        return Transform(child, shader="test_shaders.layer", **kwargs)
+
+    def test_shaders__stamp(child, color, size):
+        """
+        Applies the test_shaders.stamp part to `child`, with a texture of `color` and `size`.
+        """
+
+        return Transform(
+            child,
+            shader="test_shaders.stamp",
+            u_test_shaders_stamp_tex=test_shaders__SizedSolid(color, size),
+            u_test_shaders_stamp_size=size,
+        )
+
+    def test_shaders__make_scenes():
+        """
+        Returns a map from the name of a scene to the displayable that uses repeatable shader parts in it.
+        """
+
+        red = (1.0, 0.0, 0.0)
+        yellow = (1.0, 1.0, 0.0)
+        magenta = (1.0, 0.0, 1.0)
+        black = (0.0, 0.0, 0.0)
+        blue = (0.0, 0.0, 1.0)
+        white = (1.0, 1.0, 1.0)
+
+        layer = test_shaders__layer
+        solid = Solid("#00f")
+
+        # Changes any color to yellow, and then a color to magenta if it has red in it.
+        inner = layer(solid, black, yellow)
+
+        plain = {
+            "u_test_shaders_layer_multiply": (0.0, 0.0, 0.0, 1.0),
+            "u_test_shaders_layer_add": (0.0, 0.0, 0.0, 0.0),
+        }
+
+        return {
+            "nested": layer(inner, magenta, blue),
+            "nested_mesh": layer(layer(solid, black, yellow, mesh=True), magenta, blue, mesh=True),
+            "nested_mesh_uniforms": layer(
+                test_shaders__Mesh(
+                    solid, "test_shaders.layer",
+                    u_test_shaders_layer_multiply=(0.0, 0.0, 0.0, 1.0),
+                    u_test_shaders_layer_add=(1.0, 1.0, 0.0, 0.0)),
+                magenta, blue),
+            "plain_between": layer(Transform(inner, **plain), magenta, blue),
+            "plain_inside": layer(layer(Transform(solid, **plain), black, yellow), magenta, blue),
+            "default_inner": layer(layer(solid), white, red),
+            "default_outer": layer(layer(solid, black, red)),
+            "rotate_once": Transform(Solid("#f00"), shader="test_shaders.rotate"),
+            "rotate_twice": Transform(
+                Transform(Solid("#f00"), shader="test_shaders.rotate"), shader="test_shaders.rotate"),
+            "rotate_mesh": test_shaders__Mesh(Solid("#f00"), "test_shaders.rotate"),
+            "rotate_mesh_nested": Transform(
+                test_shaders__Mesh(Solid("#f00"), "test_shaders.rotate"), shader="test_shaders.rotate"),
+            "stamp": test_shaders__stamp(
+                test_shaders__stamp(Solid("#000"), "#f00", (64, 32)), "#0f0", (32, 96)),
+        }
+
+define test_shaders__scenes = test_shaders__make_scenes()
+
+screen test_shaders__scene(d):
+    fixed xysize (256, 192) align (0.5, 0.5):
+        add d
+
+label test_shaders__blank:
+    scene expression Solid("#336")
+    pause
+
+    return
 
 transform test_shaders__both:
     shader [ "test_shaders.modern", "test_shaders.legacy" ]
@@ -214,3 +388,55 @@ testsuite shaders:
 
         run Start("test_shaders__render__label")
         pause 0.3
+
+    testcase repeatable_compiles:
+        description "Repeatable parts compile with several instances"
+        # Run this with RENPY_GLSL_VERSION set to check that they compile in each dialect.
+        parameter parts = [
+            ("layer",),
+            ("legacy_layer",),
+            ("rotate",),
+            ("stamp",),
+            ("layer", "legacy_layer", "rotate", "stamp"),
+        ]
+
+        python:
+            names = ["test_shaders." + i for i in parts]
+            error = test_shaders__compile("renpy.texture", *(names * 3))
+            assert error is None, f"Repeatable parts did not compile: {error}"
+
+    testcase repeatable_draws:
+        description "Nested transforms each apply a repeatable part, with their own uniforms, innermost first"
+        # In the nested scenes, the inner instance changes the color to yellow, and the outer one changes yellow to
+        # magenta. Running them in the other order would give yellow. An ordinary uniform set between or inside them
+        # would give black if an instance used it. The stamp scene is only yellow if each instance has its own texture,
+        # resolution, and virtual size.
+        parameter (name, color) = [
+            ("nested", "#f0f"),
+            ("nested_mesh", "#f0f"),
+            ("nested_mesh_uniforms", "#f0f"),
+            ("plain_between", "#f0f"),
+            ("plain_inside", "#f0f"),
+            ("default_inner", "#ff0"),
+            ("default_outer", "#0f0"),
+            ("rotate_once", "#00f"),
+            ("rotate_twice", "#0f0"),
+            ("rotate_mesh", "#00f"),
+            ("rotate_mesh_nested", "#0f0"),
+            ("stamp", "#ff0"),
+        ]
+
+        run Start("test_shaders__blank")
+        pause 0.2
+
+        run Show("test_shaders__scene", d=Solid(color))
+        pause 0.2
+        $ test_shaders__expected = renpy.exports.screenshot_to_bytes(None)
+
+        run Show("test_shaders__scene", d=test_shaders__scenes[name])
+        pause 0.2
+        assert eval renpy.exports.screenshot_to_bytes(None) == test_shaders__expected
+
+        run Hide("test_shaders__scene")
+        pause 0.2
+        assert eval renpy.exports.screenshot_to_bytes(None) != test_shaders__expected

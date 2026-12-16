@@ -20,6 +20,7 @@
 # WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 import collections
+import copy
 import hashlib
 import json
 import os
@@ -152,6 +153,9 @@ DERIVATIVE_FUNCTIONS = re.compile(r"(?<![\w.])(dFdx|dFdy|fwidth)\s*\(")
 
 # Uniform operations that take a texture, so the uniforms they're computed from can't have defaults.
 TEXTURE_OPERATIONS = {"res", "virtual_size", "to_crop"}
+
+# Separates a local name from the part and depth that identify the instance of a repeatable part it belongs to.
+LOCAL_SEPARATOR = "_LOCAL_"
 
 
 # Strip comments so they can't cause errors in parsing.
@@ -445,6 +449,15 @@ def register_shader(name, **kwargs):
             fragment_color *= u__color;
         ''', default_u__color=(1.0, 0.5, 0.5, 1.0))
 
+    `local`
+        If not None, this makes the shader part :ref:`repeatable
+        <repeatable-shader-parts>`, so that when nested transforms list it, it
+        runs once for each of them. This should be a list of the uniforms that
+        have a separate value for each transform, and can be empty. It can
+        also contain the names of varyings, GLSL variables, and functions that
+        the shader part uses. Names that begin with ``v__`` and ``l__`` are
+        always separate, and don't need to be listed.
+
     Other keyword arguments should start with ``vertex_`` or ``fragment_``,
     and end with an integer priority. So "fragment_200" or "vertex_300". These
     give text that's placed in the appropriate shader at the given priority,
@@ -454,22 +467,101 @@ def register_shader(name, **kwargs):
     return ShaderPart(name, **kwargs)
 
 
+def number_instances(partnames):
+    """
+    Yields a (name, depth) pair for each name in `partnames`. The depth counts the times the name was seen before, so
+    the copies of a repeatable part that nested Renders list are numbered from 0, the outermost.
+    """
+
+    counts = collections.Counter()
+
+    for i in partnames:
+        yield i, counts[i]
+        counts[i] += 1
+
+
+def limit_instances(partnames, saved):
+    """
+    Returns `partnames`, a tuple produced by passing `saved` through config.shader_part_filter, with the copies of each
+    repeatable part limited to the number in `saved`, or to one if it isn't there.
+
+    The names saved in shaders.txt have already been filtered. Without this, a filter that adds a repeatable part would
+    add another instance of it each time the game starts.
+    """
+
+    rv = []
+
+    for name, depth in number_instances(partnames):
+        part = shader_part.get(name, None)
+
+        if (part is not None) and part.repeatable and depth >= max(saved.count(name), 1):
+            continue
+
+        rv.append(name)
+
+    return tuple(rv)
+
+
+def localize_uniforms(uniforms, parent_shaders, shaders):
+    """
+    Returns the uniforms to merge into the drawing context for a Render or Model, with the uniforms that are local to
+    the repeatable parts it lists renamed to belong to the instances it creates.
+
+    `uniforms`
+        The dict of uniforms the Render or Model sets. This isn't modified, but is returned when nothing is renamed.
+
+    `parent_shaders`
+        A tuple of the names of the shader parts listed by the Renders that contain it.
+
+    `shaders`
+        A tuple of the names of the shader parts it lists, or None.
+    """
+
+    if not uniforms or not shaders:
+        return uniforms
+
+    parts = [shader_part[i] for i in dict.fromkeys(shaders) if i in shader_part]
+    local_parts = [(i, parent_shaders.count(i.name)) for i in parts if i.local_uniforms]
+
+    if not local_parts:
+        return uniforms
+
+    rv = {}
+
+    for k, v in uniforms.items():
+        base = k.rpartition("_OP_")[0] or k
+        instances = [(part, depth) for part, depth in local_parts if base in part.local_uniforms]
+
+        for part, depth in instances:
+            rv[part.instance_name(k, depth)] = v
+
+        # When this is local to one of the parts, the others may still share it.
+        if not instances or any(base in i.shared_uniforms for i in parts):
+            rv[k] = v
+
+    return rv
+
+
 def get_uniform_defaults(partnames):
     """
     Returns a dict mapping uniform names to the defaults given by the shader parts named in `partnames` with
     default_ keyword arguments. When more than one part gives a default for a uniform, the first part's is used.
-    Unknown part names are skipped.
+    Each instance of a repeatable part has its own copy of the defaults for its local uniforms. Unknown part names are
+    skipped.
     """
 
     rv = {}
 
-    for i in partnames:
+    for i, depth in number_instances(partnames):
         p = shader_part.get(i, None)
 
         if p is None:
             continue
 
         for k, v in p.uniform_defaults.items():
+            if k in p.local_uniforms:
+                k = p.instance_name(k, depth)
+
             rv.setdefault(k, v)
 
     return rv
@@ -489,6 +581,7 @@ class ShaderPart(object):
         fragment_functions="",
         private_uniforms=False,
         glsl=None,
+        local=None,
         **kwargs,
     ):
         if not re.match(r"^[\w\.]+$", name):
@@ -541,6 +634,9 @@ class ShaderPart(object):
         # A map from variable name to type.
         self.variable_types = {}
 
+        # The names of the attributes this part declares.
+        self.attributes = set()
+
         # A sets of variable names used in the vertex and fragments shader.
         vertex_used = set()
         fragment_used = set()
@@ -553,6 +649,9 @@ class ShaderPart(object):
 
         self.uniforms = []
 
+        # The chunks of GLSL this part supplies, before names are expanded.
+        raw_sources = [variables, vertex_functions, fragment_functions]
+
         # A map from the expanded name of a uniform to its default value, or a callable that returns it.
         self.uniform_defaults = {}
 
@@ -563,6 +662,7 @@ class ShaderPart(object):
 
             shader, _, priority = k.partition("_")
 
+            raw_sources.append(v)
             v = self.substitute_name(v)
 
             if not priority:
@@ -619,6 +719,9 @@ class ShaderPart(object):
             else:
                 self.variable_types[v.name] = v.type
 
+            if v.storage == "attribute":
+                self.attributes.add(v.name)
+
             if v.name in vertex_used:
                 self.vertex_variables.add(v)
 
@@ -665,6 +768,22 @@ class ShaderPart(object):
 
         self.raw_variables = variables
 
+        # True if this part runs once for each nested Render that lists it, rather than once per model.
+        self.repeatable = local is not None
+
+        # The sorted expanded names of the things each instance of a repeatable part has its own copy of.
+        self.local_names = []
+
+        # The names of the uniforms that are, and aren't, local to each instance, without operations.
+        self.local_uniforms = frozenset()
+        self.shared_uniforms = frozenset(plain_uniforms | uniform_operations.keys())
+
+        # A regular expression that matches the names in local_names, or None if there are none.
+        self.local_regex = None
+
+        if self.repeatable:
+            self.set_local(local, raw_sources)
+
         # The defaults aren't part of the cache data, as they don't change the GLSL.
         cache_data = (
             self.name,
@@ -676,9 +795,151 @@ class ShaderPart(object):
             self.fragment_parts,
         )
 
+        # This is only added for repeatable parts, so the cached programs of other parts remain valid.
+        if self.repeatable:
+            cache_data += (self.local_names,)
+
         self.cache_digest = hashlib.sha256(
             json.dumps(cache_data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         ).digest()
+
+    def set_local(self, local, raw_sources):
+        """
+        Sets the names that each instance of this repeatable part has its own copy of.
+
+        `local`
+            The list of names given to register_shader.
+
+        `raw_sources`
+            The chunks of GLSL this part supplies, before names are expanded, which are searched for v__ and l__ names.
+        """
+
+        from renpy.gl2.gl2uniform import UNIFORM_GETTER_CLASSES
+
+        # These separate parts of an instance's name.
+        if re.search(r"(?:^|[._])(?:OP|DOT)(?:[._]|$)", self.name):
+            raise Exception(
+                f"In shader {self.name}: A shader part that is given local can't have OP or DOT as a word in its name."
+            )
+
+        if not isinstance(local, (list, tuple, set, frozenset)):
+            raise TypeError(f"In shader {self.name}: local must be a list of names, not {local!r}.")
+
+        text = self.raw_variables + "\n" + self.part_source()
+        names = set()
+
+        for i in local:
+            if not isinstance(i, str) or not re.fullmatch(r"[A-Za-z_]\w*", i, re.ASCII):
+                raise Exception(f"In shader {self.name}: local contains {i!r}, which is not a name.")
+
+            name = self.expand_name(i)
+
+            if "_OP_" in self.substitute_name(i) + "_":
+                raise Exception(
+                    f"In shader {self.name}: local contains {i}, which has an operation. Give the name of the uniform "
+                    "it's computed from instead."
+                )
+
+            if name in self.attributes or name.startswith("a_"):
+                raise Exception(f"In shader {self.name}: local contains {i}, but attributes can't be local.")
+
+            if name in UNIFORM_GETTER_CLASSES or name.startswith("gl_") or name == FRAGMENT_OUTPUT:
+                raise Exception(f"In shader {self.name}: local contains {i}, which is supplied by Ren'Py or GLSL.")
+
+            if name.startswith("u_") and name not in self.shared_uniforms:
+                raise Exception(f"In shader {self.name}: local contains {i}, which is not a uniform.")
+
+            if not self.uses_local(self.compile_local_regex([name]), text):
+                raise Exception(f"In shader {self.name}: local contains {i}, which the shader part doesn't use.")
+
+            names.add(name)
+
+        for source in raw_sources:
+            names.update(self.expand_name(i) for i in re.findall(r"\b[vl]__\w+", GLSL_COMMENTS.sub(" ", source)))
+
+        self.local_names = sorted(names - self.attributes)
+        self.local_uniforms = self.shared_uniforms.intersection(self.local_names)
+        self.shared_uniforms -= self.local_uniforms
+
+        if self.local_names:
+            self.local_regex = self.compile_local_regex(self.local_names)
+
+    def compile_local_regex(self, names):
+        """
+        Returns a regular expression in which group 1 matches any of `names` as a whole word, with or without an
+        operation. It also matches comments, swizzles, and fields, without group 1, so that names aren't found in them.
+        """
+
+        comment = GLSL_COMMENTS.pattern
+        field = rf"\.(?:\s|{comment})*\w+"
+        name = r"(?<!\w)({})(?=_OP_|\b)".format("|".join(names))
+
+        return re.compile(f"{comment}|{field}|{name}", re.S)
+
+    def uses_local(self, regex, text):
+        """
+        Returns true if `text` uses a name matched by `regex`, from compile_local_regex, outside of a comment.
+        """
+
+        return any(m.group(1) for m in regex.finditer(text))
+
+    def instance_name(self, name, depth):
+        """
+        Returns the name that the local name `name` has in the instance of this part at `depth`. If it has an
+        operation, that remains at the end.
+        """
+
+        base, separator, operation = name.rpartition("_OP_")
+
+        if not separator:
+            base = name
+            operation = ""
+
+        return f"{base}{LOCAL_SEPARATOR}{self.name.replace('.', '_DOT_')}_{depth}{separator}{operation}"
+
+    def instantiate(self, depth):
+        """
+        Returns a (variables, parts, functions) tuple for the vertex shader, and another for the fragment shader, with
+        the local names replaced by the ones used by the instance at `depth`.
+
+        Functions that don't use a local name are the same in every instance, and GLSL only allows them to be defined
+        once, so they're only included in the instance at depth 0.
+        """
+
+        vertex = (self.vertex_variables, self.vertex_parts, self.vertex_functions)
+        fragment = (self.fragment_variables, self.fragment_parts, self.fragment_functions)
+
+        if not self.repeatable:
+            return vertex, fragment
+
+        def localize(s):
+            if self.local_regex is None:
+                return s
+
+            return self.local_regex.sub(lambda m: self.instance_name(m[1], depth) if m[1] else m[0], s)
+
+        def localize_variable(v):
+            name = localize(v.name)
+
+            if name == v.name:
+                return v
+
+            v = copy.copy(v)
+            v.name = name
+
+            return v
+
+        def localize_stage(variables, parts, functions):
+            if depth and (self.local_regex is None or not self.uses_local(self.local_regex, functions)):
+                functions = ""
+
+            return (
+                [localize_variable(i) for i in variables],
+                [(priority, name, localize(text)) for priority, name, text in parts],
+                localize(functions),
+            )
+
+        return localize_stage(*vertex), localize_stage(*fragment)
 
     @property
     def glsl(self):
@@ -943,7 +1204,7 @@ precision highp int;
 
     parts.sort()
 
-    for _, _, part, glsl in parts:
+    for *_, part, glsl in parts:
         body.append(translate(part, glsl, version))
 
     body.append("}\n")
@@ -1316,21 +1577,30 @@ class ShaderCache(object):
         return new_partnames
 
     def _normalize_partnames(self, partnames):
-        partnameset = set()
-        partnamenotset = set()
+        """
+        Returns `partnames` in the order used to identify a shader, with names beginning with "-" applied. A repeatable
+        part is kept as many times as it's listed, and other parts are kept once.
+        """
 
-        for i in partnames:
-            if i.startswith("-"):
-                partnamenotset.add(i[1:])
-            else:
-                partnameset.add(i)
+        removed = {i[1:] for i in partnames if i.startswith("-")}
+        rv = []
 
-        partnameset -= partnamenotset
+        for i, depth in number_instances(partnames):
+            if i.startswith("-") or i in removed:
+                continue
 
-        if "renpy.ftl" not in partnameset:
-            partnameset.add(renpy.config.default_shader)
+            if depth:
+                part = shader_part.get(i, None)
 
-        return tuple(sorted(partnameset))
+                if (part is None) or not part.repeatable:
+                    continue
+
+            rv.append(i)
+
+        if ("renpy.ftl" not in rv) and (renpy.config.default_shader not in rv):
+            rv.append(renpy.config.default_shader)
+
+        return tuple(sorted(rv))
 
     def predict(self, partnames):
         partnames = self._filter_partnames(partnames)
@@ -1449,7 +1719,7 @@ class ShaderCache(object):
         fragment_parts = []
         fragment_functions = []
 
-        for i in sortedpartnames:
+        for i, depth in number_instances(sortedpartnames):
             p = shader_part.get(i, None)
 
             if p is None:
@@ -1470,13 +1740,18 @@ class ShaderCache(object):
                     self.glsl_version,
                 )
 
-            vertex_variables.extend(p.vertex_variables)
-            vertex_parts.extend((prio, nm, text, glsl) for prio, nm, text in p.vertex_parts)
-            vertex_functions.append((p.vertex_functions, glsl))
+            vertex, fragment = p.instantiate(depth)
 
-            fragment_variables.extend(p.fragment_variables)
-            fragment_parts.extend((prio, nm, text, glsl) for prio, nm, text in p.fragment_parts)
-            fragment_functions.append((p.fragment_functions, glsl))
+            for (variables, parts, functions), all_variables, all_parts, all_functions in (
+                (vertex, vertex_variables, vertex_parts, vertex_functions),
+                (fragment, fragment_variables, fragment_parts, fragment_functions),
+            ):
+                all_variables.extend(variables)
+
+                # The parts are sorted, so the negative depth makes the innermost instance run first.
+                all_parts.extend((prio, nm, -depth, text, glsl) for prio, nm, text in parts)
+
+                all_functions.append((functions, glsl))
 
         # A varying's two halves come from different parts, so its qualifiers are only
         # consistent once both stages have been considered together.
@@ -1614,7 +1889,7 @@ class ShaderCache(object):
                         continue
 
                     try:
-                        self.get(partnames)
+                        self._get_filtered(limit_instances(self._filter_partnames(partnames), partnames))
                     except Exception:
                         renpy.display.log.write("Precompiling shader {!r}:".format(partnames))
                         renpy.display.log.exception()

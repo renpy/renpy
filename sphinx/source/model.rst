@@ -131,10 +131,11 @@ names. This list consists of "renpy.geometry", the list of shader parts
 taken from Renders, and the list of shader parts found in the Model being
 drawn.
 
-The shader parts are then deduplicated. If a shader part begins with "-",
-it is removed from the list, as is the rest of that part without the
-leading "-". (So "-renpy.geometry" will cause itself and "renpy.geometry"
-to be removed.)
+The shader parts are then deduplicated, except for :ref:`repeatable shader
+parts <repeatable-shader-parts>`, which are kept once for each Render or Model
+that lists them. If a shader part begins with "-", it is removed from the list,
+as is every copy of that part without the leading "-". (So "-renpy.geometry"
+will cause itself and "renpy.geometry" to be removed.)
 
 Ren'Py then takes the list of shader parts, and retrieves lists of variables,
 functions, vertex shader parts, and fragment shader parts. These are, in turn,
@@ -306,6 +307,83 @@ For example, if the shader name is ``example.gradient``, the prefix
 The main use of this is with :doc:`text shaders <textshaders>`, where most
 uniforms are shader-local. Also, local variables inside the shader should
 be declared with ``l__``.
+
+
+.. _repeatable-shader-parts:
+
+Repeatable Shader Parts
+-----------------------
+
+Usually, a shader part runs at most once when a model is drawn. When nested
+transforms list the same shader part, the effect is applied a single time,
+using the uniforms set by the innermost transform.
+
+Passing `local` to :func:`renpy.register_shader` makes a shader part
+repeatable. A repeatable shader part runs once for each nested transform that
+lists it, and each of these instances has its own value for the uniforms named
+in `local`. All of the instances run in a single drawing operation, so this is
+faster than using :tpref:`mesh` to apply each effect separately. For example::
+
+    init python:
+
+        renpy.register_shader("example.tint", local=["u_tint"], variables="""
+            uniform vec4 u_tint;
+        """, fragment_300="""
+            fragment_color *= u_tint;
+        """, default_u_tint=(1.0, 1.0, 1.0, 1.0))
+
+    transform tint(c):
+        shader "example.tint"
+        u_tint c
+
+    show eileen happy at tint((1.0, 0.5, 0.5, 1.0)), tint((0.5, 1.0, 0.5, 1.0))
+
+**Uniforms.** A local uniform is given to the instance created by the transform
+that sets it, so the transform must also list the shader part. If it doesn't,
+the uniform is an ordinary one, which no instance uses. An instance that isn't
+given a value uses the default from ``default_`` and the name of the uniform,
+and it's an error if there isn't one. It never uses the value given to another
+instance.
+
+Uniforms that aren't in `local`, including ones beginning with ``u__``, are
+shared by all of the instances, with the innermost transform's value being used.
+Attributes are always shared. `local` can be an empty list, if the shader part
+should be repeated without any local uniforms.
+
+When a uniform with an operation is used, like ``u_color__premul`` or
+``u_mask__res``, `local` should contain the name without the operation, like
+``u_color`` or ``u_mask``. The ``gl_texture_wrap_`` and ``gl_texture_scaling_``
+properties of a local sampler are shared by all of the instances.
+
+**Other names.** Names beginning with ``v__`` and ``l__`` are separate in each
+instance. Other varyings, GLSL variables, and functions should be listed in
+`local` if each instance needs its own. A GLSL variable that's declared in a
+repeatable shader part must be separate, or it would be declared more than once.
+
+`vertex_functions` and `fragment_functions` are included once if they don't use
+any local names, and otherwise once for each instance. In the second case, all of
+the functions in the string must have names that begin with ``l__`` or are listed
+in `local`.
+
+**Order.** The instances run from the innermost transform to the outermost. As
+with other shader parts, priorities come first, so ``fragment_300`` of every
+instance runs before ``fragment_400`` of any instance. It's best to keep an effect
+in one block of the vertex shader and one block of the fragment shader. Different
+shader parts with the same priority run in order of their names, no matter how the
+transforms are nested.
+
+**Limits.** A transform that lists a shader part more than once only creates one
+instance. Listing the name with a leading "-" removes every instance. Something
+that is rendered to a texture, such as by :tpref:`mesh`, :tpref:`blur`, or
+:func:`Flatten`, is drawn on its own, and so doesn't share instances with the
+transforms that contain it. There isn't a limit on the number of instances, but
+many of them can exceed the number of uniforms or textures the GPU supports.
+
+When a transform replaces another, it inherits the values of local uniforms, as it
+does other transform properties.
+
+The names of uniforms should not contain ``_LOCAL_``, which is reserved for
+Ren'Py.
 
 
 Transforms and Model-Based Rendering

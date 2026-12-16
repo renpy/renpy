@@ -28,6 +28,7 @@ from renpy.gl2.gl2statecache cimport GLStateCache
 from cpython.mem cimport PyMem_Malloc, PyMem_Free
 
 import random
+import re
 
 import renpy
 
@@ -332,6 +333,10 @@ cdef class SamplerSetter(Setter):
 
         # Removes the prefix from u_myuniform, while built-in samplers like tex0 keep their full names.
         suffix = uniform_name[2:] if uniform_name.startswith("u_") else uniform_name
+
+        # The properties are shared by every instance of a repeatable shader part, as they're named after the uniform
+        # the part declares.
+        suffix = re.sub(r"_LOCAL_\w+_\d+$", "", suffix)
 
         self.texture_wrap_key = "texture_wrap_" + suffix
         self.texture_scaling_key = "texture_scaling_" + suffix

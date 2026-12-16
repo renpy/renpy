@@ -683,7 +683,8 @@ def _predict_transform_shaders(transform, state, shaders):
         else:
             local_shaders.extend(state.shader)
 
-    shaders = shaders + tuple(local_shaders)
+    # Render.add_shader adds each shader once.
+    shaders = shaders + tuple(dict.fromkeys(local_shaders))
     mesh = state.mesh or (True if state.blur else None)
 
     if mesh:

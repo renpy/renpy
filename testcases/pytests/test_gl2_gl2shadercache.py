@@ -20,7 +20,10 @@
 # WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 
-"""Tests for shader dialects, emitted source, and fallback in renpy.gl2.gl2shadercache."""
+"""Tests for shader dialects, emitted source, fallback, and repeatable shader parts in renpy.gl2.gl2shadercache."""
+
+import io
+import re
 
 import pytest
 
@@ -267,3 +270,390 @@ def test_default_for_operation_uniform_uses_base_name(shader_parts) -> None:
     )
 
     assert part.uniform_defaults == {"u_test_gl2_shadercache_premul_color": (1.0, 0.5, 0.5, 1.0)}
+
+
+# =============================
+# == Repeatable shader parts ==
+# =============================
+
+# The suffixes of the names local to the outermost and next instances of the part made by make_tint.
+TINT_0 = "_LOCAL_test_repeat_DOT_tint_0"
+TINT_1 = "_LOCAL_test_repeat_DOT_tint_1"
+
+
+def make_tint(name: str = "test_repeat.tint", local: object = ("u_tint",), **kwargs: object) -> shadercache.ShaderPart:
+    """
+    Registers a part that multiplies the color by u_tint, which is local, and by u_shared, which isn't.
+    """
+
+    arguments = {
+        "variables": "uniform vec4 u_tint;\nuniform vec4 u_shared;",
+        "fragment_300": "fragment_color *= u_tint * u_shared;\n",
+    }
+
+    return shadercache.ShaderPart(name, glsl=300, local=local, **(arguments | kwargs))
+
+
+@pytest.fixture
+def make_sources(mocker, shader_parts, tmp_path):
+    """
+    Returns a function that takes the names of shader parts, and returns the vertex and fragment source a ShaderCache
+    generates for them. The default shader is registered as an empty part, so that only the parts given matter.
+
+    Program is replaced with a class that only records its source, as the real one needs a GL context.
+    """
+
+    class RecordingProgram:
+        def __init__(self, name: tuple[str, ...], vertex: str, fragment: str) -> None:
+            self.name = name
+            self.vertex = vertex
+            self.fragment = fragment
+
+        def load(self) -> None:
+            pass
+
+    shadercache.ShaderPart(renpy.config.default_shader, glsl=300)
+    mocker.patch.object(gl2shader, "Program", RecordingProgram)
+
+    def rv(*partnames: str) -> tuple[str, str]:
+        cache = shadercache.ShaderCache(str(tmp_path / "shaders.txt"), True, 300)
+        program = cache.get(partnames)
+
+        return program.vertex, program.fragment
+
+    return rv
+
+
+@pytest.mark.parametrize(
+    "local, repeatable, local_uniforms",
+    [
+        pytest.param(None, False, set(), id="none"),
+        pytest.param([], True, set(), id="empty"),
+        pytest.param(["u_tint"], True, {"u_tint"}, id="uniform"),
+    ],
+)
+def test_local_makes_part_repeatable(
+    shader_parts, local: list[str] | None, repeatable: bool, local_uniforms: set[str]
+) -> None:
+    """
+    Any list given as local, even an empty one, makes a part repeatable. Uniforms not in it are shared.
+    """
+
+    part = make_tint(local=local)
+
+    assert part.repeatable == repeatable
+    assert part.local_uniforms == local_uniforms
+    assert part.shared_uniforms == {"u_tint", "u_shared"} - local_uniforms
+
+
+@pytest.mark.parametrize(
+    "local, message",
+    [
+        pytest.param("u_tint", "must be a list", id="string"),
+        pytest.param([3], "not a name", id="not_a_string"),
+        pytest.param(["u_tint;"], "not a name", id="not_an_identifier"),
+        pytest.param(["a_weight"], "attributes", id="attribute"),
+        pytest.param(["a__offset"], "attributes", id="part_attribute"),
+        pytest.param(["a_position"], "attributes", id="undeclared_attribute"),
+        pytest.param(["u_time"], "supplied by", id="supplied_uniform"),
+        pytest.param(["tex0"], "supplied by", id="supplied_texture"),
+        pytest.param(["gl_Position"], "supplied by", id="gl_name"),
+        pytest.param(["fragment_color"], "supplied by", id="output"),
+        pytest.param(["u_tint__premul"], "operation", id="operation"),
+        pytest.param(["u_tint_OP_premul"], "operation", id="expanded_operation"),
+        pytest.param(["u_blend_OP"], "operation", id="ends_like_operation"),
+        pytest.param(["u_missing"], "not a uniform", id="undeclared_uniform"),
+        pytest.param(["missing"], "doesn't use", id="unused"),
+        pytest.param(["x"], "doesn't use", id="swizzle"),
+        pytest.param(["commented"], "doesn't use", id="comment"),
+    ],
+)
+def test_local_rejects_names_that_cannot_be_local(shader_parts, local: object, message: str) -> None:
+    """
+    A name in local that could never work is an error when the part is registered, rather than when it's drawn. A
+    string would otherwise be read as a list of letters.
+    """
+
+    with pytest.raises(Exception, match=message):
+        make_tint(
+            local=local,
+            variables="""
+                uniform vec4 u_tint;
+                uniform vec4 u_tint__premul;
+                uniform vec4 u_blend_OP;
+                uniform float u_time;
+                uniform sampler2D tex0;
+                in vec4 a_weight;
+                in vec4 a__offset;
+            """,
+            vertex_300="gl_Position += a_weight + a__offset + a_position;\n",
+            fragment_300="""
+                fragment_color *= u_tint * u_tint__premul * u_blend_OP * u_time;
+                fragment_color *= texture(tex0, vec2(0.0)).x; // commented
+            """,
+        )
+
+
+@pytest.mark.parametrize("name", ["test_OP_repeat", "OP.repeat", "test.OP", "test_DOT_repeat"])
+def test_repeatable_part_name_cannot_contain_separator(shader_parts, name: str) -> None:
+    """
+    Instance names contain the name of the part, so one that would add the _OP_ that separates a uniform from its
+    operation is rejected. So is one with the _DOT_ that replaces a dot, as test_DOT_repeat would have the same instance
+    names as test.repeat. This is only checked for repeatable parts, as such names otherwise work.
+    """
+
+    with pytest.raises(Exception, match="as a word"):
+        make_tint(name)
+
+    assert not make_tint(name, local=None).repeatable
+
+
+def test_only_repeatable_parts_keep_duplicates(shader_parts, tmp_path) -> None:
+    """
+    The key of a shader has one copy of an ordinary part, and as many copies of a repeatable part as were listed. A
+    key is saved to shaders.txt, so normalizing it again must not change it.
+    """
+
+    make_tint("test_repeat.a")
+    make_tint("test_repeat.b", local=None)
+    cache = shadercache.ShaderCache(str(tmp_path / "shaders.txt"), True, 300)
+
+    key = cache._normalize_partnames(("test_repeat.b", "test_repeat.a", "test_repeat.b", "test_repeat.a"))
+
+    expected = ["test_repeat.a", "test_repeat.a", "test_repeat.b", renpy.config.default_shader]
+    assert key == tuple(sorted(expected))
+    assert cache._normalize_partnames(key) == key
+
+
+def test_minus_removes_every_instance(shader_parts, tmp_path) -> None:
+    """
+    A name beginning with "-" removes all copies of a repeatable part, whether they're listed before or after it.
+    """
+
+    make_tint()
+    cache = shadercache.ShaderCache(str(tmp_path / "shaders.txt"), True, 300)
+
+    key = cache._normalize_partnames(("test_repeat.tint", "-test_repeat.tint", "test_repeat.tint"))
+
+    assert key == (renpy.config.default_shader,)
+
+
+def test_instances_have_separate_names(make_sources) -> None:
+    """
+    Each instance has its own uniforms, varyings, and GLSL variables, while shared uniforms are declared once. Names
+    are only replaced as whole words: a longer name that begins with a local one, and a swizzle that's spelled the same
+    as one, aren't changed. An operation remains at the end of the name, which is where the uniform setter looks for it.
+    """
+
+    make_tint(
+        local=["u_tint", "amount", "x"],
+        variables="""
+            uniform vec4 u_tint;
+            uniform vec4 u_tint__premul;
+            uniform vec4 u_tint_extra;
+            out float v__fade;
+        """,
+        vertex_300="v__fade = a_position.x + a_position. /* x */ x;\n",
+        fragment_300="""
+            float amount = v__fade;
+            float x;
+            // A comment that ends with a period isn't the start of a swizzle.
+            x = amount;
+            vec4 l__color = u_tint * u_tint__premul * u_tint_extra.x;
+            fragment_color *= l__color * x;
+        """,
+    )
+
+    vertex, fragment = make_sources("test_repeat.tint", "test_repeat.tint")
+
+    for suffix in (TINT_0, TINT_1):
+        assert f"out float v_test_repeat_tint_fade{suffix};" in vertex
+        assert f"v_test_repeat_tint_fade{suffix} = a_position.x + a_position. /* x */ x;" in vertex
+        assert f"in float v_test_repeat_tint_fade{suffix};" in fragment
+        assert f"uniform vec4 u_tint{suffix};" in fragment
+        assert f"uniform vec4 u_tint{suffix}_OP_premul;" in fragment
+        assert f"float amount{suffix} = v_test_repeat_tint_fade{suffix};" in fragment
+        assert f"\n            x{suffix} = amount{suffix};" in fragment
+        assert (
+            f"vec4 l_test_repeat_tint_color{suffix} = "
+            f"u_tint{suffix} * u_tint{suffix}_OP_premul * u_tint_extra.x;"
+        ) in fragment
+        assert f"fragment_color *= l_test_repeat_tint_color{suffix} * x{suffix};" in fragment
+
+    assert fragment.count("uniform vec4 u_tint_extra;") == 1
+    assert "uniform vec4 u_tint;" not in fragment
+
+
+def test_instances_run_innermost_first_within_priority(make_sources) -> None:
+    """
+    In both stages, the instances of a part run from the innermost to the outermost, as nested transforms apply. All
+    of the instances run at one priority before any run at the next, and parts with the same priority run in name order.
+    Three instances are used so that sorting by the text, which contains the depth, would not give the same order.
+    """
+
+    make_tint(
+        "test_repeat.a",
+        variables="uniform float u_tint;",
+        vertex_100="gl_Position *= u_tint;\n",
+        vertex_200="gl_Position += u_tint;\n",
+        fragment_300="fragment_color *= u_tint;\n",
+        fragment_400="fragment_color += u_tint;\n",
+    )
+    make_tint("test_repeat.b", local=None, variables="", fragment_300="fragment_color *= 0.5;\n")
+
+    vertex, fragment = make_sources("test_repeat.a", "test_repeat.a", "test_repeat.b", "test_repeat.a")
+
+    steps = re.findall(r"gl_Position (.)= u_tint_LOCAL_test_repeat_DOT_a_(\d);", vertex)
+    assert steps == [("*", "2"), ("*", "1"), ("*", "0"), ("+", "2"), ("+", "1"), ("+", "0")]
+
+    steps = re.findall(r"fragment_color (.)= (?:u_tint_LOCAL_test_repeat_DOT_a_)?([\d.]+);", fragment)
+    assert steps == [("*", "2"), ("*", "1"), ("*", "0"), ("*", "0.5"), ("+", "2"), ("+", "1"), ("+", "0")]
+
+
+def test_functions_are_repeated_only_when_they_use_local_names(make_sources) -> None:
+    """
+    GLSL doesn't allow a function to be defined twice, so functions that are the same in each instance are included
+    once, even if a comment mentions a local name. Functions that use a local name are included for each instance, with
+    their own names.
+    """
+
+    make_tint(
+        vertex_functions="// Not u_tint or l__apply.\nfloat test_half(float f) { return f * 0.5; }\n",
+        vertex_300="gl_Position *= test_half(1.0);\n",
+        fragment_functions="vec4 l__apply(vec4 c) { return c * u_tint; }\n",
+        fragment_300="fragment_color = l__apply(fragment_color);\n",
+    )
+
+    vertex, fragment = make_sources("test_repeat.tint", "test_repeat.tint")
+
+    assert vertex.count("float test_half(float f)") == 1
+    assert fragment.count("vec4 l_test_repeat_tint_apply") == 2
+
+    for suffix in (TINT_0, TINT_1):
+        assert f"vec4 l_test_repeat_tint_apply{suffix}(vec4 c) {{ return c * u_tint{suffix}; }}" in fragment
+
+
+def test_part_names_that_differ_by_separator_have_separate_instances(shader_parts) -> None:
+    """
+    Parts named a.b and a_b can be used in the same shader, so the names of their instances must not collide.
+    """
+
+    dotted = make_tint("test_repeat.tint")
+    underscored = make_tint("test_repeat_tint")
+
+    assert dotted.instance_name("u_tint", 0) != underscored.instance_name("u_tint", 0)
+
+
+@pytest.mark.parametrize(
+    "parents, depth",
+    [((), 0), (("test_repeat.tint",), 1), (("test_repeat.tint", "other", "test_repeat.tint"), 2)],
+)
+def test_local_uniform_goes_to_instance_of_render(shader_parts, parents: tuple[str, ...], depth: int) -> None:
+    """
+    A Render that lists a repeatable part gives its local uniforms to the instance it creates, which is numbered by how
+    many of the Renders that contain it list the part. The virtual size that's added for a texture uniform follows
+    it. The uniforms given aren't modified, as Renders are cached and can be drawn at more than one depth.
+    """
+
+    make_tint()
+    uniforms = {"u_tint": 1, "u_tint_OP_virtual_size": 2, "u_shared": 3, "u_other": 4}
+    original = dict(uniforms)
+
+    rv = shadercache.localize_uniforms(uniforms, parents, ("test_repeat.tint",))
+
+    name = f"u_tint_LOCAL_test_repeat_DOT_tint_{depth}"
+    assert rv == {name: 1, name + "_OP_virtual_size": 2, "u_shared": 3, "u_other": 4}
+    assert uniforms == original
+
+
+@pytest.mark.parametrize("shaders", [None, ("test_repeat.other", "test_repeat.unknown")])
+def test_local_uniform_is_ordinary_when_part_not_listed(shader_parts, shaders: tuple[str, ...] | None) -> None:
+    """
+    A Render that sets a local uniform without listing the part, such as one between two that do, sets the ordinary
+    uniform with that name, and so can't change the instances.
+    """
+
+    make_tint()
+    make_tint("test_repeat.other", local=None)
+
+    assert shadercache.localize_uniforms({"u_tint": 1}, ("test_repeat.tint",), shaders) == {"u_tint": 1}
+
+
+def test_uniform_local_to_two_parts_goes_to_both(shader_parts) -> None:
+    """
+    When one Render lists two parts that declare a uniform local, both get the value, each at its own depth.
+    """
+
+    make_tint("test_repeat.a")
+    make_tint("test_repeat.b")
+
+    rv = shadercache.localize_uniforms({"u_tint": 1}, ("test_repeat.b",), ("test_repeat.a", "test_repeat.b"))
+
+    assert rv == {"u_tint_LOCAL_test_repeat_DOT_a_0": 1, "u_tint_LOCAL_test_repeat_DOT_b_1": 1}
+
+
+@pytest.mark.parametrize("local", [None, []])
+def test_uniform_local_to_one_part_is_still_shared_with_another(shader_parts, local: list[str] | None) -> None:
+    """
+    When one Render lists a part that declares a uniform local and another that shares it, whether or not the second
+    is repeatable, the ordinary uniform is set as well as the instance's.
+    """
+
+    make_tint("test_repeat.a")
+    make_tint("test_repeat.b", local=local)
+
+    rv = shadercache.localize_uniforms({"u_tint": 1}, (), ("test_repeat.a", "test_repeat.b"))
+
+    assert rv == {"u_tint_LOCAL_test_repeat_DOT_a_0": 1, "u_tint": 1}
+
+
+def test_each_instance_has_default_for_local_uniform(shader_parts) -> None:
+    """
+    The default of a local uniform applies to every instance, under the name of the instance's uniform. The default of
+    a shared uniform keeps its name.
+    """
+
+    make_tint(default_u_tint=0.5, default_u_shared=2.0)
+
+    defaults = shadercache.get_uniform_defaults(("test_repeat.tint", "test_repeat.tint"))
+
+    assert defaults == {"u_tint" + TINT_0: 0.5, "u_tint" + TINT_1: 0.5, "u_shared": 2.0}
+
+
+def test_local_changes_cache_digest(shader_parts) -> None:
+    """
+    Changing local changes the GLSL generated for a part, so the digest used to find cached program binaries changes
+    with it, even when no names are local. The order of the names doesn't matter.
+    """
+
+    digests = [make_tint(local=i).cache_digest for i in (None, [], ["u_tint"], ["u_tint", "u_shared"])]
+
+    assert len(set(digests)) == 4
+    assert make_tint(local=["u_shared", "u_tint"]).cache_digest == digests[-1]
+
+
+def test_loading_does_not_add_instances(mocker, make_sources, tmp_path) -> None:
+    """
+    Names saved in shaders.txt were already filtered, so loading them through a config.shader_part_filter that appends
+    a repeatable part doesn't add another instance to them. Otherwise, a new shader with one more instance would be
+    compiled and saved each time the game starts. A line without the part, as from before the filter was added, gets
+    one instance.
+    """
+
+    make_tint()
+    make_tint("test_repeat.other", local=None)
+
+    mocker.patch.object(renpy.config, "shader_part_filter", lambda names: names + ("test_repeat.tint",))
+    mocker.patch.dict(shadercache.shader_part_filter_cache, clear=True)
+    mocker.patch.object(
+        renpy.loader,
+        "load",
+        lambda filename: io.BytesIO(b"test_repeat.other\ntest_repeat.tint test_repeat.tint\n"),
+    )
+
+    cache = shadercache.ShaderCache(str(tmp_path / "shaders.txt"), True, 300)
+    cache.load()
+
+    assert {i.count("test_repeat.tint") for i in cache.cache if "test_repeat.other" in i} == {1}
+    assert {i.count("test_repeat.tint") for i in cache.cache if "test_repeat.other" not in i} == {2}
+    assert not cache.missing

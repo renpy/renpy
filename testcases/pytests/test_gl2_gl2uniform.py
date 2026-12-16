@@ -32,14 +32,21 @@ from renpy.uguu import GL_TEXTURE_2D
 
 @pytest.mark.parametrize(
     ("uniform_name", "suffix"),
-    [("tex0", "tex0"), ("tex3", "tex3"), ("u_myuniform", "myuniform"), ("user_tex", "user_tex")],
+    [
+        ("tex0", "tex0"),
+        ("tex3", "tex3"),
+        ("u_myuniform", "myuniform"),
+        ("user_tex", "user_tex"),
+        ("u_mask_LOCAL_test_DOT_part_2_11", "mask"),
+    ],
 )
 def test_sampler_property_keys(uniform_name: str, suffix: str) -> None:
     """
     Per-sampler texture_wrap and texture_scaling properties are named after the sampler uniform, with the
     u_ prefix removed only when present. Model.texture(texture_wrap=...) sets texture_wrap_tex0 and friends,
     so the built-in tex samplers must keep their full names (#7486). A name like user_tex starts with "u"
-    but not "u_", and must also be left alone. Constructing the setter makes no GL calls, so the getter and
+    but not "u_", and must also be left alone. Every instance of a repeatable shader part uses the properties named
+    after the sampler the part declares. Constructing the setter makes no GL calls, so the getter and
     location can be placeholders.
     """
 
