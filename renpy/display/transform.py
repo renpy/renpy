@@ -1309,7 +1309,15 @@ class Transform(Container):
     def _in_current_store(self):
 
         if not self.active:
+            # This can run before the transform has been given a real st, such as when a screen is replaced
+            # before it was rendered. So while it makes sure the child exists, it must not fix the time
+            # the ATL starts at.
+            atl_st_offset = self.atl_st_offset if isinstance(self, ATLTransform) else None
+
             self.update_state()
+
+            if isinstance(self, ATLTransform):
+                self.atl_st_offset = atl_st_offset
 
         if self.child is None:
             return self

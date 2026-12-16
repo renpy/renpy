@@ -195,6 +195,8 @@ class TextShader(object):
         return hash(self.key)
 
     def __eq__(self, other):
+        if not isinstance(other, TextShader):
+            return False
         return self.key == other.key
 
     def combine(self, other):

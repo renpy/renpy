@@ -111,6 +111,10 @@ used, instead of being ignored if the game had saved its own since the upload.
 
 Preference changes are saved after newer persistent data is merged into a running game, instead of being lost.
 
+When a screen that is already showing is shown again more than once before it is redrawn, such as by two calls to
+:func:`renpy.show_screen` in a row, an ATL transform on a displayable added to the screen starts when the displayable
+first appears, instead of as if it had been there since the screen was first shown.
+
 Translations
 ------------
 
