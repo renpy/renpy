@@ -29,6 +29,10 @@ part's uniforms, by passing the new `local` argument to :func:`renpy.register_sh
 single drawing operation, so it isn't necessary to use :tpref:`mesh` to combine them. See
 :ref:`repeatable-shader-parts`.
 
+A repeatable shader part can give ``vertex_first``, ``fragment_first``, ``vertex_last``, and ``fragment_last`` text,
+which runs before or after the text with a priority, one transform at a time. The ``_first`` text runs from the
+outermost transform to the innermost, and the ``_last`` text from the innermost to the outermost.
+
 Other Changes
 -------------
 

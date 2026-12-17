@@ -117,6 +117,28 @@ init python:
         fragment_300="fragment_color = test_shaders_rotate(fragment_color);\n",
     )
 
+    # A repeatable part that multiplies the color, then adds to it, in fragment_last, so that each instance does both
+    # before the next one runs. The amount to add is copied in fragment_first, to check that a variable it declares can
+    # be used later. vertex_first is only there to check that it compiles.
+    renpy.register_shader(
+        "test_shaders.last_layer", glsl=300, local=["u__multiply", "u__add"],
+        variables="""
+            uniform vec4 u__multiply;
+            uniform vec4 u__add;
+        """,
+        vertex_first="vec4 l__vertex_add = u__add;\n",
+        fragment_first="vec4 l__add = u__add;\n",
+        fragment_last="fragment_color = fragment_color * u__multiply + l__add;\n",
+        default_u__multiply=(1.0, 1.0, 1.0, 1.0),
+        default_u__add=(0.0, 0.0, 0.0, 0.0),
+    )
+
+    # A repeatable part that changes red to blue, blue to green, and green to red, in fragment_last.
+    renpy.register_shader(
+        "test_shaders.last_rotate", glsl=300, local=[],
+        fragment_last="fragment_color = fragment_color.gbra;\n",
+    )
+
     # A repeatable part that adds the color of a texture, if its operations match its virtual size, which is given as
     # a uniform. The resolution depends on the size of the window, but its aspect ratio doesn't.
     renpy.register_shader(
@@ -188,6 +210,25 @@ init python:
 
         return Transform(child, shader="test_shaders.layer", **kwargs)
 
+    def test_shaders__last_layer(child, multiply, add):
+        """
+        Applies the test_shaders.last_layer part to `child`. `multiply` and `add` are RGB tuples.
+        """
+
+        return Transform(
+            child,
+            shader="test_shaders.last_layer",
+            u_test_shaders_last_layer_multiply=multiply + (1.0,),
+            u_test_shaders_last_layer_add=add + (0.0,),
+        )
+
+    def test_shaders__last_rotate(child):
+        """
+        Applies the test_shaders.last_rotate part to `child`.
+        """
+
+        return Transform(child, shader="test_shaders.last_rotate")
+
     def test_shaders__stamp(child, color, size):
         """
         Applies the test_shaders.stamp part to `child`, with a texture of `color` and `size`.
@@ -211,8 +252,11 @@ init python:
         black = (0.0, 0.0, 0.0)
         blue = (0.0, 0.0, 1.0)
         white = (1.0, 1.0, 1.0)
+        green = (0.0, 1.0, 0.0)
 
         layer = test_shaders__layer
+        last_layer = test_shaders__last_layer
+        last_rotate = test_shaders__last_rotate
         solid = Solid("#00f")
 
         # Changes any color to yellow, and then a color to magenta if it has red in it.
@@ -244,6 +288,10 @@ init python:
                 test_shaders__Mesh(Solid("#f00"), "test_shaders.rotate"), shader="test_shaders.rotate"),
             "stamp": test_shaders__stamp(
                 test_shaders__stamp(Solid("#000"), "#f00", (64, 32)), "#0f0", (32, 96)),
+            "last_nested": last_layer(last_layer(solid, black, yellow), magenta, blue),
+            "last_rotate_inside": last_layer(last_rotate(Solid("#f00")), red, black),
+            "last_rotate_outside": last_rotate(last_layer(Solid("#f00"), red, black)),
+            "last_three": last_layer(last_rotate(last_layer(Solid("#000"), black, green)), yellow, blue),
         }
 
 define test_shaders__scenes = test_shaders__make_scenes()
@@ -397,7 +445,9 @@ testsuite shaders:
             ("legacy_layer",),
             ("rotate",),
             ("stamp",),
-            ("layer", "legacy_layer", "rotate", "stamp"),
+            ("last_layer",),
+            ("last_rotate",),
+            ("layer", "legacy_layer", "rotate", "stamp", "last_layer", "last_rotate"),
         ]
 
         python:
@@ -411,6 +461,12 @@ testsuite shaders:
         # magenta. Running them in the other order would give yellow. An ordinary uniform set between or inside them
         # would give black if an instance used it. The stamp scene is only yellow if each instance has its own texture,
         # resolution, and virtual size.
+        #
+        # The last_ scenes run fragment_last text, innermost first, following the nesting of different parts as well as
+        # of one part. Running last_nested in the other order would give yellow. In last_rotate_inside, rotating red to
+        # blue and then keeping only red gives black, and in last_rotate_outside, keeping red and then rotating it gives
+        # blue; each would give the other's color in the wrong order. last_three changes black to green, rotates it to
+        # red, and changes red to magenta. Running each part's instances together would give yellow.
         parameter (name, color) = [
             ("nested", "#f0f"),
             ("nested_mesh", "#f0f"),
@@ -424,6 +480,10 @@ testsuite shaders:
             ("rotate_mesh", "#00f"),
             ("rotate_mesh_nested", "#0f0"),
             ("stamp", "#ff0"),
+            ("last_nested", "#f0f"),
+            ("last_rotate_inside", "#000"),
+            ("last_rotate_outside", "#00f"),
+            ("last_three", "#f0f"),
         ]
 
         run Start("test_shaders__blank")

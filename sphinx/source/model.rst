@@ -141,6 +141,8 @@ Ren'Py then takes the list of shader parts, and retrieves lists of variables,
 functions, vertex shader parts, and fragment shader parts. These are, in turn,
 used to generate the source code for shaders, with the parts of the vertex and
 fragment shaders being included in low-number to high-number priority order.
+The ``_first`` and ``_last`` parts of repeatable shader parts are included
+before and after all of these, in the order the transforms are nested.
 
 This means that any variable created by one of the shaders will be accessible
 by every other fragment from any other shader in the list of shader parts.
@@ -365,12 +367,50 @@ any local names, and otherwise once for each instance. In the second case, all o
 the functions in the string must have names that begin with ``l__`` or are listed
 in `local`.
 
-**Order.** The instances run from the innermost transform to the outermost. As
-with other shader parts, priorities come first, so ``fragment_300`` of every
-instance runs before ``fragment_400`` of any instance. It's best to keep an effect
-in one block of the vertex shader and one block of the fragment shader. Different
-shader parts with the same priority run in order of their names, no matter how the
-transforms are nested.
+**Order.** Text with a priority, like ``fragment_300``, runs from the innermost
+transform to the outermost. As with other shader parts, priorities come first,
+so ``fragment_300`` of every instance runs before ``fragment_400`` of any
+instance. Different shader parts with the same priority run in order of their
+names, no matter how the transforms are nested.
+
+To run an effect one transform at a time, a repeatable shader part can give its
+text as ``vertex_first``, ``fragment_first``, ``vertex_last``, or
+``fragment_last``, in place of a priority. The ``_first`` and ``_last`` text run
+in opposite orders:
+
+* ``_first`` text runs before all of the text with a priority, from the
+  outermost transform to the innermost.
+* ``_last`` text runs after all of the text with a priority, from the innermost
+  transform to the outermost.
+
+For example, if ``a``, ``b``, and ``c`` are transforms that list shader parts
+with ``_first`` and ``_last`` text, and ``a(b(c("eileen happy")))`` is shown,
+then the shaders run:
+
+#. The ``_first`` text of ``a``, then ``b``, then ``c``.
+#. The text with a priority, in priority order.
+#. The ``_last`` text of ``c``, then ``b``, then ``a``.
+
+This follows the nesting of the transforms, whether they list the same shader
+part or different ones. Each transform's ``_last`` text runs before that of the
+transform outside it, so it's usually where an effect that changes the position
+or color goes. The ``_first`` text runs before Ren'Py sets ``gl_Position`` and
+``fragment_color``, so it should only set up variables that later text uses.
+
+This shader part darkens the color once for each transform that lists it, with
+each transform's ``u_amount``::
+
+    init python:
+
+        renpy.register_shader("example.fade", local=["u_amount"], variables="""
+            uniform float u_amount;
+        """, fragment_last="""
+            fragment_color = mix(fragment_color, vec4(0.0, 0.0, 0.0, 1.0), u_amount);
+        """, default_u_amount=0.0)
+
+When one transform lists more than one of these shader parts, they're treated as
+if they were nested in the order they're listed, with the first outermost. A
+shader part has to be given `local` to use ``_first`` or ``_last``.
 
 **Limits.** A transform that lists a shader part more than once only creates one
 instance. Listing the name with a leading "-" removes every instance. Something

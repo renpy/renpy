@@ -657,3 +657,171 @@ def test_loading_does_not_add_instances(mocker, make_sources, tmp_path) -> None:
     assert {i.count("test_repeat.tint") for i in cache.cache if "test_repeat.other" in i} == {1}
     assert {i.count("test_repeat.tint") for i in cache.cache if "test_repeat.other" not in i} == {2}
     assert not cache.missing
+
+
+# Ordered parts, with _first and _last text.
+
+
+def make_ordered(name: str, **kwargs: object) -> shadercache.ShaderPart:
+    """
+    Registers a repeatable part with a local float u_tint, used by text at every place a part can put it, so the order
+    the text runs in can be read from the generated source.
+    """
+
+    letter = name.rpartition(".")[2]
+    arguments = {
+        "variables": "uniform float u_tint;",
+        "vertex_first": f"gl_Position.x += {letter}_first(u_tint);\n",
+        "vertex_300": f"gl_Position.x += {letter}_300(u_tint);\n",
+        "vertex_last": f"gl_Position.x += {letter}_last(u_tint);\n",
+        "fragment_first": f"fragment_color.r += {letter}_first(u_tint);\n",
+        "fragment_300": f"fragment_color.r += {letter}_300(u_tint);\n",
+        "fragment_last": f"fragment_color.r += {letter}_last(u_tint);\n",
+    }
+
+    return shadercache.ShaderPart(name, glsl=300, local=["u_tint"], **(arguments | kwargs))
+
+
+def run_order(text: str) -> list[tuple[str, str, str]]:
+    """
+    Returns (part, block, depth) for each block of text make_ordered generates, in the order it's in `text`.
+    """
+
+    return re.findall(r"\b(\w)_(first|300|last)\(u_tint_LOCAL_test_order_DOT_\w_(\d)\)", text)
+
+
+@pytest.mark.parametrize("keyword", ["vertex_first", "vertex_last", "fragment_first", "fragment_last"])
+def test_first_and_last_need_local(shader_parts, keyword: str) -> None:
+    """
+    Only a repeatable part can have _first or _last text, as it's ordered by the nesting of instances. A part that's
+    rejected for this doesn't replace one registered earlier under its name.
+    """
+
+    original = make_tint()
+
+    with pytest.raises(Exception, match=f"{keyword} can only be given to a shader part that is given local"):
+        make_tint(local=None, **{keyword: "fragment_color *= 0.5;\n"})
+
+    assert shadercache.shader_part["test_repeat.tint"] is original
+
+
+@pytest.mark.parametrize("keyword", ["fragment_last_200", "fragment_lastx", "vertex_first200"])
+def test_first_and_last_take_no_priority(shader_parts, keyword: str) -> None:
+    """
+    Only the bare forms of _first and _last are accepted, so a priority isn't silently ignored.
+    """
+
+    with pytest.raises(Exception, match="must be of the form"):
+        make_tint(**{keyword: "fragment_color *= 0.5;\n"})
+
+
+def test_ordered_parts_keep_nesting_order_in_key(shader_parts, tmp_path) -> None:
+    """
+    The key of a shader keeps the instances of parts with _first or _last text in the order they're listed, after
+    the other parts, which are sorted, including repeatable parts without such text. So nesting the ordered parts
+    differently gives a different key, and normalizing a key again leaves it as it is, as it's saved in shaders.txt.
+    """
+
+    make_ordered("test_order.b")
+    make_ordered("test_order.a")
+    make_tint("test_order.plain", local=None)
+    make_tint("test_order.repeat")
+    cache = shadercache.ShaderCache(str(tmp_path / "shaders.txt"), True, 300)
+
+    def normalize(*names: str) -> tuple[str, ...]:
+        return cache._normalize_partnames(tuple("test_order." + i for i in names))
+
+    key = normalize("b", "repeat", "plain", "a", "repeat", "b")
+    unordered = tuple(
+        sorted(["test_order.plain", "test_order.repeat", "test_order.repeat", renpy.config.default_shader])
+    )
+
+    assert key == unordered + ("test_order.b", "test_order.a", "test_order.b")
+    assert cache._normalize_partnames(key) == key
+    assert normalize("a", "b", "b") != normalize("b", "a", "b")
+
+
+def test_first_and_last_run_in_nesting_order(make_sources) -> None:
+    """
+    _first text runs from the outermost instance to the innermost, before any text with a priority, and _last text runs
+    from the innermost to the outermost, after it. This follows the nesting of different parts as well as of the
+    instances of one part. Text with a priority still runs in priority, then name, order.
+    """
+
+    make_ordered("test_order.a")
+    make_ordered("test_order.b")
+
+    vertex, fragment = make_sources("test_order.a", "test_order.b", "test_order.a")
+
+    expected = [
+        ("a", "first", "0"),
+        ("b", "first", "0"),
+        ("a", "first", "1"),
+        ("a", "300", "1"),
+        ("a", "300", "0"),
+        ("b", "300", "0"),
+        ("a", "last", "1"),
+        ("b", "last", "0"),
+        ("a", "last", "0"),
+    ]
+
+    assert run_order(vertex) == expected
+    assert run_order(fragment) == expected
+
+
+def test_function_order_does_not_depend_on_nesting(make_sources) -> None:
+    """
+    Functions are included in the order of the parts' names, however ordered parts are nested, so that a part can call
+    a function another part defines whichever is outermost.
+    """
+
+    for i in ("a", "b"):
+        make_ordered("test_order." + i, fragment_functions=f"float test_order_{i}(float f) {{ return f; }}\n")
+
+    def function_order(fragment: str) -> list[str]:
+        return re.findall(r"float test_order_(\w)\(", fragment)
+
+    assert function_order(make_sources("test_order.a", "test_order.b")[1]) == ["a", "b"]
+    assert function_order(make_sources("test_order.b", "test_order.a")[1]) == ["a", "b"]
+
+
+def test_nesting_order_changes_program_binary_keys(make_sources, tmp_path) -> None:
+    """
+    Shaders that nest ordered parts differently generate different code, so the keys and recipes used to find cached
+    program binaries must differ too, or one nesting would use the other's program.
+    """
+
+    make_ordered("test_order.a")
+    make_ordered("test_order.b")
+    cache = shadercache.ShaderCache(str(tmp_path / "shaders.txt"), True, 300)
+
+    keys = [cache._normalize_partnames(i) for i in (("test_order.a", "test_order.b"), ("test_order.b", "test_order.a"))]
+
+    assert shadercache.shader_program_key(keys[0], 300) != shadercache.shader_program_key(keys[1], 300)
+    assert shadercache.shader_recipe_digest(keys[0], True, 300) != shadercache.shader_recipe_digest(keys[1], True, 300)
+
+
+@pytest.mark.parametrize("added", [(), ("test_order.c", "-test_order.c")], ids=["reversed", "reversed_and_removed"])
+def test_loading_keeps_order_of_ordered_parts(mocker, make_sources, tmp_path, added: tuple[str, ...]) -> None:
+    """
+    Names saved in shaders.txt were already filtered, so loading them through a config.shader_part_filter that reverses
+    the ordered parts keeps the saved order, rather than compiling the other nesting each time the game starts. An
+    ordered part the filter adds along with its "-" name never reaches the shader, so it doesn't stop the order from
+    being kept.
+    """
+
+    make_ordered("test_order.a")
+    make_ordered("test_order.b")
+    make_ordered("test_order.c")
+
+    mocker.patch.object(renpy.config, "shader_part_filter", lambda names: tuple(reversed(names)) + added)
+    mocker.patch.dict(shadercache.shader_part_filter_cache, clear=True)
+    mocker.patch.object(renpy.loader, "load", lambda filename: io.BytesIO(b"test_order.a test_order.b\n"))
+
+    cache = shadercache.ShaderCache(str(tmp_path / "shaders.txt"), True, 300)
+    cache.load()
+
+    orders = {tuple(i for i in program.name if i.startswith("test_order.")) for program in cache.cache.values()}
+
+    assert orders == {("test_order.a", "test_order.b")}
+    assert not cache.missing

@@ -128,6 +128,30 @@ def test_prediction_counts_repeatable_part_once_per_displayable(prediction_cache
     assert list(prediction_cache.predicted) == [prediction_key("renpy.texture", *repeated)]
 
 
+@pytest.mark.parametrize("outer, inner", [("a", "b"), ("b", "a")])
+def test_prediction_keeps_nesting_order_of_ordered_parts(prediction_cache, outer: str, inner: str) -> None:
+    """
+    Repeatable parts with _last text run it in nesting order, so prediction must list the outer transform's part
+    before the inner one's, as rendering does. Both orders are checked, so a key that sorted the names would fail one.
+    """
+
+    for i in ("a", "b"):
+        renpy.exports.register_shader(
+            "test_predict_shaders." + i, glsl=300, local=[], fragment_last="fragment_color *= 0.5;\n"
+        )
+
+    model = renpy.display.model.Model()
+    model.shader("renpy.texture")
+
+    inner_transform = renpy.display.transform.Transform(model, shader="test_predict_shaders." + inner)
+    predict.displayable(renpy.display.transform.Transform(inner_transform, shader="test_predict_shaders." + outer))
+    renpy.asynctask.run_sync(predict.predict_pending())
+
+    assert list(prediction_cache.predicted) == [
+        prediction_key("renpy.texture") + ("test_predict_shaders." + outer, "test_predict_shaders." + inner)
+    ]
+
+
 def test_shader_prediction_can_be_started_and_stopped(mocker, prediction_cache) -> None:
     """
     renpy.start_predict_shader adds shader combinations to the set that is predicted every interaction,

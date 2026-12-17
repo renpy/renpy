@@ -23,6 +23,7 @@ import collections
 import copy
 import hashlib
 import json
+import math
 import os
 import re
 import struct
@@ -156,6 +157,11 @@ TEXTURE_OPERATIONS = {"res", "virtual_size", "to_crop"}
 
 # Separates a local name from the part and depth that identify the instance of a repeatable part it belongs to.
 LOCAL_SEPARATOR = "_LOCAL_"
+
+# The priorities of the blocks of a repeatable part that run before and after every block with a numeric priority, one
+# instance at a time, in the order the instances are nested.
+FIRST = "first"
+LAST = "last"
 
 
 # Strip comments so they can't cause errors in parsing.
@@ -462,6 +468,13 @@ def register_shader(name, **kwargs):
     and end with an integer priority. So "fragment_200" or "vertex_300". These
     give text that's placed in the appropriate shader at the given priority,
     with lower priority numbers inserted before higher priority numbers.
+
+    A repeatable shader part can also be given ``vertex_first``,
+    ``vertex_last``, ``fragment_first``, and ``fragment_last``. These give text
+    that's placed before or after all of the text with a priority, as
+    described in :ref:`repeatable-shader-parts`. They run in opposite orders:
+    the ``_first`` text runs from the outermost transform to the innermost, and
+    the ``_last`` text runs from the innermost transform to the outermost.
     """
 
     return ShaderPart(name, **kwargs)
@@ -486,7 +499,8 @@ def limit_instances(partnames, saved):
     repeatable part limited to the number in `saved`, or to one if it isn't there.
 
     The names saved in shaders.txt have already been filtered. Without this, a filter that adds a repeatable part would
-    add another instance of it each time the game starts.
+    add another instance of it each time the game starts. For the same reason, a filter that reorders the instances of
+    ordered parts has that undone, so they keep the order in `saved`.
     """
 
     rv = []
@@ -499,7 +513,42 @@ def limit_instances(partnames, saved):
 
         rv.append(name)
 
-    return tuple(rv)
+    return restore_order(tuple(rv), saved)
+
+
+def is_ordered(name):
+    """
+    Returns true if `name` is a repeatable shader part with _first or _last text, whose instances are kept in nesting
+    order in the name of a shader.
+    """
+
+    part = shader_part.get(name, None)
+
+    return (part is not None) and part.ordered
+
+
+def restore_order(partnames, saved):
+    """
+    Returns `partnames` with the instances of ordered parts in the order they have in `saved`, provided the two list
+    the same instances of them once names beginning with "-" are applied. Otherwise, returns `partnames` unchanged.
+    """
+
+    def surviving(names):
+        removed = {i[1:] for i in names if i.startswith("-")}
+        return lambda name: is_ordered(name) and name not in removed
+
+    kept = surviving(partnames)
+    saved_kept = surviving(saved)
+
+    ordered = [i for i in partnames if kept(i)]
+    saved_ordered = [i for i in saved if saved_kept(i)]
+
+    if (ordered == saved_ordered) or (collections.Counter(ordered) != collections.Counter(saved_ordered)):
+        return partnames
+
+    replacements = iter(saved_ordered)
+
+    return tuple(next(replacements) if kept(i) else i for i in partnames)
 
 
 def localize_uniforms(uniforms, parent_shaders, shaders):
@@ -599,6 +648,11 @@ class ShaderPart(object):
 
             raise Exception("In shader {}: glsl={!r} is not a known GLSL dialect. Use {}.".format(name, glsl, options))
 
+        # This is checked before the part is registered, so that it doesn't replace a valid part with the same name.
+        for k in kwargs:
+            if (local is None) and k in ("vertex_" + FIRST, "vertex_" + LAST, "fragment_" + FIRST, "fragment_" + LAST):
+                raise Exception(f"In shader {name}: {k} can only be given to a shader part that is given local.")
+
         self.name = name
         shader_part[name] = self
 
@@ -669,10 +723,11 @@ class ShaderPart(object):
                 # Trigger error handling.
                 shader = None
 
-            try:
-                priority = int(priority)
-            except Exception:
-                shader = None
+            if priority not in (FIRST, LAST):
+                try:
+                    priority = int(priority)
+                except Exception:
+                    shader = None
 
             if shader == "vertex":
                 parts = self.vertex_parts
@@ -682,8 +737,8 @@ class ShaderPart(object):
                 used = fragment_used
             else:
                 raise Exception(
-                    "Keyword arguments to ShaderPart must be of the form {vertex,fragment}_{priority} or "
-                    "default_{uniform}."
+                    "Keyword arguments to ShaderPart must be of the form {vertex,fragment}_{priority}, "
+                    "{vertex,fragment}_{first,last}, or default_{uniform}."
                 )
 
             parts.append((priority, name, v))
@@ -770,6 +825,9 @@ class ShaderPart(object):
 
         # True if this part runs once for each nested Render that lists it, rather than once per model.
         self.repeatable = local is not None
+
+        # True if this part has _first or _last text, so the order of its instances in the name of a shader matters.
+        self.ordered = any(i[0] in (FIRST, LAST) for i in self.vertex_parts + self.fragment_parts)
 
         # The sorted expanded names of the things each instance of a repeatable part has its own copy of.
         self.local_names = []
@@ -1580,6 +1638,10 @@ class ShaderCache(object):
         """
         Returns `partnames` in the order used to identify a shader, with names beginning with "-" applied. A repeatable
         part is kept as many times as it's listed, and other parts are kept once.
+
+        The names are sorted, except that the instances of ordered parts, which run their _first and _last text in
+        nesting order, come last, in the order they're listed. So shaders that nest them differently have different
+        names, and normalizing a name again doesn't change it.
         """
 
         removed = {i[1:] for i in partnames if i.startswith("-")}
@@ -1600,7 +1662,7 @@ class ShaderCache(object):
         if ("renpy.ftl" not in rv) and (renpy.config.default_shader not in rv):
             rv.append(renpy.config.default_shader)
 
-        return tuple(sorted(rv))
+        return tuple(sorted(i for i in rv if not is_ordered(i))) + tuple(i for i in rv if is_ordered(i))
 
     def predict(self, partnames):
         partnames = self._filter_partnames(partnames)
@@ -1719,6 +1781,9 @@ class ShaderCache(object):
         fragment_parts = []
         fragment_functions = []
 
+        # The position of an instance of an ordered part counts the instances of ordered parts outside it.
+        position = 0
+
         for i, depth in number_instances(sortedpartnames):
             p = shader_part.get(i, None)
 
@@ -1748,10 +1813,26 @@ class ShaderCache(object):
             ):
                 all_variables.extend(variables)
 
-                # The parts are sorted, so the negative depth makes the innermost instance run first.
-                all_parts.extend((prio, nm, -depth, text, glsl) for prio, nm, text in parts)
+                for prio, nm, text in parts:
+                    if prio == FIRST:
+                        # Before every numbered priority, outermost first.
+                        all_parts.append((-math.inf, "", position, text, glsl))
+                    elif prio == LAST:
+                        # After every numbered priority, innermost first.
+                        all_parts.append((math.inf, "", -position, text, glsl))
+                    else:
+                        # The parts are sorted, so the negative depth makes the innermost instance run first.
+                        all_parts.append((prio, nm, -depth, text, glsl))
 
-                all_functions.append((functions, glsl))
+                all_functions.append((i, depth, functions, glsl))
+
+            if p.ordered:
+                position += 1
+
+        # Functions are included in the order of the parts' names, however ordered parts are nested, so that a part can
+        # use a function another part defines, as it could before ordered parts existed.
+        vertex_functions = [i[2:] for i in sorted(vertex_functions, key=lambda i: i[:2])]
+        fragment_functions = [i[2:] for i in sorted(fragment_functions, key=lambda i: i[:2])]
 
         # A varying's two halves come from different parts, so its qualifiers are only
         # consistent once both stages have been considered together.

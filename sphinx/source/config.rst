@@ -486,7 +486,9 @@ Display
     copy is an instance, and the function should keep or remove all copies of
     the name. If only some are removed, the innermost instances are the ones
     that are lost, and an instance that is added uses the default values of
-    its uniforms.
+    its uniforms. The order of the names matters for repeatable shader parts
+    with ``_first`` or ``_last`` text, which are treated as nested in the
+    order they're listed, with the first outermost.
 
 
 File I/O
