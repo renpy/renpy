@@ -702,8 +702,10 @@ screen file_slots(title):
                 if config.has_quicksave:
                     textbutton _("{#quick_page}Q") action FilePage("quick")
 
-                ## range(1, 10) gives the numbers from 1 to 9.
-                for page in range(1, 10):
+                ## gives 9 pages including the current page
+                $cur_page = int(FileCurrentPage()) if FileCurrentPage().isdigit() else 5
+                $start_page = max(cur_page - 4, 1)
+                for page in range(start_page, start_page + 9):
                     textbutton "[page]" action FilePage(page)
 
                 textbutton _(">") action FilePageNext()
