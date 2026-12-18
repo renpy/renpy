@@ -499,6 +499,15 @@ class ATLTransformBase(renpy.object.Object):
             if not deep_compare(self.block, t.block):
                 return
 
+        # This transform continues the execution of t, so the properties its ATL has already set must
+        # carry over, even those it does not inherit. Otherwise, a statement that already ran would never
+        # set them again.
+        if self.inherit_properties is not None and not renpy.display.transform.is_full_state(self, t):  # type: ignore
+            self.state.take_state(t.state)  # type: ignore
+
+            for k in ("xpos", "ypos", "xanchor", "yanchor"):
+                setattr(self.state, k, getattr(t.state, k))  # type: ignore
+
         self.done = t.done
         self.block = t.block
         self.atl_state = t.atl_state
@@ -643,7 +652,10 @@ class ATLTransformBase(renpy.object.Object):
         )
 
         rv.parent_transform = self
-        rv.take_state(self)
+        rv.inherit_properties = self.inherit_properties  # type: ignore
+
+        with renpy.display.transform.full_state(rv, self):
+            rv.take_state(self)
 
         return rv
 
@@ -908,13 +920,20 @@ class RawBlock(RawStatement):
     # and use this value for all ATLTransform that use us as an atl.
     compiled_block = None
 
-    def __init__(self, loc, statements, animation):
+    inherit: tuple[str, ...] | None = None
+    """
+    The property names given by the inherit statement, () for `inherit None`, or None if there is no
+    inherit statement, so every property is inherited. Only used in a transform's top-level block.
+    """
+
+    def __init__(self, loc, statements, animation, inherit=None):
         super(RawBlock, self).__init__(loc)
 
         # A list of RawStatements in this block.
         self.statements = statements
 
         self.animation = animation
+        self.inherit = inherit
 
     def compile(self, ctx):
         compiling(self.loc)
@@ -2247,14 +2266,18 @@ class Function(Statement):
             return "next", 0 if block else st, None
 
 
-# This parses an ATL block.
-def parse_atl(l):
+# This parses an ATL block. `nested` is True for a block inside another ATL block.
+def parse_atl(l, nested=False):
     l.advance()
     block_loc = l.get_location()
 
     statements = []
 
     animation = False
+    inherit = None
+
+    # True if the statement being parsed is the first on its line.
+    line_start = True
 
     while not l.eob:
         loc = l.get_location()
@@ -2268,7 +2291,7 @@ def parse_atl(l):
             l.expect_eol()
             l.expect_block("block")
 
-            block = parse_atl(l.subblock_lexer())
+            block = parse_atl(l.subblock_lexer(), nested=True)
             statements.append(block)
 
         elif l.keyword("contains"):
@@ -2283,7 +2306,7 @@ def parse_atl(l):
                 l.expect_eol()
                 l.expect_block("contains")
 
-                block = parse_atl(l.subblock_lexer())
+                block = parse_atl(l.subblock_lexer(), nested=True)
                 statements.append(RawChild(loc, block))
 
         elif l.keyword("parallel"):
@@ -2291,7 +2314,7 @@ def parse_atl(l):
             l.expect_eol()
             l.expect_block("parallel")
 
-            block = parse_atl(l.subblock_lexer())
+            block = parse_atl(l.subblock_lexer(), nested=True)
             statements.append(RawParallel(loc, block))
 
         elif l.keyword("choice"):
@@ -2303,7 +2326,7 @@ def parse_atl(l):
             l.expect_eol()
             l.expect_block("choice")
 
-            block = parse_atl(l.subblock_lexer())
+            block = parse_atl(l.subblock_lexer(), nested=True)
             statements.append(RawChoice(loc, chance, block))
 
         elif l.keyword("on"):
@@ -2321,7 +2344,7 @@ def parse_atl(l):
             l.expect_eol()
             l.expect_block("on")
 
-            block = parse_atl(l.subblock_lexer())
+            block = parse_atl(l.subblock_lexer(), nested=True)
             statements.append(RawOn(loc, names, block))
 
         elif l.keyword("time"):
@@ -2349,6 +2372,37 @@ def parse_atl(l):
         elif l.keyword("animation"):
             l.expect_noblock("animation")
             animation = True
+
+        elif l.keyword("inherit"):
+            if nested:
+                l.error("The inherit statement may only be used in the top-level block of a transform.")
+
+            if not line_start:
+                l.error("The inherit statement must be on a line by itself.")
+
+            if inherit is not None:
+                l.error("The inherit statement may only be used once in a transform.")
+
+            if l.keyword("None"):
+                inherit = ()
+            else:
+                names = [l.require(l.name, "property name or None")]
+
+                while l.match(","):
+                    names.append(l.require(l.name, "property name"))
+
+                try:
+                    renpy.display.transform.get_inherit_properties(names)
+                except Exception as e:
+                    l.error(str(e))
+
+                inherit = tuple(names)
+
+            # The names take every comma on the line, so the statement must be alone on its line.
+            if not l.eol():
+                l.error("The inherit statement must be on a line by itself.")
+
+            l.expect_noblock("inherit")
 
         else:
             # If we can't assign it to a statement more specifically,
@@ -2501,9 +2555,11 @@ def parse_atl(l):
 
         if l.eol():
             l.advance()
+            line_start = True
             continue
 
         l.require(",", "comma or end of line")
+        line_start = False
 
     # Merge together statements that need to be merged together.
 
@@ -2536,7 +2592,7 @@ def parse_atl(l):
         merged.append(new)
         old = new
 
-    return RawBlock(block_loc, merged, animation)
+    return RawBlock(block_loc, merged, animation, inherit)
 
 
 def deep_compare(a, b):
@@ -2548,6 +2604,9 @@ def deep_compare(a, b):
         return False
 
     if isinstance(a, (list, tuple)):
+        if len(a) != len(b):
+            return False
+
         return all(deep_compare(i, j) for i, j in zip(a, b))
 
     if isinstance(a, dict):

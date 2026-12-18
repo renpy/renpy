@@ -22,6 +22,7 @@
 # This file contains displayables that move, zoom, rotate, or otherwise
 # transform displayables. (As well as displayables that support them.)
 
+import contextlib
 import math
 
 import renpy
@@ -147,28 +148,59 @@ class TransformState(renpy.object.Object):
         # The last angle that was rotated to.
         self.last_angle = None
 
-    def take_state(self, ts):
+    def take_state(self, ts, inherit=None):
+        """
+        Replaces the properties in this state with those of `ts`.
+
+        `inherit`
+            None to take every property from `ts`, or a set of property names, as returned by
+            get_inherit_properties. Properties not in the set get their default values instead.
+        """
+
         d = self.__dict__
         src = ts.__dict__
 
-        for k in non_uniform_properties:
-            d[k] = getattr(ts, k)
+        def source(*names):
+            """
+            Returns `ts` if every one of `names` is inherited, and the default state otherwise.
+            """
+
+            if inherit is None or all(i in inherit for i in names):
+                return ts
+            else:
+                return RESET_STATE
+
+        if inherit is None:
+            for k in non_uniform_properties:
+                d[k] = getattr(ts, k)
+        else:
+            for k in non_uniform_properties:
+                d[k] = getattr(ts if k in inherit else RESET_STATE, k)
 
         # Uniforms only live in __dict__ when explicitly set.
+        src_uniforms = src.keys() & uniforms
+
+        if inherit is not None:
+            src_uniforms &= inherit
+
         for k in d.keys() & uniforms:
-            if k not in src:
+            if k not in src_uniforms:
                 del d[k]
 
-        for k in src.keys() & uniforms:
+        for k in src_uniforms:
             d[k] = src[k]
 
-        self.last_angle = ts.last_angle
-        self.radius_sign = ts.radius_sign
-        self.relative_anchor_radius_sign = ts.relative_anchor_radius_sign
-        self.absolute_anchor_radius_sign = ts.absolute_anchor_radius_sign
-        self.last_absolute_anchorangle = ts.last_absolute_anchorangle
-        self.last_relative_anchorangle = ts.last_relative_anchorangle
-        self.last_events = ts.last_events
+        pos_source = source("xpos", "ypos")
+        self.last_angle = pos_source.last_angle
+        self.radius_sign = pos_source.radius_sign
+
+        anchor_source = source("xanchor", "yanchor")
+        self.relative_anchor_radius_sign = anchor_source.relative_anchor_radius_sign
+        self.absolute_anchor_radius_sign = anchor_source.absolute_anchor_radius_sign
+        self.last_absolute_anchorangle = anchor_source.last_absolute_anchorangle
+        self.last_relative_anchorangle = anchor_source.last_relative_anchorangle
+
+        self.last_events = source("events").last_events
 
         self.available_width = ts.available_width
         self.available_height = ts.available_height
@@ -186,9 +218,21 @@ class TransformState(renpy.object.Object):
             ts.get_placement()
         )
 
-        self.xoffset = ts.xoffset
-        self.yoffset = ts.yoffset
-        self.subpixel = ts.subpixel
+        if inherit is not None:
+            for k in ("xpos", "ypos", "xanchor", "yanchor"):
+                if k not in inherit:
+                    setattr(self, "inherited_" + k, None)
+
+                # A perspective transform places itself at 0, so when the perspective isn't inherited,
+                # take the position it was given instead.
+                elif ts.perspective is not None and self.perspective is None:  # type: ignore
+                    setattr(self, "inherited_" + k, first_not_none(getattr(ts, k), getattr(ts, "inherited_" + k)))
+
+        # The loop over non_uniform_properties has already handled these when filtering.
+        if inherit is None:
+            self.xoffset = ts.xoffset
+            self.yoffset = ts.yoffset
+            self.subpixel = ts.subpixel
 
     # Returns a dict, with p -> (old, new) where p is a property that
     # has changed between this object and the new object.
@@ -636,6 +680,44 @@ class TransformState(renpy.object.Object):
 
 RESET_STATE = TransformState()
 
+full_state_pairs: set[tuple[int, int]] = set()
+"""
+The (id(destination), id(source)) pairs of transforms for which a take_state or take_execution_state call is a
+full copy, as when a transform is copied, rather than a replacement. Calls for these pairs ignore
+inherit_properties. Pairs are used rather than an argument so that subclasses overriding take_state(self, t) keep
+working, and rather than a flag so that other transforms replaced while a copy runs (such as by Python that ATL
+evaluates) still use their own inherit_properties.
+"""
+
+
+@contextlib.contextmanager
+def full_state(destination, source):
+    """
+    A context manager inside which `destination` takes the full state of `source`, and so does each of their
+    child transforms from the other's, rather than only the properties `destination` inherits.
+    """
+
+    key = (id(destination), id(source))
+
+    if key in full_state_pairs:
+        yield
+        return
+
+    full_state_pairs.add(key)
+
+    try:
+        yield
+    finally:
+        full_state_pairs.discard(key)
+
+
+def is_full_state(destination, source) -> bool:
+    """
+    Returns True if `destination` is taking the full state of `source`, inside full_state(destination, source).
+    """
+
+    return (id(destination), id(source)) in full_state_pairs
+
 
 def simplify_position(v):
     if isinstance(v, tuple):
@@ -780,6 +862,14 @@ class Transform(Container):
     set some other way.
     """
 
+    inherit_properties: frozenset[str] | None = None
+    """
+    The names of the properties this transform takes from a transform it replaces, or None to take
+    all of them. Set from the `inherit` argument (or the ATL inherit statement) by get_inherit_properties.
+    Copies of this transform, and an ATL transform that continues the execution of the one it replaces,
+    always take the full state.
+    """
+
     def __init__(
         self,
         child=None,
@@ -790,6 +880,7 @@ class Transform(Container):
         _args=None,
         *,
         reset=False,
+        inherit=True,
         **kwargs,
     ):
         properties = {k: kwargs.pop(k) for k in style_properties if k in kwargs}
@@ -799,6 +890,7 @@ class Transform(Container):
 
         self.kwargs = kwargs
         self.style_arg = style
+        self.inherit_properties = get_inherit_properties(inherit)
 
         super(Transform, self).__init__(style=style, focus=focus, default=default, _args=_args, **properties)
 
@@ -924,6 +1016,9 @@ class Transform(Container):
     def take_state(self, t):
         """
         Takes the transformation state from object t into this object.
+
+        Only the properties in self.inherit_properties are taken, and the rest are reset to their defaults,
+        unless this is called inside full_state(self, t), as when this transform is a copy of t.
         """
 
         if self is t:
@@ -932,10 +1027,16 @@ class Transform(Container):
         if not isinstance(t, Transform):
             return
 
-        self.state.take_state(t.state)
+        full = is_full_state(self, t)
+
+        self.state.take_state(t.state, None if full else self.inherit_properties)
 
         if isinstance(self.child, Transform) and isinstance(t.child, Transform):
-            self.child.take_state(t.child)
+            if full:
+                with full_state(self.child, t.child):
+                    self.child.take_state(t.child)
+            else:
+                self.child.take_state(t.child)
 
         if (self.child is None) and (t.child is not None):
             self.add(t.child)
@@ -948,6 +1049,9 @@ class Transform(Container):
         """
         Takes the execution state from object t into this object. This is
         overridden by renpy.atl.TransformBase.
+
+        As in take_state, position properties not in self.inherit_properties are not taken, unless
+        this is called inside full_state(self, t).
         """
 
         if self is t:
@@ -959,15 +1063,21 @@ class Transform(Container):
         self.hide_request = t.hide_request
         self.replaced_request = t.replaced_request
 
-        self.state.xpos = t.state.xpos
-        self.state.ypos = t.state.ypos
-        self.state.xanchor = t.state.xanchor
-        self.state.yanchor = t.state.yanchor
+        full = is_full_state(self, t)
+        inherit = None if full else self.inherit_properties
+
+        for k in ("xpos", "ypos", "xanchor", "yanchor"):
+            if inherit is None or k in inherit:
+                setattr(self.state, k, getattr(t.state, k))
 
         self.child_st_base = t.child_st_base
 
         if isinstance(self.child, Transform) and isinstance(t.child, Transform):
-            self.child.take_execution_state(t.child)
+            if full:
+                with full_state(self.child, t.child):
+                    self.child.take_execution_state(t.child)
+            else:
+                self.child.take_execution_state(t.child)
 
     def copy(self):
         """
@@ -976,13 +1086,16 @@ class Transform(Container):
 
         d = self()
         d.kwargs = {}
-        d.take_state(self)
 
-        if isinstance(self, ATLTransform):
-            assert isinstance(d, ATLTransform)
-            d.block = self.block
+        with full_state(d, self):
+            d.take_state(self)
 
-        d.take_execution_state(self)
+            if isinstance(self, ATLTransform):
+                assert isinstance(d, ATLTransform)
+                d.block = self.block
+
+            d.take_execution_state(self)
+
         d.st = self.st
         d.at = self.at
 
@@ -1217,8 +1330,10 @@ class Transform(Container):
             child = child._duplicate(_args)
 
         rv = Transform(child=child, function=self.function, style=self.style_arg, _args=_args, **self.kwargs)
+        rv.inherit_properties = self.inherit_properties
 
-        rv.take_state(self)
+        with full_state(rv, self):
+            rv.take_state(self)
 
         return rv
 
@@ -1303,7 +1418,9 @@ class Transform(Container):
             return self
 
         rv = self(_args=args)
-        rv.take_execution_state(self)
+
+        with full_state(rv, self):
+            rv.take_execution_state(self)
 
         return rv
 
@@ -1335,7 +1452,9 @@ class Transform(Container):
             assert isinstance(rv, ATLTransform)
             rv.block = self.block.in_current_store()
 
-        rv.take_execution_state(self)
+        with full_state(rv, self):
+            rv.take_execution_state(self)
+
         rv._unique()
 
         rv.raw_child = self.raw_child
@@ -1351,6 +1470,9 @@ class ATLTransform(renpy.atl.ATLTransformBase, Transform):
     def __init__(self, atl, child=None, context={}, parameters=None, **properties):
         renpy.atl.ATLTransformBase.__init__(self, atl, context, parameters)
         Transform.__init__(self, child=child, **properties)
+
+        if atl.inherit is not None:
+            self.inherit_properties = get_inherit_properties(atl.inherit or None)
 
         self.raw_child = self.child
 
@@ -1543,29 +1665,76 @@ add_gl_property("gl_texture_scaling_tex1")
 add_gl_property("gl_texture_scaling_tex2")
 add_gl_property("gl_texture_scaling_tex3")
 
+# Maps the name of each alias property to (ATL type, components), where components are the names of the
+# properties the alias sets, which inherit expands it to, or None if it cannot be inherited.
 ALIASES = {
-    "alignaround": (float, float),
-    "align": (position_or_none, position_or_none),  # documented as (float, float)
-    "anchor": (position_or_none, position_or_none),
-    "anchorangle": DualAngle.from_any,
-    "anchoraround": (position_or_none, position_or_none),
-    "anchorradius": position_or_none,
-    "angle": float,
-    "around": (position_or_none, position_or_none),
-    "offset": (absolute, absolute),
-    "pos": (position_or_none, position_or_none),
-    "radius": position_or_none,
-    "size": (int, int),
-    "xalign": position_or_none,  # documented as float,
-    "xcenter": position_or_none,
-    "xycenter": (position_or_none, position_or_none),
-    "xysize": (position_or_none, position_or_none),
-    "yalign": position_or_none,  # documented as float
-    "ycenter": position_or_none,
-    "_reset": bool,
+    "alignaround": ((float, float), ("xanchor", "yanchor", "xaround", "yaround", "xanchoraround", "yanchoraround")),
+    # documented as (float, float)
+    "align": ((position_or_none, position_or_none), ("xpos", "ypos", "xanchor", "yanchor")),
+    "anchor": ((position_or_none, position_or_none), ("xanchor", "yanchor")),
+    "anchorangle": (DualAngle.from_any, ("xanchor", "yanchor")),
+    "anchoraround": ((position_or_none, position_or_none), ("xanchoraround", "yanchoraround")),
+    "anchorradius": (position_or_none, ("xanchor", "yanchor")),
+    "angle": (float, ("xpos", "ypos")),
+    "around": ((position_or_none, position_or_none), ("xaround", "yaround")),
+    "offset": ((absolute, absolute), ("xoffset", "yoffset")),
+    "pos": ((position_or_none, position_or_none), ("xpos", "ypos")),
+    "radius": (position_or_none, ("xpos", "ypos")),
+    "size": ((int, int), ("xsize", "ysize")),
+    "xalign": (position_or_none, ("xpos", "xanchor")),  # documented as float,
+    "xcenter": (position_or_none, ("xpos", "xanchor")),
+    "xycenter": ((position_or_none, position_or_none), ("xpos", "ypos", "xanchor", "yanchor")),
+    "xysize": ((position_or_none, position_or_none), ("xsize", "ysize")),
+    "yalign": (position_or_none, ("ypos", "yanchor")),  # documented as float
+    "ycenter": (position_or_none, ("ypos", "yanchor")),
+    "_reset": (bool, None),
 }
 
-renpy.atl.PROPERTIES.update(ALIASES)
+renpy.atl.PROPERTIES.update({name: atl_type for name, (atl_type, _) in ALIASES.items()})
 
 for name in ALIASES:
     setattr(Transform, name, Proxy(name))
+
+
+def get_inherit_properties(inherit) -> frozenset[str] | None:
+    """
+    Converts the `inherit` argument of Transform (or the names given to the ATL inherit statement) into the
+    set of property names a transform takes from the transform it replaces.
+
+    `inherit`
+        True to inherit every property, None to inherit none, or an iterable of property names. A single
+        string is treated as one name. Aliases such as align are expanded to the properties they set.
+
+    Returns None if every property is inherited, and a frozenset of property names otherwise. Raises
+    Exception if a name is not a property that can be inherited.
+    """
+
+    if inherit is True:
+        return None
+
+    if inherit is None:
+        return frozenset()
+
+    if isinstance(inherit, str):
+        inherit = (inherit,)
+
+    rv = set()
+
+    for name in inherit:
+        if not isinstance(name, str):
+            raise TypeError(f"Transform inherit takes property names, not {name!r}.")
+
+        if name in ALIASES:
+            components = ALIASES[name][1]
+
+            if components is not None:
+                rv.update(components)
+                continue
+
+        elif name in all_properties or name.startswith(("u_", "gl_texture_wrap_", "gl_texture_scaling_")):
+            rv.add(name)
+            continue
+
+        raise Exception(f"{name!r} is not a transform property that can be inherited.")
+
+    return frozenset(rv)

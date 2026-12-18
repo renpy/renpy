@@ -33,6 +33,14 @@ A repeatable shader part can give ``vertex_first``, ``fragment_first``, ``vertex
 which runs before or after the text with a priority, one transform at a time. The ``_first`` text runs from the
 outermost transform to the innermost, and the ``_last`` text from the innermost to the outermost.
 
+Transform Inheritance
+---------------------
+
+A transform can choose which properties it inherits from the transform it replaces, with the new
+:ref:`inherit <inherit-atl-statement>` ATL statement or the `inherit` argument of :class:`Transform`. For example,
+``inherit zoom, matrixcolor`` keeps the old zoom and color while every other property starts at its default, and
+``inherit None`` inherits nothing.
+
 Other Changes
 -------------
 

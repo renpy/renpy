@@ -454,8 +454,11 @@ class ImageReference(renpy.display.displayable.Displayable):
         new_transform = self.target._target()
 
         if isinstance(new_transform, renpy.display.transform.Transform):
+            # This restores the state of the transform the image resolved to before, rather than
+            # replacing it, so it takes the full state.
             if self.old_transform is not None:
-                new_transform.take_state(self.old_transform)
+                with renpy.display.transform.full_state(new_transform, self.old_transform):
+                    new_transform.take_state(self.old_transform)
 
             self.old_transform = new_transform
 

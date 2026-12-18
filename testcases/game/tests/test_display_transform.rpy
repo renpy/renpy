@@ -77,6 +77,54 @@ init python:
         return renpy.game.context().scene_lists.camera_transform["master"].state
 
 
+transform transforms__inherit__start:
+    zoom 2.0 alpha 0.5 xalign 1.0
+
+transform transforms__inherit__all:
+    pass
+
+transform transforms__inherit__zoom:
+    inherit zoom
+
+transform transforms__inherit__none:
+    inherit None
+
+label transforms__inherit_label_all:
+    scene bg room
+    show eileen happy at transforms__inherit__start
+    "Start"
+    show eileen happy at transforms__inherit__all
+    "Replaced"
+    return
+
+label transforms__inherit_label_zoom:
+    scene bg room
+    show eileen happy at transforms__inherit__start
+    "Start"
+    show eileen happy at transforms__inherit__zoom
+    "Replaced"
+    return
+
+label transforms__inherit_label_none:
+    scene bg room
+    show eileen happy at transforms__inherit__start
+    "Start"
+    show eileen happy at transforms__inherit__none
+    "Replaced"
+    return
+
+init python:
+
+    def transforms__inherit__state():
+        """
+        Returns the transform state of the eileen image on the master layer.
+        """
+
+        return renpy.game.context().scene_lists.get_displayable_by_tag("master", "eileen").state
+
+    transforms__inherit__save_slot = "_test_display_transform_inherit"
+
+
 # ==============
 # === Tests ====
 # ==============
@@ -217,6 +265,38 @@ testsuite transforms:
                 brightness = mc.ydw
                 assert abs(brightness - 1.0) < 0.05, \
                     f"Expected brightness near 1.0, got {brightness:.2f}"
+
+
+    testsuite inherit:
+        after testcase:
+            run Function(renpy.unlink_save, transforms__inherit__save_slot)
+
+        testcase replacement:
+            description "A replacing transform takes only the properties its inherit statement names"
+            parameter (kind, zoom, alpha, xpos) = [("all", 2.0, 0.5, 1.0), ("zoom", 2.0, 1.0, None), ("none", 1.0, 1.0, None)]
+            run Start("transforms__inherit_label_" + kind)
+            advance until "Replaced"
+            pause 0.1
+            assert eval (transforms__inherit__state().zoom == zoom)
+            assert eval (transforms__inherit__state().alpha == alpha)
+            assert eval ((transforms__inherit__state().get_placement()[0] == 1.0) == (xpos == 1.0))
+
+        testcase survives_save:
+            description "A transform that inherited some properties keeps its state through save and load"
+            run Start("transforms__inherit_label_zoom")
+            advance until "Replaced"
+            pause 0.1
+            run Function(renpy.save, transforms__inherit__save_slot, include_screenshot=False)
+
+            # Change the live state after saving, so the assertions below can only pass if loading
+            # restores the saved state.
+            $ transforms__inherit__state().zoom = 3.0
+            $ transforms__inherit__state().alpha = 0.25
+
+            run Function(renpy.load, transforms__inherit__save_slot)
+            pause 0.1
+            assert eval (transforms__inherit__state().zoom == 2.0)
+            assert eval (transforms__inherit__state().alpha == 1.0)
 
 testsuite camera_transform:
     after testcase:

@@ -887,6 +887,54 @@ see :ref:`atl-timebases`.
     Without the animation statement, the position would reset when the player
     clicks.
 
+.. _inherit-atl-statement:
+
+Inherit Statement
+~~~~~~~~~~~~~~~~~
+
+The ``inherit`` statement limits which properties the transform takes from
+the transform it replaces, as described in :ref:`replacing-transforms`. Properties
+it does not name start at their default values instead.
+
+**Syntax**
+
+    ::
+
+        inherit <property>, <property>, ...
+        inherit None
+
+**Usage**
+
+    The ``inherit`` statement takes a comma-separated list of transform
+    properties, or ``None`` to inherit no properties. A property that sets
+    several others, such as :tpref:`align`, :tpref:`xalign`, or
+    :tpref:`angle`, inherits each property it sets. :tpref:`align`, for
+    example, inherits :tpref:`xpos`, :tpref:`ypos`, :tpref:`xanchor`, and
+    :tpref:`yanchor`.
+
+    The statement must be on a line by itself. It may appear anywhere in the
+    top-level block of a transform, but not in a nested block, and at most
+    once. Without it, every property is inherited.
+
+    This only affects inheritance from a different transform being replaced.
+    A copy of a transform, such as when a transform is applied to a new
+    image, always takes all of the transform's properties, as does a
+    transform that continues running where an earlier instance of itself
+    left off, such as a camera or screen transform that is updated.
+
+**Example**
+
+    ::
+
+        transform fade_in:
+            inherit zoom, matrixcolor
+            alpha 0.0
+            linear 0.5 alpha 1.0
+
+    When an image shown at another transform is shown again at ``fade_in``,
+    it keeps the zoom and color the old transform gave it, while its position
+    and its other properties start at their default values.
+
 On Statement
 ~~~~~~~~~~~~
 
@@ -1549,6 +1597,10 @@ set in the child will override a value set in the parent. That is because a
 displayable may have only one position, and a position that is actively set
 takes precedence.
 
+A transform can limit which properties it inherits with the
+:ref:`inherit statement <inherit-atl-statement>`, or the `inherit` argument
+of :class:`Transform`.
+
 Finally, when a ``show`` statement does not include an ``at`` clause, the same
 transforms are used, so no inheritance is necessary. To reset all transform
 properties, hide and then show the displayable again. To break the animations
@@ -1584,7 +1636,7 @@ Transform Class
 
 One equivalent to the simplest ATL transforms is the Transform class.
 
-.. class:: Transform(child=None, *, function=None, reset=False, **properties)
+.. class:: Transform(child=None, *, function=None, reset=False, inherit=True, **properties)
 
     Creates a transform which applies operations such as cropping, rotation,
     scaling or alpha-blending to its child. A transform object has fields
@@ -1598,6 +1650,14 @@ One equivalent to the simplest ATL transforms is the Transform class.
         If True, the transform will reset properties to their default values
         when it is shown, rather than inheriting those properties from the
         transforms it replaces.
+
+    `inherit`
+        Which properties the transform inherits from the transform it
+        replaces. True inherits every property, None inherits none, and a
+        list of property names inherits those properties, as with the ATL
+        :ref:`inherit statement <inherit-atl-statement>`. Properties that
+        are not inherited start at their default values. Copies of the
+        transform always take all of its properties.
 
     .. function:: function(trans: Transform, st: float, at: float, /) -> float|None
 

@@ -50,6 +50,7 @@ time
 function
 event
 animation
+inherit
 clockwise
 counterclockwise
 circles
