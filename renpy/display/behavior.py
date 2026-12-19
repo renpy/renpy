@@ -23,8 +23,9 @@
 
 from __future__ import division, absolute_import, with_statement, print_function, unicode_literals
 from renpy.compat import PY2, basestring, bchr, bord, chr, open, pystr, range, round, str, tobytes, unicode  # *
-from typing import Callable
+from typing import Any, Callable
 
+from bisect import bisect_right
 import json
 import math
 import re
@@ -1412,6 +1413,28 @@ input_values = []
 # A list of inputs that exist in the current interaction.
 inputs = []
 
+# The keymap entries that move the caret, as (select name, move name, arrow)
+# tuples. The select name extends the selection, and the move name doesn't.
+# Arrow is true for the moves that are disabled when an input's arrowkeys is false.
+INPUT_MOVES = (
+    ("input_select_left", "input_left", True),
+    ("input_select_right", "input_right", True),
+    ("input_select_up", "input_up", True),
+    ("input_select_down", "input_down", True),
+    ("input_select_word_left", "input_jump_word_left", True),
+    ("input_select_word_right", "input_jump_word_right", True),
+    ("input_select_home", "input_home", False),
+    ("input_select_end", "input_end", False),
+    ("input_select_document_start", "input_document_start", False),
+    ("input_select_document_end", "input_document_end", False),
+    ("input_select_paragraph_up", "input_paragraph_up", True),
+    ("input_select_paragraph_down", "input_paragraph_down", True),
+)
+
+# The screen position of a mouse press that wasn't on the editable input, or None.
+# See input_pre_event().
+input_press_position: tuple[int, int] | None = None
+
 
 def input_pre_per_interact():
     global input_values
@@ -1421,6 +1444,50 @@ def input_pre_per_interact():
     input_values = []
     inputs = []
     default_input_value = None
+
+
+def input_pre_event(ev: renpy.pygame.event.EventType, x: int, y: int) -> None:
+    """
+    Called by the interface with each event before it is handled.
+
+    An input made editable by a Toggle() or Enable() action stops being
+    editable when the player clicks outside of it.
+    This is done here, rather than by the input, because the click target can
+    consume the event before the input sees it.
+
+    Record mouse position on click, and end editing on release if Input didn't clear it.
+    A click on a button whose action belongs
+    to the same input value, like the button that toggles it, is left to that button.
+    """
+
+    global input_press_position
+
+    if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
+        input_press_position = (x, y)
+        return
+
+    if ev.type != pygame.MOUSEBUTTONUP or ev.button != 1 or input_press_position is None:
+        return
+
+    press_x, press_y = input_press_position
+    input_press_position = None
+
+    value = current_input_value
+
+    if value is None or not input_value_active or value.default:
+        return
+
+    if math.hypot(x - press_x, y - press_y) >= renpy.config.viewport_drag_radius:
+        return
+
+    action = getattr(renpy.display.focus.get_focused(), "action", None)
+    actions = action if isinstance(action, (list, tuple)) else [action]
+
+    for a in actions:
+        if getattr(a, "input_value", None) == value:
+            return
+
+    run(value.Disable())
 
 
 def input_post_per_interact():
@@ -1444,6 +1511,7 @@ def input_post_per_interact():
         if (i.editable != editable) or (content != i.content):
             i.update_text(content, editable)
             i.caret_pos = len(content)
+            i.anchor_pos = None
 
 
 class CaretBlink(renpy.display.displayable.Displayable):
@@ -1509,6 +1577,55 @@ class Input(renpy.text.text.Text):
     multiline = False
     action = None
     arrowkeys = True
+
+    # The end of the selection that stays put while the caret moves,
+    # or None if no text is selected.
+    anchor_pos: int | None = None
+    old_anchor_pos: int | None = None
+
+    # Used to undo and redo changes, created when the first change is made.
+    history: renpy.text.edit.EditHistory | None = None
+
+    # The x coordinate the caret keeps to as it moves up and down,
+    # so it returns to the same column after passing a short line.
+    goal_x: float | None = None
+
+    # What is being selected while the mouse button is held to select text.
+    # None when the mouse is not selecting.
+    drag_unit: renpy.text.edit.SelectionUnit | None = None
+
+    # The (start, end) of the text selected by the click that started a drag.
+    # Dragging extends the selection from this.
+    drag_origin: tuple[int, int] = (0, 0)
+
+    # While a finger touches the input, the (x, y, clicks, moved) of the touch,
+    # where moved is true once it has moved far enough to be a drag rather
+    # than a tap. None otherwise.
+    touch_start: tuple[int, int, int, bool] | None = None
+
+    # While a finger touches this input when it isn't editable, the action of
+    # the button around it that makes it editable, which is run if the touch
+    # is a tap. None otherwise. See start_editing().
+    touch_action = None
+
+    # A (text, prefix length, caret position, IME text length) tuple describing
+    # the text being displayed, with tags removed. It's used to convert between
+    # positions in the content and positions in the displayed text. It's set
+    # whenever the text is, and is only None for an input loaded from a save
+    # made before it existed, until per_interact sets it.
+    displayed: tuple[str, int, int, int] | None = None
+
+    # When a mask is used, the position in the displayed text of each position
+    # in the text before it was masked, as a mask may be more or less than one
+    # character long. None if there is no mask.
+    mask_index: list[int] | None = None
+
+    # The CaretMap of the last render, and the size of that render.
+    # These are only valid for one layout, so they are not saved.
+    caret_map: renpy.text.edit.CaretMap | None = None
+    render_size: tuple[float, float] | None = None
+
+    nosave = ("caret_map", "render_size")
 
     st = 0
 
@@ -1597,6 +1714,13 @@ class Input(renpy.text.text.Text):
             self.editable = replaces.editable
             self.caret_pos = replaces.caret_pos
             self.shown = replaces.shown
+            self.anchor_pos = replaces.anchor_pos
+            self.history = replaces.history
+            self.goal_x = replaces.goal_x
+            self.drag_unit = replaces.drag_unit
+            self.drag_origin = replaces.drag_origin
+            self.touch_start = replaces.touch_start
+            self.touch_action = replaces.touch_action
 
         self.update_text(self.content, self.editable)
 
@@ -1640,22 +1764,55 @@ class Input(renpy.text.text.Text):
             edit_text = ""
 
         def set_content(content):
+            prefix = renpy.text.edit.plain_text(self.prefix)
+            suffix = renpy.text.edit.plain_text(self.suffix)
+
             if editable:
-                l = len(content)
-                caret_content = [
-                    self.prefix,
-                    content[0 : self.caret_pos].replace("{", "{{"),
-                    edit_text,
-                    caret,
-                    content[self.caret_pos : l].replace("{", "{{"),
-                    self.suffix,
-                ]
+                caret_pos = min(self.caret_pos, len(content))
+
+                if edit_text or self.inline_caret():
+                    caret_content = [
+                        self.prefix,
+                        content[:caret_pos].replace("{", "{{"),
+                        edit_text,
+                    ]
+
+                    if self.inline_caret():
+                        caret_content.append(caret)
+
+                    caret_content += [content[caret_pos:].replace("{", "{{"), self.suffix]
+
+                else:
+                    # The caret is drawn over the text by render_caret.
+                    # Splitting it at the caret would break kerning and joining of Arabic letters.
+                    caret_content = [self.prefix, content.replace("{", "{{"), self.suffix]
+
+                plain = prefix + content[:caret_pos] + self.edit_text + content[caret_pos:] + suffix
+                self.displayed = (plain, len(prefix), caret_pos, len(self.edit_text))
 
             else:
                 caret_content = [self.prefix, content.replace("{", "{{"), self.suffix]
+                self.displayed = (prefix + content + suffix, len(prefix), len(content), 0)
 
             if not content:
                 caret_content.append("{space=1}")
+
+            if self.mask is not None:
+                # Every character but a line break is displayed as the mask, so
+                # the displayed text is matched against that.
+                # Handles masks longer than one character, and masks that are empty strings.
+                plain = self.displayed[0]
+                masked: list[str] = []
+                self.mask_index = [0]
+
+                for c in plain:
+                    masked.append(c if c == "\n" else self.mask)
+                    self.mask_index.append(self.mask_index[-1] + len(masked[-1]))
+
+                self.displayed = ("".join(masked),) + self.displayed[1:]
+
+            else:
+                self.mask_index = None
 
             self.set_text(caret_content)
 
@@ -1669,6 +1826,7 @@ class Input(renpy.text.text.Text):
             w, _h = self.size()
             if w > self.pixel_width:
                 self.caret_pos = self.old_caret_pos
+                self.anchor_pos = self.old_anchor_pos
                 set_content(old_content)
                 return
 
@@ -1708,22 +1866,831 @@ class Input(renpy.text.text.Text):
 
             self.content = self.default
             self.caret_pos = len(self.content)
+            self.anchor_pos = None
+            self.history = None
             self.update_text(self.content, self.editable)
 
             self.shown = True
 
+        elif self.displayed is None:
+            self.update_text(self.content, self.editable)
+
+    def get_selection(self) -> tuple[int, int] | None:
+        """
+        Returns the (start, end) of the selected text, or None if no text is selected.
+        """
+
+        if self.anchor_pos is None:
+            return None
+
+        anchor = min(self.anchor_pos, len(self.content))
+        caret = min(self.caret_pos, len(self.content))
+
+        if anchor == caret:
+            return None
+
+        return (min(anchor, caret), max(anchor, caret))
+
+    def select(self, start: int, end: int) -> None:
+        """
+        Selects the text from `start` to `end`, with the caret at `end`.
+        """
+
+        self.set_caret(start)
+        self.set_caret(end, select=True)
+
+    def set_caret(self, pos: int, select: bool = False) -> None:
+        """
+        Moves the caret to `pos`. If `select` is true, the selection is
+        extended to it, otherwise the selection is removed.
+        """
+
+        pos = max(0, min(pos, len(self.content)))
+
+        if select:
+            if self.anchor_pos is None:
+                self.anchor_pos = self.caret_pos
+        else:
+            self.anchor_pos = None
+
+        if self.anchor_pos == pos:
+            self.anchor_pos = None
+
+        self.caret_pos = pos
+
+        if self.history is not None:
+            self.history.end_group()
+
+        self.update_text(self.content, self.editable)
+        renpy.display.render.redraw(self, 0)
+
+    def inline_caret(self) -> bool:
+        """
+        Returns true if the caret is placed in the text, rather than drawn over it.
+        That's needed when positions in the text can't be mapped to the layout,
+        which is the case for vertical text.
+        """
+
+        return bool(self.style.vertical)
+
+    def get_state(self) -> renpy.text.edit.EditState:
+        """
+        Returns the state that undo returns to.
+        """
+
+        return (self.content, self.caret_pos, self.anchor_pos)
+
+    def replace(self, start: int, end: int, text: str, kind: str | None = None) -> None:
+        """
+        Replaces the content from `start` to `end` with `text`, leaving the
+        caret after it, and records the change for undo. `kind` is passed to
+        EditHistory.record, to group changes of the same kind.
+        """
+
+        if start == end and not text:
+            return
+
+        state = self.get_state()
+        content = self.content[:start] + text + self.content[end:]
+
+        self.caret_pos = start + len(text)
+        self.anchor_pos = None
+        self.goal_x = None
+
+        self.update_text(content, self.editable, check_size=True)
+
+        if self.content == content:
+            if self.history is None:
+                self.history = renpy.text.edit.EditHistory()
+
+            self.history.record(state, kind)
+
+        renpy.display.render.redraw(self, 0)
+
+    def replace_selection(self, text: str, kind: str | None = None) -> None:
+        """
+        Replaces the selected text, or inserts at the caret if nothing is selected.
+        """
+
+        selection = self.get_selection()
+
+        if selection is None:
+            self.replace(self.caret_pos, self.caret_pos, text, kind)
+        else:
+            if self.history is not None:
+                self.history.end_group()
+
+            self.replace(selection[0], selection[1], text, kind)
+
+    def delete(self, start: int, end: int, kind: str | None = None) -> None:
+        """
+        Deletes the selected text if there is any,
+        and otherwise the content from `start` to `end`.
+        """
+
+        selection = self.get_selection()
+
+        if selection is not None:
+            self.replace(selection[0], selection[1], "")
+        else:
+            self.replace(max(0, start), min(end, len(self.content)), "", kind)
+
+    def filter_text(self, text: str) -> str:
+        """
+        Removes the characters `allow` and `exclude` don't permit from `text`,
+        and shortens it to fit `length`, given that it replaces the selection.
+        """
+
+        rv = ""
+
+        for c in text:
+            if self.allow:
+                # Allow is regex
+                if isinstance(self.allow, re.Pattern):
+                    # Character doesn't match
+                    if self.allow.search(c) is None:
+                        continue
+
+                # Allow is string
+                elif c not in self.allow:
+                    continue
+
+            if self.exclude:
+                # Exclude is regex
+                if isinstance(self.exclude, re.Pattern):
+                    # Character matches
+                    if self.exclude.search(c) is not None:
+                        continue
+
+                # Exclude is string
+                elif c in self.exclude:
+                    continue
+
+            rv += c
+
+        if self.length:
+            remaining = self.length - len(self.content)
+
+            selection = self.get_selection()
+            if selection is not None:
+                remaining += selection[1] - selection[0]
+
+            rv = rv[: max(remaining, 0)]
+
+        return rv
+
+    def undo(self) -> None:
+        if self.history is None:
+            return
+
+        state = self.history.undo(self.get_state())
+
+        if state is not None:
+            self.restore_state(state)
+
+    def redo(self) -> None:
+        if self.history is None:
+            return
+
+        state = self.history.redo(self.get_state())
+
+        if state is not None:
+            self.restore_state(state)
+
+    def restore_state(self, state: renpy.text.edit.EditState) -> None:
+        content, self.caret_pos, self.anchor_pos = state
+        self.goal_x = None
+        self.update_text(content, self.editable)
+        renpy.display.render.redraw(self, 0)
+
+    def get_selected_text(self) -> str:
+        selection = self.get_selection()
+
+        if selection is None:
+            return ""
+
+        return self.content[selection[0] : selection[1]]
+
+    def word_left(self, pos: int) -> int:
+        # A masked input, like a password, is one word, as its words can't be seen.
+        if self.mask is not None:
+            return 0
+
+        return renpy.text.edit.word_left(self.content, pos)
+
+    def word_right(self, pos: int, stop_at_end: bool | None = None) -> int:
+        if self.mask is not None:
+            return len(self.content)
+
+        return renpy.text.edit.word_right(self.content, pos, stop_at_end)
+
+    def word_at(self, pos: int) -> tuple[int, int]:
+        if self.mask is not None:
+            return (0, len(self.content))
+
+        return renpy.text.edit.word_at(self.content, pos)
+
+    def to_displayed(self, pos: int, after_edit: bool = False) -> int:
+        """
+        Converts a position in the content to a position in the displayed text.
+
+        `after_edit`
+            If true and `pos` is at the caret, returns the position after the
+            text being composed with an input method, rather than before it.
+        """
+
+        _text, prefix_length, caret_pos, edit_length = self.displayed
+
+        if pos > caret_pos or (after_edit and pos == caret_pos):
+            pos += edit_length
+
+        pos += prefix_length
+
+        if self.mask_index is not None:
+            pos = self.mask_index[max(0, min(pos, len(self.mask_index) - 1))]
+
+        return pos
+
+    def unmask(self, pos: int) -> int:
+        """
+        Converts a position in the displayed text to a position in the
+        displayed text before the mask was applied.
+        """
+
+        mask_index = self.mask_index
+
+        if mask_index is None:
+            return pos
+
+        # Use the closest position before masking. Where the mask is empty,
+        # many positions are at the same place, and the last is used.
+        i = max(1, bisect_right(mask_index, pos))
+
+        if i < len(mask_index) and mask_index[i] - pos < pos - mask_index[i - 1]:
+            return i
+
+        return i - 1
+
+    def from_displayed(self, pos: int) -> int:
+        """
+        Converts a position in the displayed text to a position in the content.
+        """
+
+        _text, prefix_length, caret_pos, edit_length = self.displayed
+
+        pos = self.unmask(pos) - prefix_length
+
+        if pos > caret_pos:
+            pos = max(caret_pos, pos - edit_length)
+
+        return renpy.text.edit.snap_grapheme(self.content, pos)
+
+    def vertical_pos(self, delta: int, pos: int | None = None) -> int:
+        """
+        Returns the position the caret moves to when it moves `delta` lines down
+        (or up, if negative) from `pos`, or from the caret if `pos` is None.
+        """
+
+        caret_map = self.caret_map
+
+        if caret_map is None:
+            # Without a map, which happens for vertical text, the caret moves
+            # between the lines of the content rather than the displayed lines,
+            # and always from the caret.
+            above, below = self.get_caret_above_below_pos()
+
+            rv = above if delta < 0 else below
+
+            if rv is None:
+                return self.caret_pos
+
+            return rv
+
+        if pos is None:
+            pos = self.caret_pos
+
+        index = self.to_displayed(pos)
+
+        if self.goal_x is None:
+            self.goal_x = caret_map.position(index)[0]
+
+        line = caret_map.line_number(index) + delta
+
+        if line < 0:
+            return 0
+
+        if line >= caret_map.line_count():
+            return len(self.content)
+
+        return self.from_displayed(caret_map.index_on_line(line, self.goal_x))
+
+    def line_pos(self, end: bool) -> int:
+        """
+        Returns the start of the displayed line the caret is on,
+        or the end if `end` is true.
+        """
+
+        caret_map = self.caret_map
+
+        if caret_map is None:
+            start_pos, end_pos = renpy.text.edit.line_at(self.content, self.caret_pos)
+        else:
+            start_pos, end_pos = caret_map.line_range(self.to_displayed(self.caret_pos))
+            start_pos = self.from_displayed(start_pos)
+            end_pos = self.from_displayed(end_pos)
+
+        return end_pos if end else start_pos
+
+    def move_pos(self, move_name: str, select: bool) -> int:
+        """
+        Returns the position the caret moves to for the keymap entry `move_name`,
+        one of the move names in INPUT_MOVES. If `select` is true, the selection
+        is being extended.
+        """
+
+        content = self.content
+        caret_pos = self.caret_pos
+        selection = self.get_selection()
+
+        if move_name == "input_left" or move_name == "input_right":
+            step = -1 if move_name == "input_left" else 1
+
+            if selection and not select:
+                return self.selection_side(selection, step)
+
+            return self.horizontal_pos(step)
+
+        elif move_name == "input_up" or move_name == "input_down":
+            delta = -1 if move_name == "input_up" else 1
+
+            if selection and not select:
+                # Up moves to the line above the start of the selection, and Down below its end.
+                self.goal_x = None
+                return self.vertical_pos(delta, selection[0] if delta < 0 else selection[1])
+
+            return self.vertical_pos(delta)
+
+        elif move_name == "input_jump_word_left":
+            # In a right-to-left paragraph, the word to the left is the next one,
+            # and the caret stops at its end, which is its left edge.
+            if self.caret_line_rtl():
+                return self.word_right(caret_pos, stop_at_end=True)
+
+            return self.word_left(caret_pos)
+
+        elif move_name == "input_jump_word_right":
+            if self.caret_line_rtl():
+                return self.word_left(caret_pos)
+
+            return self.word_right(caret_pos)
+
+        elif move_name == "input_home":
+            return self.line_pos(False)
+
+        elif move_name == "input_end":
+            return self.line_pos(True)
+
+        elif move_name == "input_paragraph_up":
+            return renpy.text.edit.paragraph_up(content, caret_pos)
+
+        elif move_name == "input_paragraph_down":
+            return renpy.text.edit.paragraph_down(content, caret_pos)
+
+        elif move_name == "input_document_start":
+            return 0
+
+        elif move_name == "input_document_end":
+            return len(content)
+
+        raise ValueError(f"Unknown move {move_name!r}.")
+
+    def caret_line_rtl(self) -> bool:
+        """
+        Returns true if the caret is on a line of a right-to-left paragraph.
+        """
+
+        caret_map = self.caret_map
+
+        if caret_map is None:
+            return False
+
+        return caret_map.line_rtl[caret_map.line_number(self.to_displayed(self.caret_pos))]
+
+    def line_screen_order(self, line_number: int) -> list[int]:
+        """
+        Returns the caret positions on line `line_number` of the caret map,
+        in their order on screen from left to right.
+        """
+
+        caret_map = self.caret_map
+        content = self.content
+
+        assert caret_map is not None
+
+        stops: list[tuple[float, int]] = []
+
+        for pos in range(len(content) + 1):
+            if not renpy.text.edit.is_grapheme_boundary(content, pos):
+                continue
+
+            index = self.to_displayed(pos)
+
+            if caret_map.line_number(index) == line_number:
+                stops.append((caret_map.position(index)[0], pos))
+
+        # Positions at the same place, like those of characters with no glyph,
+        # keep the order of the paragraph's direction.
+        if caret_map.line_rtl[line_number]:
+            stops.sort(key=lambda stop: (stop[0], -stop[1]))
+        else:
+            stops.sort()
+
+        return [pos for _x, pos in stops]
+
+    def horizontal_pos(self, step: int) -> int:
+        """
+        Returns the position the caret moves to when it moves one character to
+        the right on screen if `step` is 1, or to the left if it is -1.
+
+        At either end of a line, and in text that is all in one direction, it moves through the text
+        forward in the paragraph's direction. When a line is bidirectional, the caret moves to
+        the next position on screen, so that it crosses text in the other direction
+        from one edge to the other.
+        """
+
+        content = self.content
+        caret_pos = self.caret_pos
+        caret_map = self.caret_map
+        rtl = False
+
+        if caret_map is not None:
+            line_number = caret_map.line_number(self.to_displayed(caret_pos))
+            rtl = caret_map.line_rtl[line_number]
+
+            if caret_map.line_bidi[line_number]:
+                order = self.line_screen_order(line_number)
+
+                if caret_pos in order:
+                    i = order.index(caret_pos) + step
+
+                    if 0 <= i < len(order):
+                        return order[i]
+
+        if (step > 0) != rtl:
+            return renpy.text.edit.next_grapheme(content, caret_pos)
+        else:
+            return renpy.text.edit.prev_grapheme(content, caret_pos)
+
+    def selection_side(self, selection: tuple[int, int], step: int) -> int:
+        """
+        Determine which end of a selection to move to when the caret moves.
+        This handles RTL and LTR characters.
+        """
+
+        start, end = selection
+        caret_map = self.caret_map
+
+        if caret_map is not None:
+            start_line, start_x = caret_map.stops[self.to_displayed(start)]
+            end_line, end_x = caret_map.stops[self.to_displayed(end)]
+
+            if start_line == end_line and caret_map.line_bidi[start_line] and start_x != end_x:
+                if (end_x > start_x) == (step > 0):
+                    return end
+                else:
+                    return start
+
+            if caret_map.line_rtl[start_line]:
+                step = -step
+
+        return end if step > 0 else start
+
+    # Events.
+
+    @property
+    def _draggable(self) -> bool:
+        # A viewport doesn't start dragging while this holds the grab.
+        return self.drag_unit is not None
+
+    def inside(self, x: int, y: int) -> bool:
+        """
+        Returns true if (`x`, `y`) is inside the input as it was last rendered.
+        """
+
+        if self.render_size is None:
+            return False
+
+        width, height = self.render_size
+        return 0 <= x < width and 0 <= y < height
+
+    def click(
+        self, x: int, y: int, clicks: int, extend: bool = False
+    ) -> tuple[renpy.text.edit.SelectionUnit, tuple[int, int]]:
+        """
+        Places the caret for a click at (`x`, `y`), or selects the word or line
+        there for a double or triple click. If `extend` is true, a single click
+        extends the selection. Returns the (unit, (start, end)) that dragging
+        from the click extends the selection by.
+        """
+
+        caret_map = self.caret_map
+
+        if caret_map is None:
+            raise RuntimeError("Clicking on an input with vertical text is not supported.")
+
+        index = caret_map.index_at(x, y)
+
+        # Close the IME and commit the current text.
+        # On mobile platforms and the web, SDL can't close the input method,
+        # so a click during composition moves the caret, and the word is finished at
+        # the new position. This is untested on Android.
+        if self.edit_text and (renpy.windows or renpy.macintosh or renpy.linux):
+            pos = self.commit_composition(index)
+        else:
+            pos = self.from_displayed(index)
+
+        unit: renpy.text.edit.SelectionUnit
+        origin: tuple[int, int]
+
+        if clicks >= 3:
+            origin = renpy.text.edit.line_at(self.content, pos)
+            self.select(*origin)
+            unit = "line"
+
+        elif clicks == 2:
+            origin = self.word_at(pos)
+            self.select(*origin)
+            unit = "word"
+
+        else:
+            self.set_caret(pos, select=extend)
+
+            anchor = self.anchor_pos if self.anchor_pos is not None else pos
+            origin = (anchor, anchor)
+            unit = "char"
+
+        self.goal_x = None
+
+        return unit, origin
+
+    def commit_composition(self, index: int) -> int:
+        """
+        Ends composition with an input method. The text being composed is inserted at the
+        caret as if it had been typed, and the input method is closed.
+
+        Returns the position in the new content of `index`,
+        a position in the displayed text before the change.
+        """
+
+        _text, prefix_length, caret_pos, edit_length = self.displayed
+
+        # A position in the content with the composed text inserted at the caret.
+        pos = self.unmask(index) - prefix_length
+
+        text = self.filter_text(self.edit_text)
+        start, end = self.get_selection() or (caret_pos, caret_pos)
+
+        interface = renpy.display.interface
+        interface.text_editing = None
+        interface.set_text_editing_candidates(None)
+        pygame.key.clear_composition()
+
+        if text:
+            self.replace_selection(text, "insert")
+        else:
+            self.update_text(self.content, self.editable)
+            end = start
+
+        # Positions in the composed text are kept within the inserted text.
+        if caret_pos < pos < caret_pos + edit_length:
+            return start + min(pos - caret_pos, len(text))
+
+        if pos >= caret_pos + edit_length:
+            pos -= edit_length
+
+        # pos is now a position in the old content. Move it past the change.
+        if pos <= start:
+            rv = pos
+        elif pos >= end:
+            rv = pos - (end - start) + len(text)
+        else:
+            rv = start + len(text)
+
+        return renpy.text.edit.snap_grapheme(self.content, rv)
+
+    def editing_action(self, x: int, y: int) -> Any:
+        """
+        Returns the action of the button that a click at (`x`, `y`) on this input clicks, if that
+        action only makes this input editable, as Toggle() and Enable() actions of its value do.
+        Otherwise, returns None.
+        """
+
+        if self.value is None or self.caret_map is None or not self.inside(x, y):
+            return None
+
+        action = getattr(renpy.display.focus.get_focused(), "action", None)
+        actions = action if isinstance(action, (list, tuple)) else [action]
+
+        if not actions:
+            return None
+
+        for a in actions:
+            if getattr(a, "input_value", None) != self.value:
+                return None
+
+            if getattr(a, "action", None) not in ("enable", "toggle"):
+                return None
+
+        return action
+
+    def start_editing(self, action: Any) -> None:
+        """
+        Runs `action`, the action of the button around this input that makes it editable,
+        and makes this input editable now, rather than when the interaction restarts.
+        This lets the click that made it editable place the caret, as clicking on a text box does in other programs.
+        """
+
+        focused = renpy.display.focus.get_focused()
+
+        if focused is not None:
+            renpy.exports.play(focused.style.activate_sound)
+
+        run(action)
+
+        # The caret map of the last render is kept, as the displayed text doesn't change when the input becomes
+        # editable: the caret is drawn over the text.
+        self.update_text(self.content, True)
+
+    def click_to_edit(self, ev: renpy.pygame.event.EventType, x: int, y: int) -> bool:
+        """
+        Called with events while this input isn't editable. When the mouse is pressed on it, and that
+        clicks a button that makes it editable, makes it editable and returns true, so that the press
+        places the caret and dragging selects text. Otherwise, returns false.
+        """
+
+        if ev.type != pygame.MOUSEBUTTONDOWN or ev.button != 1:
+            return False
+
+        action = self.editing_action(x, y)
+
+        if action is None:
+            return False
+
+        if getattr(ev, "touch", False):
+            # A touch may become a drag that scrolls, so the input is made editable when the finger is lifted,
+            # if the touch was a tap. The press is left to the button and any viewport around the input.
+            self.touch_start = (x, y, getattr(ev, "clicks", 1), False)
+            self.touch_action = action
+            return False
+
+        self.start_editing(action)
+        return True
+
+    def end_drag(self) -> None:
+        """
+        Stops selecting text with the mouse.
+        """
+
+        if self.drag_unit is not None:
+            # Render again without the focus region.
+            self.drag_unit = None
+            renpy.display.render.redraw(self, 0)
+
+        if renpy.display.focus.get_grab() is self:
+            renpy.display.focus.set_grab(None)
+
+    def mouse_event(self, ev: renpy.pygame.event.EventType, x: int, y: int) -> bool:
+        """
+        Handles selecting text with the mouse. Returns true if the event was used.
+        """
+
+        if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
+            if self.caret_map is None or not self.inside(x, y):
+                return False
+
+            # The press is on this input, so it doesn't end editing.
+            global input_press_position
+            input_press_position = None
+
+            clicks = getattr(ev, "clicks", 1)
+
+            if getattr(ev, "touch", False):
+                # On a touch screen, dragging scrolls, and text isn't selected by dragging.
+                # A touch acts when the finger is lifted without moving, as a tap.
+                self.end_drag()
+                self.touch_start = (x, y, clicks, False)
+                return True
+
+            self.touch_start = None
+
+            self.drag_unit, self.drag_origin = self.click(
+                x, y, clicks, extend=bool(pygame.key.get_mods() & pygame.KMOD_SHIFT)
+            )
+
+            # The click redraws the input, which then adds the focus that keeps
+            # the grab. See render.
+            renpy.display.focus.set_grab(self)
+            return True
+
+        if self.touch_start is not None:
+            start_x, start_y, clicks, moved = self.touch_start
+
+            if ev.type == pygame.MOUSEMOTION:
+                if math.hypot(x - start_x, y - start_y) >= renpy.config.viewport_drag_radius:
+                    self.touch_start = (start_x, start_y, clicks, True)
+
+                return False
+
+            if ev.type == pygame.MOUSEBUTTONUP and ev.button == 1:
+                self.touch_start = None
+                action, self.touch_action = self.touch_action, None
+
+                if action is not None:
+                    # The input isn't editable. After a drag, the release is left to the button,
+                    # as it was before the touch reached this input.
+                    if moved:
+                        return False
+
+                    self.start_editing(action)
+
+                if not moved and self.caret_map is not None:
+                    self.click(x, y, clicks)
+
+                # The release is used even after a drag,
+                # so that a button around the input isn't clicked.
+                return True
+
+            return False
+
+        if self.drag_unit is None:
+            return False
+
+        if ev.type == pygame.MOUSEBUTTONUP and ev.button == 1:
+            self.end_drag()
+            return True
+
+        if ev.type == pygame.MOUSEMOTION:
+            # The button may have been released while the input could not see
+            # the event, for example during another interaction.
+            buttons = getattr(ev, "buttons", None)
+
+            if buttons is not None and not buttons[0]:
+                self.end_drag()
+                return False
+
+            if self.caret_map is None:
+                return True
+
+            pos = self.from_displayed(self.caret_map.index_at(x, y))
+            origin_start, origin_end = self.drag_origin
+
+            if self.drag_unit == "char":
+                self.select(origin_start, pos)
+            else:
+                if self.drag_unit == "word":
+                    start, end = self.word_at(pos)
+                else:
+                    start, end = renpy.text.edit.line_at(self.content, pos)
+
+                if pos < origin_start:
+                    self.select(origin_end, start)
+                elif pos > origin_end:
+                    self.select(origin_start, end)
+                else:
+                    self.select(origin_start, origin_end)
+
+            return True
+
+        return False
+
     def event(self, ev, x, y, st):
         self.st = st
         self.old_caret_pos = self.caret_pos
+        self.old_anchor_pos = self.anchor_pos
 
         if not self.editable:
-            return None
+            # A tap that may make this input editable.
+            if self.touch_action is not None:
+                if self.mouse_event(ev, x, y):
+                    raise renpy.display.core.IgnoreEvent()
+
+                return None
+
+            if not self.click_to_edit(ev, x, y):
+                return None
 
         edit_controls = any([
             map_event(ev, "input_jump_word_left"),
             map_event(ev, "input_jump_word_right"),
+            map_event(ev, "input_select_word_left"),
+            map_event(ev, "input_select_word_right"),
             map_event(ev, "input_delete_word"),
+            map_event(ev, "input_delete_word_right"),
             map_event(ev, "input_delete_full"),
+            map_event(ev, "input_paragraph_up"),
+            map_event(ev, "input_paragraph_down"),
+            map_event(ev, "input_select_paragraph_up"),
+            map_event(ev, "input_select_paragraph_down"),
         ])
 
         if (
@@ -1739,25 +2706,40 @@ class Input(renpy.text.text.Text):
 
             return None
 
-        l = len(self.content)
+        if self.mouse_event(ev, x, y):
+            raise renpy.display.core.IgnoreEvent()
+
+        content = self.content
+        caret_pos = self.caret_pos
+        selection = self.get_selection()
 
         raw_text = None
 
-        if map_event(ev, "input_backspace"):
-            if self.content and self.caret_pos > 0:
-                content = self.content[0 : self.caret_pos - 1] + self.content[self.caret_pos : l]
-                self.caret_pos -= 1
-                self.update_text(content, self.editable)
+        # The caret movements. The select_ events are checked first, as the
+        # keys of the others also match with shift held.
+        for select_name, move_name, arrow in INPUT_MOVES:
+            if arrow and not self.arrowkeys:
+                continue
 
-            renpy.display.render.redraw(self, 0)
+            if map_event(ev, select_name):
+                select = True
+            elif map_event(ev, move_name):
+                select = False
+            else:
+                continue
+
+            if move_name not in ("input_up", "input_down"):
+                self.goal_x = None
+
+            self.set_caret(self.move_pos(move_name, select), select=select)
+            raise renpy.display.core.IgnoreEvent()
+
+        if map_event(ev, "input_backspace"):
+            self.delete(renpy.text.edit.prev_grapheme(content, caret_pos), caret_pos, "backspace")
             raise renpy.display.core.IgnoreEvent()
 
         elif self.multiline and map_event(ev, "input_next_line"):
-            content = self.content[: self.caret_pos] + "\n" + self.content[self.caret_pos :]
-            self.caret_pos += 1
-            self.update_text(content, self.editable)
-
-            renpy.display.render.redraw(self, 0)
+            self.replace_selection("\n", "insert")
             raise renpy.display.core.IgnoreEvent()
 
         elif map_event(ev, "input_enter"):
@@ -1780,123 +2762,77 @@ class Input(renpy.text.text.Text):
             if not self.changed:
                 return content
 
-        elif map_event(ev, "input_left") and self.arrowkeys:
-            if self.caret_pos > 0:
-                self.caret_pos -= 1
-                self.update_text(self.content, self.editable)
-
-            renpy.display.render.redraw(self, 0)
-            raise renpy.display.core.IgnoreEvent()
-
-        elif map_event(ev, "input_jump_word_left") and self.arrowkeys:
-            if self.caret_pos > 0:
-                space_pos = 0
-                for item in re.finditer(r"\s+", self.content[: self.caret_pos]):
-                    _start, end = item.span()
-                    if end != self.caret_pos:
-                        space_pos = end
-                self.caret_pos = space_pos
-                self.update_text(self.content, self.editable)
-
-            renpy.display.render.redraw(self, 0)
-            raise renpy.display.core.IgnoreEvent()
-
-        elif map_event(ev, "input_right") and self.arrowkeys:
-            if self.caret_pos < l:
-                self.caret_pos += 1
-                self.update_text(self.content, self.editable)
-
-            renpy.display.render.redraw(self, 0)
-            raise renpy.display.core.IgnoreEvent()
-
-        elif map_event(ev, "input_jump_word_right") and self.arrowkeys:
-            if self.caret_pos < l:
-                space_pos = l
-                for item in re.finditer(r"\s+", self.content[self.caret_pos + 1 :]):
-                    start, end = item.span()
-                    space_pos = end
-                    break
-                self.caret_pos = min(space_pos + self.caret_pos + 1, l)
-                self.update_text(self.content, self.editable)
-
-            renpy.display.render.redraw(self, 0)
-            raise renpy.display.core.IgnoreEvent()
-
-        elif map_event(ev, "input_up") and self.arrowkeys:
-            above = self.get_caret_above_below_pos()[0]
-
-            if above is not None:
-                self.caret_pos = above
-                self.update_text(self.content, self.editable)
-
-            renpy.display.render.redraw(self, 0)
-            raise renpy.display.core.IgnoreEvent()
-
-        elif map_event(ev, "input_down") and self.arrowkeys:
-            below = self.get_caret_above_below_pos()[1]
-
-            if below is not None:
-                self.caret_pos = below
-                self.update_text(self.content, self.editable)
-
-            renpy.display.render.redraw(self, 0)
+        elif map_event(ev, "input_select_all"):
+            self.select(0, len(content))
             raise renpy.display.core.IgnoreEvent()
 
         elif map_event(ev, "input_delete"):
-            if self.caret_pos < l:
-                content = self.content[0 : self.caret_pos] + self.content[self.caret_pos + 1 : l]
-                self.update_text(content, self.editable)
-
-            renpy.display.render.redraw(self, 0)
+            self.delete(caret_pos, renpy.text.edit.next_grapheme(content, caret_pos), "delete")
             raise renpy.display.core.IgnoreEvent()
 
         elif map_event(ev, "input_delete_word"):
-            if self.caret_pos <= l:
-                space_pos = 0
-                for item in re.finditer(r"\s+", self.content[: self.caret_pos]):
-                    start, end = item.span()
-                    if end != self.caret_pos:
-                        space_pos = end
-                content = self.content[0:space_pos] + self.content[self.caret_pos : l]
-                self.caret_pos = space_pos
-                self.update_text(content, self.editable)
+            self.delete(self.word_left(caret_pos), caret_pos)
+            raise renpy.display.core.IgnoreEvent()
 
-            renpy.display.render.redraw(self, 0)
+        elif map_event(ev, "input_delete_word_right"):
+            self.delete(caret_pos, self.word_right(caret_pos))
             raise renpy.display.core.IgnoreEvent()
 
         elif map_event(ev, "input_delete_full"):
-            if self.caret_pos <= l:
-                content = self.content[self.caret_pos : l]
-                self.caret_pos = 0
-                self.update_text(content, self.editable)
-
-            renpy.display.render.redraw(self, 0)
+            self.delete(self.line_pos(False), caret_pos)
             raise renpy.display.core.IgnoreEvent()
 
-        elif map_event(ev, "input_home"):
-            self.caret_pos = 0
-            self.update_text(self.content, self.editable)
-            renpy.display.render.redraw(self, 0)
+        elif map_event(ev, "input_undo"):
+            self.undo()
             raise renpy.display.core.IgnoreEvent()
 
-        elif map_event(ev, "input_end"):
-            self.caret_pos = l
-            self.update_text(self.content, self.editable)
-            renpy.display.render.redraw(self, 0)
+        elif map_event(ev, "input_redo"):
+            self.redo()
+            raise renpy.display.core.IgnoreEvent()
+
+        elif self.copypaste and map_event(ev, "input_cut"):
+            # Text hidden by a mask, like a password, is not copied.
+            if selection and self.mask is None:
+                text = self.get_selected_text()
+                pygame.scrap.put(pygame.scrap.SCRAP_TEXT, text.encode("utf-8"))
+                self.replace_selection("")
+
             raise renpy.display.core.IgnoreEvent()
 
         elif self.copypaste and map_event(ev, "input_copy"):
-            text = self.content.encode("utf-8")
-            pygame.scrap.put(pygame.scrap.SCRAP_TEXT, text)
+            # With nothing selected, everything is copied.
+            # Text hidden by a mask, like a password, is not copied.
+            if self.mask is None:
+                text = self.get_selected_text() if selection else self.content
+                pygame.scrap.put(pygame.scrap.SCRAP_TEXT, text.encode("utf-8"))
+
             raise renpy.display.core.IgnoreEvent()
 
         elif self.copypaste and map_event(ev, "input_paste"):
             text = pygame.scrap.get(pygame.scrap.SCRAP_TEXT)
+
+            if text is None:
+                raise renpy.display.core.IgnoreEvent()
+
             text = text.decode("utf-8")
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
+
             raw_text = ""
             for c in text:
-                if ord(c) >= 32:
+                if ord(c) >= 32 or (c == "\n" and self.multiline):
                     raw_text += c
+
+            text = self.filter_text(raw_text)
+
+            # Pasting nothing, as when every character is filtered out,
+            # leaves the selection in place.
+            if text:
+                if self.history is not None:
+                    self.history.end_group()
+
+                self.replace_selection(text)
+
+            raise renpy.display.core.IgnoreEvent()
 
         elif ev.type == pygame.TEXTEDITING:
             self.update_text(self.content, self.editable, check_size=True)
@@ -1917,44 +2853,10 @@ class Input(renpy.text.text.Text):
                 raise renpy.display.core.IgnoreEvent()
 
         if raw_text is not None:
-            text = ""
-
-            for c in raw_text:
-                # Allow is given
-                if self.allow:
-                    # Allow is regex
-                    if isinstance(self.allow, re.Pattern):
-                        # Character doesn't match
-                        if self.allow.search(c) is None:
-                            continue
-
-                    # Allow is string
-                    elif c not in self.allow:
-                        continue
-
-                # Exclude is given
-                if self.exclude:
-                    # Exclude is regex
-                    if isinstance(self.exclude, re.Pattern):
-                        # Character matches
-                        if self.exclude.search(c) is not None:
-                            continue
-
-                    # Exclude is string
-                    elif c in self.exclude:
-                        continue
-
-                text += c
-
-            if self.length:
-                remaining = self.length - len(self.content)
-                text = text[:remaining]
+            text = self.filter_text(raw_text)
 
             if text:
-                content = self.content[0 : self.caret_pos] + text + self.content[self.caret_pos : l]
-                self.caret_pos += len(text)
-
-                self.update_text(content, self.editable, check_size=True)
+                self.replace_selection(text, "insert")
 
             raise renpy.display.core.IgnoreEvent()
 
@@ -1999,10 +2901,86 @@ class Input(renpy.text.text.Text):
 
         rv = super(Input, self).render(width, height, st, at)
 
+        self.render_size = (max(rv.width, self.pixel_width or 0), rv.height)
+
+        # An input with a value that isn't editable keeps its map too, as a click can make it editable.
+        # See start_editing.
+        layout = self.get_layout() if (self.editable or self.value is not None) else None
+
+        if layout is None or self.inline_caret():
+            self.caret_map = None
+
+        else:
+            # Building the map takes time proportional to the length of the text,
+            # so it is only rebuilt when the layout or text change,
+            # and not when the caret blinks or moves.
+            text = self.displayed[0]
+
+            if (
+                self.caret_map is None
+                or self.caret_map.layout is not layout
+                or self.caret_map.text != text
+            ):
+                self.caret_map = renpy.text.edit.CaretMap(layout, text)
+
+        if self.caret_map is not None and self.editable:
+            # Render the selection under the text and caret above the text
+            text_render = rv
+            rv = renpy.display.render.Render(text_render.width, text_render.height)
+
+            self.render_selection(rv, st, at)
+            rv.blit(text_render, (0, 0))
+            self.render_caret(rv, width, st, at)
+
+            # While the mouse is selecting text, the input holds the focus grab,
+            # so that an enclosing viewport doesn't scroll and gestures aren't
+            # recognized. The grab is dropped unless its holder adds a focus, as
+            # Drag and AreaPicker do. Nothing takes the focus while the grab is
+            # held, so this region is never focused.
+            if self.drag_unit is not None:
+                rv.add_focus(self, None, 0, 0, rv.width, rv.height)
+
         if self.editable:
             rv.text_input = True
 
         return rv
+
+    def render_selection(self, rv: renpy.display.render.Render, st: float, at: float) -> None:
+        """
+        Draws the selection style property behind the selected text in `rv`.
+        """
+
+        selection = self.get_selection()
+        highlight = self.style.selection
+
+        if selection is None or highlight is None:
+            return
+
+        start = self.to_displayed(selection[0])
+        end = self.to_displayed(selection[1])
+
+        for x, y, w, h in self.caret_map.selection_rects(start, end):
+            cr = renpy.display.render.render(highlight, w, h, st, at)
+            rv.subpixel_blit(cr, (x, y), focus=False, main=False)
+
+    def render_caret(self, rv: renpy.display.render.Render, width: float, st: float, at: float) -> None:
+        """
+        Draws the caret over the text in `rv`, at its position in the line it is on,
+        placed within the height of that line by its position properties.
+        """
+
+        caret = self.style.caret
+
+        if caret is None:
+            caret = self.caret
+
+        # The caret goes after text being composed with an input method.
+        x, y, line_height = self.caret_map.position(self.to_displayed(self.caret_pos, after_edit=True))
+
+        cr = renpy.display.render.render(caret, width, line_height, st, at)
+        xo, yo = renpy.display.displayable.place(cr.width, line_height, cr.width, cr.height, caret.get_placement())
+
+        rv.subpixel_blit(cr, (x + xo, y + yo), focus=False, main=False)
 
 
 # A map from adjustment to lists of displayables that want to be redrawn

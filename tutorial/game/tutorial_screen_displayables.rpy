@@ -31,6 +31,9 @@ label screen_displayables_menu:
         "Bars.":
             call bar_displayables from _call_bar_displayables
 
+        "Text inputs.":
+            call input_displayables from _call_input_displayables
+
         "Viewports.":
             call viewport_displayables from _call_viewport_displayables
 
@@ -628,6 +631,99 @@ label bar_displayables:
     hide example
     return
 
+
+
+label input_displayables:
+
+    example large:
+        screen input_example():
+            default name = "Eileen"
+
+            frame:
+                xalign 0.5 ypos 50
+                xsize 500
+
+                input:
+                    value ScreenVariableInputValue("name")
+
+    e "The input displayable lets the player type text into a screen."
+    e "The InputValue gives the box its starting text, and stores the text as the player changes it."
+
+    e "Here the text is stored in the 'name' screen variable."
+    e "Other input values can store it in a global variable, or in a field of an object. They're listed {a=https://www.renpy.org/doc/html/screen_actions.html#input-values}in the Ren'Py documentation{/a}."
+
+    e "The player can use the keyboard and mouse to select and edit text, and they can undo their changes."
+
+    example large:
+        screen notes_example():
+            default notes = "Buy milk.\nFeed the cat."
+
+            frame:
+                xalign 0.5 ypos 50
+                xsize 500
+
+                input:
+                    value ScreenVariableInputValue("notes")
+                    multiline True
+                    copypaste True
+
+    e "The multiline property lets the text have more than one line."
+    e "Shift+Enter starts a new line, since Enter is used to finish typing."
+    e "Text that's wider than the input wraps onto the next line."
+
+    e "The copypaste property lets the player cut, copy, and paste text, using the same keys as in other programs."
+
+    example large:
+        screen password_example():
+            default password = ""
+
+            frame:
+                xalign 0.5 ypos 50
+                xsize 500
+
+                input:
+                    value ScreenVariableInputValue("password")
+                    mask "•"
+                    length 20
+
+    e "The mask property shows each character as the mask, so the text can't be read over the player's shoulder."
+    e "Text hidden by a mask is never copied to the clipboard."
+
+    e "The length property limits how many characters can be typed."
+    e "The allow and exclude properties choose which characters can be typed."
+
+    example large:
+        screen toggle_input_example():
+            default first = "Eileen"
+            default last = "Sylvie"
+            default first_value = ScreenVariableInputValue("first", default=False)
+            default last_value = ScreenVariableInputValue("last", default=False)
+
+            frame:
+                xalign 0.5 ypos 50
+                background "#555"
+
+                vbox:
+                    spacing 10
+
+                    button:
+                        xsize 200
+                        action first_value.Toggle()
+                        input value first_value xfill True
+                        background "#000"
+
+                    button:
+                        xsize 200
+                        action last_value.Toggle()
+                        input value last_value xfill True
+                        background "#000"
+
+    e "Only one input can be typed into at a time. When a screen has several, give each input value default=False, so that it isn't editable to start with, and put each input in a button whose action toggles it."
+
+    e "Clicking a button makes its input editable. Clicking the text then places the caret, while clicking anywhere else stops editing. The page names of the save and load screens work this way."
+
+    hide example
+    return
 
 
 label imagemap_displayables:
