@@ -106,6 +106,9 @@ Idle CPU usage no longer grows each time the game is reloaded, the language chan
 
 Changing the language correctly re-applies :var:`config.tts_substitutions`.
 
+On the web, games with many script files load faster. While loading, Ren'Py yields to the browser at most about once
+every 15 milliseconds, instead of up to twice for every script file.
+
 :func:`renpy.invoke_in_new_context` restores dynamic variables when the function returns, instead of leaking them
 into the calling context, which could leave history recording off or overlays hidden after a yes/no prompt.
 

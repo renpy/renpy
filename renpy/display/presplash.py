@@ -46,6 +46,34 @@ progress_bar = None
 # The start time.
 start_time = time.time()
 
+# The time.perf_counter() value when the last yield to the browser returned, or None if there hasn't been one.
+last_yield_time: float | None = None
+
+# The minimum time, in seconds, between yields to the browser that aren't forced.
+YIELD_INTERVAL = 0.015
+
+
+def yield_to_browser(force: bool = False) -> None:
+    """
+    On the web, yields to the browser, so that it can update the page and handle events.
+
+    Unless `force` is true, this does nothing if the last yield was YIELD_INTERVAL seconds ago or less. This combines
+    the yields that loading makes for each script file, which would otherwise spend most of the loading time waiting for
+    the browser. Loops that only wait for time to pass should force the yield.
+    """
+
+    global last_yield_time
+
+    if not renpy.emscripten:
+        return
+
+    if not force and last_yield_time is not None and time.perf_counter() - last_yield_time <= YIELD_INTERVAL:
+        return
+
+    emscripten.sleep(0)
+
+    last_yield_time = time.perf_counter()
+
 
 class ProgressBar(object):
     def __init__(self, foreground, background):
@@ -149,14 +177,18 @@ pump_clock = 21
 pump_total = 0
 
 
-def pump_window():
+def pump_window(force_yield: bool = False) -> None:
+    """
+    Keeps the presplash responsive: yields to the browser on the web (see yield_to_browser, which `force_yield` is passed
+    to), and on desktop handles window events and redraws the progress bar at most 24 times a second.
+    """
+
     global last_pump_time
     global pump_count, pump_total
 
     pump_count += 1
 
-    if renpy.emscripten:
-        emscripten.sleep(0)
+    yield_to_browser(force=force_yield)
 
     if window is None:
         return
@@ -221,7 +253,8 @@ def sleep():
     end_time = start_time + renpy.config.minimum_presplash_time
 
     while end_time - time.time() > 0:
-        pump_window()
+        # This loop only waits, so yield every time, rather than spinning between combined yields.
+        pump_window(force_yield=True)
 
 
 progress_kind = None
@@ -258,4 +291,4 @@ def progress(kind, done, total):
 
     emscripten.run_script(r"""progress(%d, %d);""" % (done, total))
 
-    emscripten.sleep(0)
+    yield_to_browser()
