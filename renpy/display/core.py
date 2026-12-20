@@ -1840,8 +1840,7 @@ class Interface:
         rv = {}
 
         for layer in renpy.display.scenelists.layers:
-            d = scene_lists.make_layer(layer, self.layer_properties[layer])
-            rv[layer] = scene_lists.transform_layer(layer, d)
+            rv[layer] = scene_lists.build_layer(layer, self.layer_properties[layer])
 
         root = renpy.display.layout.MultiBox(layout="fixed")
         root.layers = {}

@@ -58,6 +58,9 @@ Idle CPU usage no longer grows each time the game is reloaded, the language chan
 
 Changing the language correctly re-applies :var:`config.tts_substitutions`.
 
+A :func:`Layer` that hasn't been shown can be rendered, such as with :func:`renpy.render_to_surface`, and displays the
+current contents of the layer, instead of raising an AttributeError.
+
 On the web, games with many script files load faster. While loading, Ren'Py yields to the browser at most about once
 every 15 milliseconds, instead of up to twice for every script file.
 

@@ -2716,10 +2716,24 @@ class Layer(AdjustTimes):
 
         An entry in config.layer_clipping will cause this option to be
         ignored, and clipping to occur as specified by that config.
+
+    A Layer that is rendered without being shown, such as with
+    :func:`renpy.render_to_surface`, displays the contents of the layer
+    at the time it is rendered, without any transition that is in
+    progress on the layer.
     """
 
     # Used to store layer_transitions when processing this layer.
     layers = {}
+
+    start_time = None
+    "When the layer's contents were added, in the shown timebase, or None for the start of the interaction."
+
+    anim_time = None
+    "When the layer's contents were added, in the animation timebase, or None for the start of the interaction."
+
+    _showing_current_layer = False
+    "True if add_current_layer added the child, so it's replaced each time the Layer is rendered."
 
     def __init__(self, layer, **properties):
         self.layer = layer
@@ -2731,10 +2745,59 @@ class Layer(AdjustTimes):
     def add(self, d, st=None, at=None):
         self._clear()
 
+        self._showing_current_layer = False
         self.start_time = st
         self.anim_time = at
 
         super(Layer, self).add(d)
+
+    def add_current_layer(self):
+        """
+        Adds the current contents of the layer, with its layer and camera
+        transforms, as the child. This is used when the Layer is rendered
+        without being shown, so an interaction hasn't added the contents.
+        Transforms the interactions use are left unchanged.
+        """
+
+        if self.layer not in renpy.display.scenelists.layers:
+            self.set_current_layer_child(Null())
+            return
+
+        # Things shown since the last interaction don't have a time yet, and
+        # would otherwise take the time the last interaction started. They're
+        # given the time of this frame, so their animations start at 0, as they
+        # will when the next interaction shows them.
+        d = renpy.game.context().scene_lists.build_layer(
+            self.layer,
+            renpy.game.interface.layer_properties[self.layer],
+            update=False,
+            start_time=renpy.game.interface.frame_time,
+        )
+
+        self.set_current_layer_child(d)
+
+    def set_current_layer_child(self, d):
+        """
+        Makes `d`, built by add_current_layer, the only child. Unlike add, this
+        doesn't queue a redraw, as it's called while rendering, and a redraw
+        would render the Layer, and so rebuild the child, every frame.
+        """
+
+        self.children = self._list_type()
+        self.children.append(d)
+        self.child = d
+        self.offsets = self._list_type()
+
+        self.start_time = None
+        self.anim_time = None
+
+        self._showing_current_layer = True
+
+    def render(self, w, h, st, at):
+        if (self.child is None) or self._showing_current_layer:
+            self.add_current_layer()
+
+        return super().render(w, h, st, at)
 
     def visit_all(self, callback, seen=None):
         # Call on self first, as it could be replacing the child.
