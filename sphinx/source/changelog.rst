@@ -42,6 +42,9 @@ Studio Code support.
 Fixes
 -----
 
+Autosaves happen while something on screen animates every frame, such as a looping transform, a movie, or
+particles, instead of being skipped because their screenshot timed out.
+
 Each check for new events asks the operating system for input once, instead of asking again for every queued event,
 which could slow the game down during fast mouse or controller input.
 

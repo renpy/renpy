@@ -22,7 +22,8 @@
 """
 Tests for renpy/display/core.py: the cooperative tasks the Interface runs while idle, how it removes the
 presplash after drawing the first frame, how the window geometry is held back until it is stable, how long the
-mobile reload save is kept after the app returns to the foreground, and when queued mouse motion holds back a redraw.
+mobile reload save is kept after the app returns to the foreground, when queued mouse motion holds back a redraw, and
+answering background screenshot requests while the screen redraws every frame.
 """
 
 from types import SimpleNamespace
@@ -433,3 +434,71 @@ def test_motion_blocks_redraw(motion_queue, queued: list[str], taken_since_draw:
         interface.event_peek(sleep=False)
 
     assert interface.motion_blocks_redraw() is blocks
+
+
+################################################################################
+# Interface.event_poll: answering background screenshot requests
+################################################################################
+
+
+@pytest.mark.parametrize("pushed", [False, True], ids=["queue", "pushed-event"])
+def test_event_poll_answers_background_screenshot(mocker, pushed: bool) -> None:
+    """
+    While the screen redraws every frame, the interaction loop gets events only from event_poll, so event_poll must
+    answer a background thread's screenshot request, or an autosave taken during an animation times out. The request
+    is answered whether the event comes from the queue or was pushed back by event_peek. There is no window, so the
+    OpenGL context check doesn't hold the request back.
+    """
+
+    mocker.patch.object(renpy, "emscripten", False)
+    mocker.patch.object(core.pygame.display, "get_window", return_value=None)
+    draw = mocker.patch.object(renpy.display, "draw")
+    draw.screenshot.return_value = "surface"
+
+    interface = Interface.__new__(Interface)
+    interface.pushed_event = SimpleNamespace(type=core.pygame.USEREVENT) if pushed else None
+    interface.surftree = "surftree"
+    interface.bgscreenshot_needed = True
+    interface.bgscreenshot_surface = None
+    interface.bgscreenshot_event = core.threading.Event()
+
+    interface.event_poll()
+
+    assert interface.bgscreenshot_event.is_set()
+    assert interface.bgscreenshot_surface == "surface"
+    assert not interface.bgscreenshot_needed
+
+
+def test_background_screenshot_waits_for_gl_context(mocker) -> None:
+    """
+    A background screenshot request isn't answered while the OpenGL window has no current context, as when Android
+    releases it while pausing the app: reading back the screen then would give a blank or garbage image. The request
+    stays pending, so it's answered once the context is back, or times out.
+    """
+
+    mocker.patch.object(renpy, "emscripten", False)
+    draw = mocker.patch.object(renpy.display, "draw")
+    window = mocker.Mock()
+    window.get_window_flags.return_value = core.pygame.WINDOW_OPENGL
+    mocker.patch.object(core.pygame.display, "get_window", return_value=window)
+    context = mocker.patch.object(core.pygame.display, "gl_has_current_context", return_value=False)
+
+    interface = Interface.__new__(Interface)
+    interface.pushed_event = None
+    interface.surftree = "surftree"
+    interface.bgscreenshot_needed = True
+    interface.bgscreenshot_surface = None
+    interface.bgscreenshot_event = core.threading.Event()
+
+    interface.event_poll()
+
+    assert not interface.bgscreenshot_event.is_set()
+    assert interface.bgscreenshot_needed
+    draw.screenshot.assert_not_called()
+
+    context.return_value = True
+    draw.screenshot.return_value = "surface"
+    interface.event_poll()
+
+    assert interface.bgscreenshot_event.is_set()
+    assert interface.bgscreenshot_surface == "surface"
