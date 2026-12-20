@@ -42,6 +42,10 @@ Studio Code support.
 Fixes
 -----
 
+:func:`im.Blur` correctly blurs small images, and images cropped with :func:`im.Crop`, instead of reading and
+writing memory outside the image, which could crash the game or blur the wrong pixels. Very large blur radii are
+capped at 4096.
+
 Autosaves happen while something on screen animates every frame, such as a looping transform, a movie, or
 particles, instead of being skipped because their screenshot timed out.
 

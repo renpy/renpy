@@ -3,6 +3,7 @@
 #include <renpy/pygame/surface_api.h>
 #include <stdio.h>
 #include <math.h>
+#include <stddef.h>
 
 // Shows how to do this.
 #if SDL_BYTEORDER == SDL_BIG_ENDIAN
@@ -540,6 +541,16 @@ void linmap24_core(PyObject *pysrc,
  *      https://www.peterkovesi.com/papers/FastGaussianSmoothing.pdf
  */
 void blur_filters(float sigma, int n, int *wl, int *wu, int *m) {
+    // Clamp the radius, which also replaces NaN, so the widths and the
+    // arithmetic on them stay in the range of an int.
+    if (!(sigma <= 4096)) {
+        sigma = 4096;
+    }
+
+    if (sigma < 0) {
+        sigma = 0;
+    }
+
     *wl = (int) floor(sqrt(12 * sigma * sigma / n + 1));
     if (*wl % 2 == 0) (*wl)--;
     *wu = *wl + 2;
@@ -555,7 +566,9 @@ void blur_filters(float sigma, int n, int *wl, int *wu, int *m) {
  * are AF widths as described by blur_filters. Box blurs are performed
  * using two passes of a one-dimensional blur, on the x and y axes
  * respectively. The pywrk surface is used to hold intermediate results
- * only and should not be treated as valid output.
+ * only and should not be treated as valid output. pysrc may have a
+ * different pitch from the others, but no two surfaces may overlap.
+ * Radii above 4096 are treated as 4096.
  * ref: Ivan Kutskir, "Fastest Gaussian Blur (in linear time)", 2013
  *      http://blog.ivank.net/fastest-gaussian-blur.html
  */
@@ -616,10 +629,96 @@ void blur24_core(PyObject *pysrc,
 }
 
 /*
+ * The largest radius the one-dimensional blurs use. Larger radii are
+ * clamped to it, which keeps the integer sums and divisors in range.
+ */
+#define LINBLUR_MAX_RADIUS 16384
+
+static int linblur_clamp_radius(int radius) {
+    if (radius < 0) {
+        return 0;
+    }
+
+    if (radius > LINBLUR_MAX_RADIUS) {
+        return LINBLUR_MAX_RADIUS;
+    }
+
+    return radius;
+}
+
+/*
+ * Returns true if the accumulator loops of the one-dimensional blurs
+ * can handle a line of cols pixels with this radius. They read and
+ * write only inside the line when the kernel fits in it.
+ */
+static int linblur_use_fast(int radius, int cols) {
+    return 2 * radius + 1 <= cols;
+}
+
+/*
+ * Blurs one line of cols pixels, of bpp bytes each, when the kernel is
+ * wider than the line. Pixels past either end of the line count as
+ * copies of the end pixel, as in the accumulator loops, so the result
+ * matches what those loops would produce if they could run. The steps
+ * are the distances in bytes between consecutive pixels of the line.
+ * Reads and writes only the cols pixels of each line.
+ */
+static void linblur_line_slow(const unsigned char *src,
+                              ptrdiff_t src_step,
+                              unsigned char *dst,
+                              ptrdiff_t dst_step,
+                              int cols,
+                              int bpp,
+                              int radius) {
+
+    int divisor = radius * 2 + 1;
+    int last = cols - 1;
+
+    for (int ch = 0; ch < bpp; ch++) {
+        const unsigned char *s = src + ch;
+        unsigned char *d = dst + ch;
+
+        // The sum for pixel 0: radius + 1 copies of the first pixel,
+        // then pixels 1 to radius, with the last pixel repeated past
+        // the end of the line.
+        int sum = (radius + 1) * s[0];
+        int inside = radius < last ? radius : last;
+
+        for (int k = 1; k <= inside; k++) {
+            sum += s[k * src_step];
+        }
+
+        if (radius > last) {
+            sum += (radius - last) * s[last * src_step];
+        }
+
+        for (int c = 0; c < cols; c++) {
+            d[c * dst_step] = sum / divisor;
+
+            int add = c + radius + 1;
+            int sub = c - radius;
+
+            if (add > last) {
+                add = last;
+            }
+
+            if (sub < 0) {
+                sub = 0;
+            }
+
+            sum += s[add * src_step] - s[sub * src_step];
+        }
+    }
+}
+
+/*
  * This expects pysrc and pydst to be surfaces of the same size. It
  * implements a linear time one-dimensional blur using accumulators,
  * with a sample size of twice the radius plus one. It can operate in
- * both the x and y axes.
+ * both the x and y axes. Pixels past the edges count as copies of the
+ * edge pixel, so any radius works; radii are clamped to
+ * LINBLUR_MAX_RADIUS. The surfaces may have different pitches, but
+ * must not overlap.
  */
 void linblur32_core(PyObject *pysrc,
                     PyObject *pydst,
@@ -632,7 +731,8 @@ void linblur32_core(PyObject *pysrc,
     SDL_Surface *dst;
 
     int rows, cols;
-    int incr, skip;
+    int src_incr, src_skip;
+    int dst_incr, dst_skip;
 
     unsigned char *srcpixels;
     unsigned char *dstpixels;
@@ -642,6 +742,8 @@ void linblur32_core(PyObject *pysrc,
     src = PySurface_AsSurface(pysrc);
     dst = PySurface_AsSurface(pydst);
 
+    radius = linblur_clamp_radius(radius);
+
     Py_BEGIN_ALLOW_THREADS
 
     srcpixels = (unsigned char *) src->pixels;
@@ -649,14 +751,33 @@ void linblur32_core(PyObject *pysrc,
 
     if (vertical) {
         rows = dst->w;
-        skip = 4;
-        incr = dst->pitch - 4;
+        src_skip = 4;
+        src_incr = src->pitch - 4;
+        dst_skip = 4;
+        dst_incr = dst->pitch - 4;
         cols = dst->h;
     } else {
         rows = dst->h;
-        skip = dst->pitch;
-        incr = 0;
+        src_skip = src->pitch;
+        src_incr = 0;
+        dst_skip = dst->pitch;
+        dst_incr = 0;
         cols = dst->w;
+    }
+
+    if (rows <= 0 || cols <= 0) {
+        goto done;
+    }
+
+    if (!linblur_use_fast(radius, cols)) {
+        for (r = 0; r < rows; r++) {
+            linblur_line_slow(
+                srcpixels + (ptrdiff_t) r * src_skip, 4 + src_incr,
+                dstpixels + (ptrdiff_t) r * dst_skip, 4 + dst_incr,
+                cols, 4, radius);
+        }
+
+        goto done;
     }
 
     int divisor = radius * 2 + 1;
@@ -667,9 +788,9 @@ void linblur32_core(PyObject *pysrc,
         unsigned char lr, lg, lb, la;
         unsigned char rr, rg, rb, ra;
 
-        unsigned char *leader = srcpixels + r * skip;
+        unsigned char *leader = srcpixels + (ptrdiff_t) r * src_skip;
         unsigned char *trailer = leader;
-        dstp = dstpixels + r * skip;
+        dstp = dstpixels + (ptrdiff_t) r * dst_skip;
 
         lr = *leader;
         lg = *(leader + 1);
@@ -686,7 +807,7 @@ void linblur32_core(PyObject *pysrc,
             sumg += *leader++;
             sumb += *leader++;
             suma += *leader++;
-            leader += incr;
+            leader += src_incr;
         }
 
         // left side of the kernel is off of the screen.
@@ -695,13 +816,13 @@ void linblur32_core(PyObject *pysrc,
             sumg += *leader++;
             sumb += *leader++;
             suma += *leader++;
-            leader += incr;
+            leader += src_incr;
 
             *dstp++ = sumr / divisor;
             *dstp++ = sumg / divisor;
             *dstp++ = sumb / divisor;
             *dstp++ = suma / divisor;
-            dstp += incr;
+            dstp += dst_incr;
 
             sumr -= lr;
             sumg -= lg;
@@ -717,19 +838,19 @@ void linblur32_core(PyObject *pysrc,
             sumg += *leader++;
             sumb += *leader++;
             suma += *leader++;
-            leader += incr;
+            leader += src_incr;
 
             *dstp++ = sumr / divisor;
             *dstp++ = sumg / divisor;
             *dstp++ = sumb / divisor;
             *dstp++ = suma / divisor;
-            dstp += incr;
+            dstp += dst_incr;
 
             sumr -= *trailer++;
             sumg -= *trailer++;
             sumb -= *trailer++;
             suma -= *trailer++;
-            trailer += incr;
+            trailer += src_incr;
         }
 
         rr = *leader++;
@@ -748,16 +869,17 @@ void linblur32_core(PyObject *pysrc,
             *dstp++ = sumg / divisor;
             *dstp++ = sumb / divisor;
             *dstp++ = suma / divisor;
-            dstp += incr;
+            dstp += dst_incr;
 
             sumr -= *trailer++;
             sumg -= *trailer++;
             sumb -= *trailer++;
             suma -= *trailer++;
-            trailer += incr;
+            trailer += src_incr;
         }
     }
 
+done:
     Py_END_ALLOW_THREADS
 }
 
@@ -772,7 +894,8 @@ void linblur24_core(PyObject *pysrc,
     SDL_Surface *dst;
 
     int rows, cols;
-    int incr, skip;
+    int src_incr, src_skip;
+    int dst_incr, dst_skip;
 
     unsigned char *srcpixels;
     unsigned char *dstpixels;
@@ -782,6 +905,8 @@ void linblur24_core(PyObject *pysrc,
     src = PySurface_AsSurface(pysrc);
     dst = PySurface_AsSurface(pydst);
 
+    radius = linblur_clamp_radius(radius);
+
     Py_BEGIN_ALLOW_THREADS
 
     srcpixels = (unsigned char *) src->pixels;
@@ -789,14 +914,33 @@ void linblur24_core(PyObject *pysrc,
 
     if (vertical) {
         rows = dst->w;
-        skip = 3;
-        incr = dst->pitch - 3;
+        src_skip = 3;
+        src_incr = src->pitch - 3;
+        dst_skip = 3;
+        dst_incr = dst->pitch - 3;
         cols = dst->h;
     } else {
         rows = dst->h;
-        skip = dst->pitch;
-        incr = 0;
+        src_skip = src->pitch;
+        src_incr = 0;
+        dst_skip = dst->pitch;
+        dst_incr = 0;
         cols = dst->w;
+    }
+
+    if (rows <= 0 || cols <= 0) {
+        goto done;
+    }
+
+    if (!linblur_use_fast(radius, cols)) {
+        for (r = 0; r < rows; r++) {
+            linblur_line_slow(
+                srcpixels + (ptrdiff_t) r * src_skip, 3 + src_incr,
+                dstpixels + (ptrdiff_t) r * dst_skip, 3 + dst_incr,
+                cols, 3, radius);
+        }
+
+        goto done;
     }
 
     int divisor = radius * 2 + 1;
@@ -807,9 +951,9 @@ void linblur24_core(PyObject *pysrc,
         unsigned char lr, lg, lb;
         unsigned char rr, rg, rb;
 
-        unsigned char *leader = srcpixels + r * skip;
+        unsigned char *leader = srcpixels + (ptrdiff_t) r * src_skip;
         unsigned char *trailer = leader;
-        dstp = dstpixels + r * skip;
+        dstp = dstpixels + (ptrdiff_t) r * dst_skip;
 
         lr = *leader;
         lg = *(leader + 1);
@@ -823,7 +967,7 @@ void linblur24_core(PyObject *pysrc,
             sumr += *leader++;
             sumg += *leader++;
             sumb += *leader++;
-            leader += incr;
+            leader += src_incr;
         }
 
         // left side of the kernel is off of the screen.
@@ -831,12 +975,12 @@ void linblur24_core(PyObject *pysrc,
             sumr += *leader++;
             sumg += *leader++;
             sumb += *leader++;
-            leader += incr;
+            leader += src_incr;
 
             *dstp++ = sumr / divisor;
             *dstp++ = sumg / divisor;
             *dstp++ = sumb / divisor;
-            dstp += incr;
+            dstp += dst_incr;
 
             sumr -= lr;
             sumg -= lg;
@@ -850,17 +994,17 @@ void linblur24_core(PyObject *pysrc,
             sumr += *leader++;
             sumg += *leader++;
             sumb += *leader++;
-            leader += incr;
+            leader += src_incr;
 
             *dstp++ = sumr / divisor;
             *dstp++ = sumg / divisor;
             *dstp++ = sumb / divisor;
-            dstp += incr;
+            dstp += dst_incr;
 
             sumr -= *trailer++;
             sumg -= *trailer++;
             sumb -= *trailer++;
-            trailer += incr;
+            trailer += src_incr;
         }
 
         rr = *leader++;
@@ -876,15 +1020,16 @@ void linblur24_core(PyObject *pysrc,
             *dstp++ = sumr / divisor;
             *dstp++ = sumg / divisor;
             *dstp++ = sumb / divisor;
-            dstp += incr;
+            dstp += dst_incr;
 
             sumr -= *trailer++;
             sumg -= *trailer++;
             sumb -= *trailer++;
-            trailer += incr;
+            trailer += src_incr;
         }
     }
 
+done:
     Py_END_ALLOW_THREADS
 }
 

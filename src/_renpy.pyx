@@ -217,7 +217,8 @@ def blur(pysrc, pywrk, pydst, xrad, yrad=None):
     if yrad is None:
         yrad = xrad
 
-    if xrad < 0 or yrad < 0:
+    # Written this way so that NaN is rejected too.
+    if not (xrad >= 0 and yrad >= 0):
         raise Exception("blur requires a positive radius.")
 
 #     pysrc.lock()
