@@ -1458,15 +1458,36 @@ class Interface:
             renpy.display.module.save_png(surf, sio, 0)
             self.screenshot = sio.getvalue()
 
+    def gl_context_missing(self):
+        """
+        Returns true if the window uses OpenGL, but its context isn't current,
+        so nothing can be drawn or read back.
+        """
+
+        window = pygame.display.get_window()
+
+        return bool(
+            window is not None
+            and (window.get_window_flags() & pygame.WINDOW_OPENGL)
+            and not pygame.display.gl_has_current_context()
+        )
+
     def check_background_screenshot(self):
         """
         Handles requests for a background screenshot.
         """
 
-        if self.bgscreenshot_needed:
-            self.bgscreenshot_needed = False
-            self.bgscreenshot_surface = renpy.display.draw.screenshot(self.surftree)
-            self.bgscreenshot_event.set()
+        if not self.bgscreenshot_needed:
+            return
+
+        # Android releases the context while pausing the app. The request is
+        # left pending, and times out if the context doesn't return.
+        if self.gl_context_missing():
+            return
+
+        self.bgscreenshot_needed = False
+        self.bgscreenshot_surface = renpy.display.draw.screenshot(self.surftree)
+        self.bgscreenshot_event.set()
 
     def get_screenshot(self):
         """
@@ -1717,6 +1738,10 @@ class Interface:
         redraw a frame.
         """
 
+        # While the screen redraws every frame, this is the only place
+        # the main thread sees, so answer background screenshot requests.
+        self.check_background_screenshot()
+
         if renpy.emscripten:
             emscripten.sleep(0)
 
@@ -1840,8 +1865,7 @@ class Interface:
         rv = {}
 
         for layer in renpy.display.scenelists.layers:
-            d = scene_lists.make_layer(layer, self.layer_properties[layer])
-            rv[layer] = scene_lists.transform_layer(layer, d)
+            rv[layer] = scene_lists.build_layer(layer, self.layer_properties[layer])
 
         root = renpy.display.layout.MultiBox(layout="fixed")
         root.layers = {}
@@ -3077,22 +3101,15 @@ class Interface:
                 # until the app resumes, so skip the display until check_suspend has handled the event. Otherwise
                 # the context was lost some other way (such as SDL failing to restore it on resume), so reset the
                 # display, which recreates it before anything is drawn.
-                if not avoid_draw:
-                    window = pygame.display.get_window()
+                if not avoid_draw and self.gl_context_missing():
+                    suspend_pending = (
+                        self.pushed_event is not None and self.pushed_event.type == pygame.WILLENTERBACKGROUND
+                    ) or pygame.event.peek(pygame.WILLENTERBACKGROUND)
 
-                    if (
-                        window is not None
-                        and (window.get_window_flags() & pygame.WINDOW_OPENGL)
-                        and not pygame.display.gl_has_current_context()
-                    ):
-                        suspend_pending = (
-                            self.pushed_event is not None and self.pushed_event.type == pygame.WILLENTERBACKGROUND
-                        ) or pygame.event.peek(pygame.WILLENTERBACKGROUND)
-
-                        if suspend_pending:
-                            avoid_draw = True
-                        else:
-                            self.display_reset = True
+                    if suspend_pending:
+                        avoid_draw = True
+                    else:
+                        self.display_reset = True
 
                 if not avoid_draw:
                     for i in renpy.config.needs_redraw_callbacks:

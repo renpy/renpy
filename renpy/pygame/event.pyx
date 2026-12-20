@@ -1437,15 +1437,31 @@ cdef cbool lifecycle_event_watch(void *userdata, SDL_Event *event) noexcept nogi
 
     return True
 
+cdef void block_event(Uint32 event_type) noexcept:
+    """
+    Disables `event_type`, unless it is SDL's poll sentinel. SDL_PollEvent stops at the end of each poll cycle only
+    while the sentinel is enabled; without it, every call pumps the OS again. SDL looks event types up by their low
+    16 bits, so those are what is compared.
+    """
+
+    if (event_type & 0xffff) != SDL_EVENT_POLL_SENTINEL:
+        SDL_SetEventEnabled(event_type, False)
+
+
 def set_blocked(t=None):
+    """
+    Blocks event type `t`, each type in the sequence `t`, or every known type if `t` is None. SDL's poll sentinel
+    is never blocked.
+    """
+
     if t is None:
         for et in event_names.keys():
-            SDL_SetEventEnabled(et, False)
+            block_event(et)
     elif isinstance(t, int):
-        SDL_SetEventEnabled(t, False)
+        block_event(t)
     else:
         for et in t:
-            SDL_SetEventEnabled(et, False)
+            block_event(et)
 
 def set_allowed(t=None):
     if t is None:
@@ -1514,7 +1530,8 @@ def post(e):
     if not isinstance(e, EventType):
         raise error("event.post must be called with an Event.")
 
-    if get_blocked(e.type):
+    # The poll sentinel is never blocked, but is reserved by SDL and never delivered.
+    if e.type == SDL_EVENT_POLL_SENTINEL or get_blocked(e.type):
         return
 
     # A posted event is delivered as it is, never merged with other motion.

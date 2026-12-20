@@ -1098,7 +1098,8 @@ These names never identify an event a game receives.
        | ``ENUMPADDING``
      - n/a
      - None
-     - Reserved by SDL. Not in pygame-ce.
+     - Reserved by SDL. Not in pygame-ce. ``pygame.event.set_blocked``
+       never blocks ``POLLSENTINEL``, which SDL needs to end each poll.
    * - | ``DISPLAYEVENT``
        | ``WINDOWEVENT``
        | ``SYSWMEVENT``

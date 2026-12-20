@@ -687,10 +687,57 @@ class SceneLists(renpy.object.Object):
 
         return rv
 
-    def transform_layer(self, layer, d, layer_at_list=None, camera_list=None):
+    def build_layer(self, layer, properties, update=True, start_time=None):
+        """
+        Creates the displayable for `layer` from its scene list, with make_layer,
+        and applies its transforms to it, with transform_layer.
+
+        `properties`
+            Style properties given to the layer, from the interface's
+            layer_properties.
+
+        `update`
+            Passed to transform_layer. False for a layer that is rendered
+            without being shown, so it doesn't change the transforms the
+            next interaction takes state from.
+
+        `start_time`
+            If not None, the time given to things on the layer, and to the
+            layer and camera transforms, that an interaction hasn't given a
+            time yet. If None, these times are left unset, and the layer
+            resolves them the usual way when it is first rendered, to the
+            start of the most recent interaction. The scene lists themselves
+            are never changed.
+        """
+
+        d = self.make_layer(layer, properties)
+
+        layer_at_list = self.layer_at_list[layer]
+        camera_list = self.camera_list[layer]
+
+        if start_time is not None:
+
+            def resolve(t):
+                return start_time if t is None else t
+
+            d.start_times = [resolve(i) for i in d.start_times]
+            d.anim_times = [resolve(i) for i in d.anim_times]
+
+            layer_at_list = (resolve(layer_at_list[0]), layer_at_list[1])
+            camera_list = (resolve(camera_list[0]), camera_list[1])
+
+        return self.transform_layer(layer, d, layer_at_list=layer_at_list, camera_list=camera_list, update=update)
+
+    def transform_layer(self, layer, d, layer_at_list=None, camera_list=None, update=True):
         """
         When `d` is a layer created with make_layer, returns `d` with the
         various at_list transforms applied to it.
+
+        `update`
+            If True, the new transforms are stored, so the next call takes
+            their state. If False, the transforms take the state of the stored
+            ones, but are not stored, so a one-off render of the layer does not
+            change the state the next interaction starts from.
         """
 
         if layer_at_list is None:
@@ -729,7 +776,8 @@ class SceneLists(renpy.object.Object):
 
             rv = f
 
-        self.layer_transform[layer] = new_transform
+        if update:
+            self.layer_transform[layer] = new_transform
 
         # Camera list.
 
@@ -761,7 +809,8 @@ class SceneLists(renpy.object.Object):
 
             rv = f
 
-        self.camera_transform[layer] = new_transform
+        if update:
+            self.camera_transform[layer] = new_transform
 
         # Handle config.layer_transforms.
 
@@ -792,7 +841,8 @@ class SceneLists(renpy.object.Object):
 
             rv = f
 
-        self.config_layer_transform[layer] = new_transform
+        if update:
+            self.config_layer_transform[layer] = new_transform
 
         return rv
 

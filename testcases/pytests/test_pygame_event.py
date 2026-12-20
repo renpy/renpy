@@ -590,6 +590,78 @@ def test_get_blocked_sequence(event_queue):
         pygame.event.set_allowed(pygame.USEREVENT + 2)
 
 
+def get_poll_sentinel() -> int:
+    """
+    Returns SDL's poll sentinel event type, which has a name but no constant in renpy.pygame.
+    """
+
+    return {name: t for t, name in pygame.event.event_names.items()}["POLLSENTINEL"]
+
+
+@pytest.fixture
+def blocked_state():
+    """
+    Enables the poll sentinel, as SDL does unless the SDL_POLL_SENTINEL hint is false, and restores the blocked state
+    of every known type afterwards. Allowed types are restored first, as re-enabling a gamepad type also re-enables the
+    joystick types it depends on.
+    """
+
+    was_blocked = {t: pygame.event.get_blocked(t) for t in pygame.event.event_names}
+    pygame.event.set_allowed(get_poll_sentinel())
+
+    yield
+
+    for t, was in was_blocked.items():
+        if not was:
+            pygame.event.set_allowed(t)
+
+    for t, was in was_blocked.items():
+        if was:
+            pygame.event.set_blocked(t)
+
+
+@pytest.mark.parametrize("blocked", ["sentinel", "high_bits", "sequence", "all"])
+def test_set_blocked_keeps_poll_sentinel(event_queue, blocked_state, blocked: str):
+    """
+    set_blocked never blocks SDL's poll sentinel, however it is called. SDL ends each SDL_PollEvent cycle at the
+    sentinel; without it, every poll pumps the OS again. Ren'Py blocks every unused standard event at startup, and
+    games can call set_blocked(None), so each form must leave the sentinel enabled, while still blocking the other
+    types in the same call. SDL ignores the high 16 bits of a type, so a type that differs from the sentinel only
+    there must not block it either.
+    """
+
+    sentinel = get_poll_sentinel()
+
+    # Ren'Py's REDRAW is a registered type, so set_blocked(None) covers it.
+    other = renpy.display.core.REDRAW
+    pygame.event.set_allowed(other)
+
+    if blocked == "sentinel":
+        pygame.event.set_blocked(sentinel)
+    elif blocked == "high_bits":
+        pygame.event.set_blocked(sentinel | 0x10000)
+    elif blocked == "sequence":
+        pygame.event.set_blocked([sentinel, other])
+    else:
+        pygame.event.set_blocked(None)
+
+    assert not pygame.event.get_blocked(sentinel)
+
+    if blocked in ("sequence", "all"):
+        assert pygame.event.get_blocked(other)
+
+
+def test_post_drops_poll_sentinel(event_queue, blocked_state):
+    """
+    An event posted with the poll sentinel's type is dropped. The sentinel stays enabled for SDL, but games never
+    receive it, as with the other reserved types.
+    """
+
+    pygame.event.post(pygame.event.Event(get_poll_sentinel()))
+
+    assert pygame.event.get() == []
+
+
 def test_event_unpickles_old_format():
     """
     An event pickled by an older version, whose timestamp, in SDL's units, was in the attribute dictionary, loads
