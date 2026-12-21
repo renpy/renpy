@@ -399,3 +399,93 @@ def test_failed_speech_is_pending_until_periodic_handles_it(fallback_tts, mocker
 
     tts_module.periodic()
     assert not tts.is_speaking()
+
+
+@pytest.mark.parametrize("backend", ["LinuxTTS", "WindowsTTS"])
+def test_stopping_speech_keeps_the_voice_preference(fallback_tts, mocker, backend):
+    """
+    Stopping speech isn't taken for a failure of the chosen voice. A stopped process exits with a nonzero code, and
+    periodic() used to see it as a failed voice, clearing the player's voice preference.
+    """
+
+    tts, popen = fallback_tts(backend, voice="en: english")
+    renpy.game.preferences.self_voicing = True
+    mocker.patch.object(tts_module, "platform_tts", tts)
+    mocker.patch.object(tts_module, "last_spoken", "")
+    retry = mocker.patch.object(renpy.config, "tts_function", create=True)
+
+    tts.speak("Hello there.")
+
+    # Speaking an empty line stops the current speech, which then exits as terminated.
+    tts_module.default_tts_function("")
+    popen.return_value.poll.return_value = -15
+    popen.return_value.returncode = -15
+
+    tts_module.periodic()
+
+    assert renpy.game.preferences.tts_voice == "en: english"
+    assert not retry.called
+    assert not tts.is_speaking()
+
+
+@pytest.mark.parametrize("backend", ["LinuxTTS", "WindowsTTS"])
+def test_failed_retry_ends_pending_speech(fallback_tts, mocker, backend):
+    """
+    If retrying a failed line raises, the error propagates, and the failed speech is no longer pending, so
+    auto-forward and {nw} aren't held up forever.
+    """
+
+    tts, popen = fallback_tts(backend)
+    mocker.patch.object(tts_module, "platform_tts", tts)
+    mocker.patch.object(tts_module, "last_spoken", "Hello there.")
+    mocker.patch.object(tts_module, "get_voice", return_value=("en: english", "Hello there."))
+    mocker.patch.object(renpy.config, "tts_function", side_effect=RuntimeError("retry failed"), create=True)
+
+    tts.speak("Hello there.")
+    popen.return_value.poll.return_value = 1
+    popen.return_value.returncode = 1
+
+    with pytest.raises(RuntimeError, match="retry failed"):
+        tts_module.periodic()
+
+    assert not tts_module.is_active()
+
+
+def test_tts_command_ends_options_before_the_text(fallback_tts, mocker, monkeypatch):
+    """
+    The command named by RENPY_TTS_COMMAND gets the text after "--", so a line starting with a dash isn't read as
+    options.
+    """
+
+    tts, popen = fallback_tts("LinuxTTS")
+    renpy.game.preferences.self_voicing = True
+    mocker.patch.object(tts_module, "platform_tts", tts)
+    monkeypatch.setenv("RENPY_TTS_COMMAND", "speak-it")
+
+    tts_module.default_tts_function("-hello there")
+
+    assert popen.call_args.args[0] == ["speak-it", "--", "-hello there"]
+
+
+@pytest.mark.parametrize("backend", ["LinuxTTS", "WindowsTTS"])
+def test_failed_retry_is_not_retried_again(fallback_tts, mocker, backend):
+    """
+    A line whose retry fails too is not retried again, and its speech is no longer pending, so a voice that keeps
+    failing, such as one named by an inline tag that stays in the line, doesn't retry on every periodic tick.
+    """
+
+    tts, popen = fallback_tts(backend)
+    popen.side_effect = lambda *args, **kwargs: mocker.MagicMock(**{"poll.return_value": 1, "returncode": 1})
+    mocker.patch.object(tts_module, "platform_tts", tts)
+    mocker.patch.object(tts_module, "last_spoken", "Hello there.")
+    mocker.patch.object(tts_module, "get_voice", return_value=("en: english", "Hello there."))
+    retry = mocker.patch.object(renpy.config, "tts_function", side_effect=tts.speak, create=True)
+
+    tts.speak("Hello there.")
+
+    tts_module.periodic()
+    assert retry.call_count == 1
+
+    tts_module.periodic()
+    assert retry.call_count == 1
+    assert not tts.is_speaking()

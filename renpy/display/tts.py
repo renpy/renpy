@@ -343,18 +343,23 @@ def periodic():
 
     if process is not None:
         if process.poll() is not None:
-            if process.returncode:
-                voice, text = get_voice(last_spoken)
+            try:
+                if process.returncode:
+                    voice, text = get_voice(last_spoken)
 
-                if voice is not None:
-                    # Only blame the preference if it was the voice that failed, not an unrelated inline
-                    # {voice=...} tag. The retry uses the text without the tag, so the tag's voice is not tried again.
-                    if voice == renpy.game.preferences.tts_voice:
-                        renpy.game.preferences.tts_voice = None
+                    if voice is not None:
+                        # Only blame the preference if it was the voice that failed, not an unrelated inline
+                        # {voice=...} tag. The retry uses the text without the tag, so the tag's voice is not tried
+                        # again.
+                        if voice == renpy.game.preferences.tts_voice:
+                            renpy.game.preferences.tts_voice = None
 
-                    renpy.config.tts_function(text)
+                        renpy.config.tts_function(text)
 
-            process = None
+            finally:
+                # Cleared even when the retry raises, so the failed speech doesn't stay pending. A retry's own
+                # process isn't tracked here, so a retry that fails too isn't retried again.
+                process = None
 
 
 def is_active():
@@ -424,12 +429,18 @@ class LinuxTTS(object):
         process = self.process
 
     def stop(self):
+        global process
+
         if self.process is not None:
             try:
                 self.process.terminate()
                 self.process.wait()
             except Exception:
                 pass
+
+            # A stopped process exits with an error code, which periodic() must not take for a failed voice.
+            if process is self.process:
+                process = None
 
             self.process = None
 
@@ -689,12 +700,18 @@ $synth.Speak($env:RENPY_TTS_TEXT)
         process = self.process
 
     def stop(self):
+        global process
+
         if self.process is not None:
             try:
                 self.process.terminate()
                 self.process.wait()
             except Exception:
                 pass
+
+            # A stopped process exits with an error code, which periodic() must not take for a failed voice.
+            if process is self.process:
+                process = None
 
             self.process = None
 
@@ -1188,7 +1205,8 @@ def default_tts_function(s):
 
     if "RENPY_TTS_COMMAND" in os.environ:
         global process
-        process = subprocess.Popen([os.environ["RENPY_TTS_COMMAND"], s])
+        # The text follows "--", so that text starting with a dash isn't read as options.
+        process = subprocess.Popen([os.environ["RENPY_TTS_COMMAND"], "--", s])
         return
 
     if platform_tts is not None:
