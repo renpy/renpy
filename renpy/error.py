@@ -1353,7 +1353,13 @@ class TracebackException:
             # Reversed so that the most specific handler is called first.
             for typ, handler in reversed(handlers.items()):
                 if isinstance(exception, typ):
-                    if suggestion := handler(exception):
+                    # A handler that fails gives no suggestion, so that it can't hide the exception being reported.
+                    try:
+                        suggestion = handler(exception)
+                    except Exception:
+                        suggestion = None
+
+                    if suggestion:
                         break
 
             if suggestion:

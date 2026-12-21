@@ -53,6 +53,9 @@ dash are spoken.
 In a screen that contains ``transclude``, ``use screen as name`` assigns ``name`` when the screen is itself used
 with a block, instead of leaving it unset, which raised a NameError or picked up a variable of the same name.
 
+An undefined name used in a method of a class whose ``__getattr__`` raises something other than AttributeError is
+reported as a NameError, instead of the error report itself failing with that other exception.
+
 Fixed a crash that occasionally occured while stopping a movie.
 
 On the web, an audio file that can't be opened plays nothing, instead of freezing the browser tab. This affected
