@@ -50,6 +50,9 @@ When self-voicing falls back to the system speech command, auto-forward and ``{n
 On Windows, lines containing quotes are spoken, and spoken text can't run commands. On Linux, lines starting with a
 dash are spoken.
 
+In a screen that contains ``transclude``, ``use screen as name`` assigns ``name`` when the screen is itself used
+with a block, instead of leaving it unset, which raised a NameError or picked up a variable of the same name.
+
 Fixed a crash that occasionally occured while stopping a movie.
 
 On the web, an audio file that can't be opened plays nothing, instead of freezing the browser tab. This affected

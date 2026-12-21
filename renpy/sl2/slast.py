@@ -2017,6 +2017,7 @@ class SLUse(SLNode):
         rv.target = self.target
         rv.args = self.args
         rv.id = self.id
+        rv.variable = self.variable
 
         if self.block is not None:
             rv.block = self.block.copy(transclude)
@@ -2331,6 +2332,7 @@ class SLCustomUse(SLNode):
         rv.ast = None
 
         rv.positional = self.positional
+        rv.variable = self.variable
         rv.block = self.block.copy(transclude)
 
         return rv
