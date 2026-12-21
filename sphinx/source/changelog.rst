@@ -42,6 +42,9 @@ Studio Code support.
 Fixes
 -----
 
+On the web, an audio file that can't be opened plays nothing, instead of freezing the browser tab. This affected
+browsers that use the wasm decoder (see :var:`config.webaudio_required_types`), such as Safari.
+
 :func:`im.Blur` correctly blurs small images, and images cropped with :func:`im.Crop`, instead of reading and
 writing memory outside the image, which could crash the game or blur the wrong pixels. Very large blur radii are
 capped at 4096.

@@ -209,7 +209,9 @@ typedef struct MediaState {
 
 	/*
 	 * This is set to true when data has been read, in order to ask the
-	 * decode thread to shut down and deallocate all resources.
+	 * decode thread to shut down and deallocate all resources. On the web,
+	 * where there is no decode thread, it is set when the stream fails to
+	 * open, so that nothing decodes or seeks it.
 	 */
 	int quit; // Lock
 
@@ -1205,7 +1207,6 @@ static void decode_video(MediaState *ms) {
 
 static int decode_sync_start(void *arg);
 void media_read_sync(struct MediaState *ms);
-void media_read_sync_finish(struct MediaState *ms);
 
 
 /**
@@ -1695,28 +1696,14 @@ finish:
 }
 
 
-void media_read_sync_finish(struct MediaState *ms) {
-	// copy/paste from end of decode_thread
-
-	/* Data used by the decoder should be freed here, while data shared with
-	 * the readers should be freed in media_close.
-	 */
-
-	SDL_LockMutex(ms->lock);
-
-	/* Ensures that every stream becomes ready. */
-	if (!ms->ready) {
-		ms->ready = 1;
-		SDL_BroadcastCondition(ms->cond);
-	}
-
-	while (!ms->quit) {
-		/* SDL_WaitCondition(ms->cond, ms->lock); */
-	}
-
-	SDL_UnlockMutex(ms->lock);
-
-	deallocate(ms);
+/*
+ * Stops a stream that decode_sync_start could not open, as decode_thread does
+ * when it reaches finish. The readers see a ready stream with no data, and
+ * media_close deallocates it.
+ */
+static void decode_sync_fail(MediaState *ms) {
+	ms->ready = 1;
+	ms->quit = 1;
 }
 
 
@@ -1728,13 +1715,15 @@ static int decode_sync_start(void *arg) {
 
 	AVFormatContext *ctx = avformat_alloc_context();
 	if (ctx == NULL) {
-		media_read_sync_finish(ms);
+		decode_sync_fail(ms);
+		return 0;
 	}
 	ms->ctx = ctx;
 
 	AVIOContext *io_context = rwops_open(ms->rwops);
 	if (io_context == NULL) {
-		media_read_sync_finish(ms);
+		decode_sync_fail(ms);
+		return 0;
 	}
 	ctx->pb = io_context;
 
@@ -1742,12 +1731,14 @@ static int decode_sync_start(void *arg) {
 	if (err) {
 		avformat_free_context(ctx);
 		ms->ctx = NULL;
-		media_read_sync_finish(ms);
+		decode_sync_fail(ms);
+		return 0;
 	}
 
 	err = avformat_find_stream_info(ctx, NULL);
 	if (err) {
-		media_read_sync_finish(ms);
+		decode_sync_fail(ms);
+		return 0;
 	}
 
 
@@ -1773,7 +1764,8 @@ static int decode_sync_start(void *arg) {
 
 	ms->swr = swr_alloc();
 	if (ms->swr == NULL) {
-		media_read_sync_finish(ms);
+		decode_sync_fail(ms);
+		return 0;
 	}
 
 	// Compute the number of samples we need to play back.
@@ -2058,7 +2050,7 @@ void media_pause(MediaState *ms, int pause) {
 
 void media_seek(MediaState *ms, double position) {
 #ifdef __EMSCRIPTEN__
-    if (position < 0.0 || !ms->ctx) {
+    if (position < 0.0 || !ms->ctx || ms->quit) {
         return;
     }
 
@@ -2099,11 +2091,6 @@ void media_close(MediaState *ms) {
 	/* Tell the decoder to terminate. It will deallocate everything for us. */
 	SDL_LockMutex(ms->lock);
 	ms->quit = 1;
-
-#ifdef __EMSCRIPTEN__
-	media_read_sync_finish(ms);
-#endif
-
 	SDL_BroadcastCondition(ms->cond);
 	SDL_UnlockMutex(ms->lock);
 
