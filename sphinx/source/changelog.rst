@@ -42,6 +42,10 @@ Studio Code support.
 Fixes
 -----
 
+Movies whose resolution changes partway through, as some VP8 and VP9 files do, play correctly, instead of showing
+corrupted frames or crashing. This affected movies shown with a mask, and movies not stored with 4:2:0 chroma
+subsampling.
+
 Fixed a crash that occasionally occured while stopping a movie.
 
 On the web, an audio file that can't be opened plays nothing, instead of freezing the browser tab. This affected

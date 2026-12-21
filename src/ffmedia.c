@@ -1080,41 +1080,57 @@ static SurfaceQueueEntry *decode_video_frame(MediaState *ms) {
 
 	SDL_Surface *sample = rgba_surface;
 
-	if (ms->sws == NULL) {
-		ms->sws = sws_getContext(
-			ms->video_decode_frame->width,
-			ms->video_decode_frame->height,
-			ms->video_decode_frame->format,
+	enum AVPixelFormat src_format = ms->video_decode_frame->format;
+	int src_range = (ms->video_decode_frame->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
 
-			ms->video_decode_frame->width,
-			ms->video_decode_frame->height,
-			get_pixel_format(sample),
-
-			SWS_POINT | SWS_FULL_CHR_H_INP | SWS_FULL_CHR_H_INT,
-
-			NULL,
-			NULL,
-			NULL
-			);
-
-
-		if (!ms->sws) {
-			ms->video_finished = 1;
-			return NULL;
-		}
-
-		int colorspace = ms->video_decode_frame->colorspace;
-		if (colorspace == AVCOL_SPC_UNSPECIFIED) {
-			colorspace = SWS_CS_DEFAULT;
-		}
-
-		int src_range = (ms->video_decode_frame->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
-
-		sws_setColorspaceDetails(ms->sws,
-			sws_getCoefficients(colorspace), src_range,
-			sws_getCoefficients(SWS_CS_DEFAULT), 0,
-			0, 1 << 16, 1 << 16);
+	// The deprecated full-range formats are given to swscale as their plain
+	// equivalents with full range. swscale stores them that way itself, so
+	// passing them unchanged would make sws_getCachedContext see a different
+	// format, and rebuild the context, on every frame.
+	switch (src_format) {
+		case AV_PIX_FMT_YUVJ420P: src_format = AV_PIX_FMT_YUV420P; src_range = 1; break;
+		case AV_PIX_FMT_YUVJ422P: src_format = AV_PIX_FMT_YUV422P; src_range = 1; break;
+		case AV_PIX_FMT_YUVJ444P: src_format = AV_PIX_FMT_YUV444P; src_range = 1; break;
+		case AV_PIX_FMT_YUVJ440P: src_format = AV_PIX_FMT_YUV440P; src_range = 1; break;
+		case AV_PIX_FMT_YUVJ411P: src_format = AV_PIX_FMT_YUV411P; src_range = 1; break;
+		default: break;
 	}
+
+	// Frames can change size or format partway through a stream, so the context is
+	// re-created when needed. sws_getCachedContext frees the old context if it
+	// allocates a new one.
+	ms->sws = sws_getCachedContext(
+		ms->sws,
+
+		ms->video_decode_frame->width,
+		ms->video_decode_frame->height,
+		src_format,
+
+		ms->video_decode_frame->width,
+		ms->video_decode_frame->height,
+		get_pixel_format(sample),
+
+		SWS_POINT | SWS_FULL_CHR_H_INP | SWS_FULL_CHR_H_INT,
+
+		NULL,
+		NULL,
+		NULL
+		);
+
+	if (!ms->sws) {
+		ms->video_finished = 1;
+		return NULL;
+	}
+
+	int colorspace = ms->video_decode_frame->colorspace;
+	if (colorspace == AVCOL_SPC_UNSPECIFIED) {
+		colorspace = SWS_CS_DEFAULT;
+	}
+
+	sws_setColorspaceDetails(ms->sws,
+		sws_getCoefficients(colorspace), src_range,
+		sws_getCoefficients(SWS_CS_DEFAULT), 0,
+		0, 1 << 16, 1 << 16);
 
 	SurfaceQueueEntry *rv = av_malloc(sizeof(SurfaceQueueEntry));
 	if (rv == NULL) {
