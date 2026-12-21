@@ -33,6 +33,14 @@ A repeatable shader part can give ``vertex_first``, ``fragment_first``, ``vertex
 which runs before or after the text with a priority, one transform at a time. The ``_first`` text runs from the
 outermost transform to the innermost, and the ``_last`` text from the innermost to the outermost.
 
+Canvas
+------
+
+The new :class:`Canvas` displayable draws lines, rectangles, circles, ellipses, arcs, polygons, and bezier curves,
+filled or outlined, with antialiased edges. What is drawn on a canvas becomes a single mesh that the model-based
+renderer draws in one operation, with colors that can vary from point to point, a texture, or custom shaders that
+are given attributes the canvas declares. See :ref:`canvas`.
+
 Transform Inheritance
 ---------------------
 

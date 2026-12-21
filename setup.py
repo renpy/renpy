@@ -126,6 +126,7 @@ def _build():
     cython("renpy.gl2.gl2mesh", packages="sdl3")
     cython("renpy.gl2.gl2mesh2", packages="sdl3")
     cython("renpy.gl2.gl2mesh3", packages="sdl3")
+    cython("renpy.gl2.canvas", packages="sdl3")
     cython("renpy.gl2.gl2polygon", packages="sdl3")
     cython("renpy.gl2.gl2model", packages="sdl3")
     cython("renpy.gl2.gl2draw", packages="sdl3")

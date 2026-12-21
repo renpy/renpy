@@ -126,6 +126,7 @@ To find out more about Ren'Py, please visit the Ren'Py home page:
    color_class
    matrix
    model
+   canvas
    other
    ren_py
    pygame

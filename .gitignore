@@ -158,6 +158,7 @@ renpy/display/quaternion.pyi
 renpy/display/render.pyi
 renpy/encryption.pyi
 renpy/gl2/assimp.pyi
+renpy/gl2/canvas.pyi
 renpy/gl2/gl2draw.pyi
 renpy/gl2/gl2mesh.pyi
 renpy/gl2/gl2mesh2.pyi

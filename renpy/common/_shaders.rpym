@@ -62,6 +62,30 @@ init python:
         fragment_color = texture(tex0, v_tex_coord, u_lod_bias);
     """)
 
+    # The default shader of the Canvas displayable. The colors a Canvas supplies are premultiplied by alpha, and
+    # a_canvas_coverage fades from 1.0 to 0.0 across the antialiasing fringe.
+    renpy.register_shader("renpy.canvas", glsl=300, variables="""
+        in vec4 a_color;
+        in float a_canvas_coverage;
+        out vec4 v_canvas_color;
+    """, vertex_200="""
+        v_canvas_color = a_color * a_canvas_coverage;
+    """, fragment_200="""
+        fragment_color = v_canvas_color;
+    """)
+
+    # Used with renpy.canvas by a Canvas that has a texture.
+    renpy.register_shader("renpy.canvas_texture", glsl=300, variables="""
+        uniform float u_lod_bias;
+        uniform sampler2D tex0;
+        in vec2 a_tex_coord;
+        out vec2 v_tex_coord;
+    """, vertex_200="""
+        v_tex_coord = a_tex_coord;
+    """, fragment_210="""
+        fragment_color *= texture(tex0, v_tex_coord, u_lod_bias);
+    """)
+
     renpy.register_shader("renpy.blur", glsl = 300, variables = """
         uniform sampler2D tex0;
         uniform vec2 res0;

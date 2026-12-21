@@ -1,0 +1,3628 @@
+# Copyright 2004-2026 Tom Rothamel <pytom@bishoujo.us>
+#
+# Permission is hereby granted, free of charge, to any person
+# obtaining a copy of this software and associated documentation files
+# (the "Software"), to deal in the Software without restriction,
+# including without limitation the rights to use, copy, modify, merge,
+# publish, distribute, sublicense, and/or sell copies of the Software,
+# and to permit persons to whom the Software is furnished to do so,
+# subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be
+# included in all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+"""
+The Canvas displayable, which turns 2D vector drawing calls into a single triangle mesh that the model-based
+renderer draws with caller-chosen textures, shaders, and per-vertex attributes.
+
+A Canvas records each drawing call as an operation tuple, and a Tessellator turns the operations into
+points and triangles. Operations are what is saved; the mesh is rebuilt from them after a load, and when the
+scale of the window changes the width of the antialiasing fringe.
+"""
+
+from libc.stdlib cimport realloc, free
+from libc.string cimport memcpy, memset
+from libc.math cimport hypot, sqrt, cos, sin, acos, atan2, ceil, fabs, isfinite, M_PI, INFINITY
+
+from renpy.gl2.gl2mesh cimport AttributeLayout
+from renpy.gl2.gl2mesh2 cimport Mesh2
+from renpy.gl2.gl2polygon cimport Point2
+
+import array
+import math
+
+import renpy
+
+# The most triangles a Canvas may contain. The limit actually used can be lower, as it also depends on the
+# number of floats in each vertex. Tests lower this.
+MAX_TRIANGLES = 8_000_000
+
+# When not None, the number of allocations (growths of a Tessellator buffer, and allocations of a mesh) until
+# one fails as if the system were out of memory. 1 fails the next one. Used by tests.
+_fail_allocation_at = None
+
+# The largest magnitude of a number given to a Canvas. This keeps transformed coordinates finite once they
+# are stored as 32-bit floats.
+cdef double LIMIT = 1e9
+
+# The smallest width or height of a canvas. This keeps texture coordinates, which are positions divided by the
+# size, finite as 32-bit floats.
+cdef double MIN_SIZE = 1e-9
+
+# The narrowest the fringe may be, in virtual pixels, when there is one.
+cdef double MIN_FRINGE = 1e-12
+
+# The most declared attributes, not counting a_color.
+cdef int MAX_ATTRIBUTES = 12
+
+# The deepest the transform stack may be.
+cdef int MAX_STACK = 64
+
+# The miter limit of shapes that do not take one.
+cdef double DEFAULT_MITER_LIMIT = 4.0
+
+# The longest a fringe miter may be, as a multiple of half the fringe width.
+cdef double FRINGE_MITER_LIMIT = 4.0
+
+# An outline is flat, with no area, when none of its points is further than this fraction of its length from
+# the line through its two furthest points. Rounding leaves the points of a flat outline about 1e-16 of it off.
+cdef double FLAT = 1e-12
+
+# The edges of a convex outline that it shares with another outline: the edge that ends at its last point, and
+# the edge that starts there.
+cdef int SHARED_IN = 1
+cdef int SHARED_OUT = 2
+
+# Points of a convex outline are at the same place when the square of the distance between them is no more
+# than this fraction of the square of the outline's extent.
+cdef double NEARNESS = 1e-18
+
+# The number of times the search for how far a thin shape can be shrunk halves its range.
+cdef int INSET_STEPS = 24
+
+cdef enum:
+    TEX_CANVAS
+    TEX_SHAPE
+    TEX_STROKE
+    TEX_EXPLICIT
+
+cdef enum:
+    CAP_BUTT
+    CAP_SQUARE
+    CAP_ROUND
+
+cdef enum:
+    JOIN_MITER
+    JOIN_BEVEL
+    JOIN_ROUND
+
+cdef enum:
+    CLOSE_OPEN
+    CLOSE_PIE
+    CLOSE_CHORD
+
+# Maps from the strings used in the public interface and in recorded operations to the enums above.
+cdef dict TEX_MODES = {"canvas": TEX_CANVAS, "shape": TEX_SHAPE, "stroke": TEX_STROKE, "explicit": TEX_EXPLICIT}
+cdef dict CAPS = {"butt": CAP_BUTT, "square": CAP_SQUARE, "round": CAP_ROUND}
+cdef dict JOINS = {"miter": JOIN_MITER, "bevel": JOIN_BEVEL, "round": JOIN_ROUND}
+cdef dict CLOSES = {"open": CLOSE_OPEN, "pie": CLOSE_PIE, "chord": CLOSE_CHORD}
+
+# The number of fields in each operation that changes the transform.
+cdef dict TRANSFORM_OPS = {"translate": 4, "scale": 4, "rotate": 3, "push": 2, "pop": 2}
+
+# The number of floats in each kind of attribute.
+cdef dict KIND_LENGTH = {"bool": 1, "float": 1, "vec2": 2, "vec3": 3, "vec4": 4}
+
+# The names of attributes that a Canvas supplies itself.
+cdef frozenset RESERVED_ATTRIBUTES = frozenset(["a_position", "a_tex_coord", "a_canvas_coverage"])
+
+# The floats before the declared attributes in each vertex: a_tex_coord, a_color, and a_canvas_coverage.
+cdef int BUILTIN_STRIDE = 7
+
+
+################################################################################
+# Allocation
+################################################################################
+
+cdef bint should_fail_allocation() except -1:
+    """
+    Counts an allocation against _fail_allocation_at, and returns True if this is the one that fails.
+    """
+
+    global _fail_allocation_at
+
+    if _fail_allocation_at is None:
+        return False
+
+    if _fail_allocation_at <= 1:
+        _fail_allocation_at = None
+        return True
+
+    _fail_allocation_at -= 1
+    return False
+
+
+cdef int grow(void **buffer, size_t *capacity, size_t needed, size_t item_size) except -1:
+    """
+    Grows `buffer`, which holds `capacity` items of `item_size` bytes, to hold at least `needed` items. The
+    new pointer and capacity are stored only on success. On failure, MemoryError is raised and the buffer is
+    as it was.
+    """
+
+    cdef size_t new_capacity = capacity[0] * 2
+    cdef void *new_buffer
+
+    if new_capacity < needed:
+        new_capacity = needed
+
+    if new_capacity < 64:
+        new_capacity = 64
+
+    if should_fail_allocation() or new_capacity > (<size_t> -1) / item_size:
+        raise MemoryError("Out of memory while drawing to a Canvas.")
+
+    new_buffer = realloc(buffer[0], new_capacity * item_size)
+
+    if new_buffer == NULL:
+        raise MemoryError("Out of memory while drawing to a Canvas.")
+
+    buffer[0] = new_buffer
+    capacity[0] = new_capacity
+
+    return 0
+
+
+################################################################################
+# Validation of recorded operations
+################################################################################
+
+cdef double check_number(object value, str what) except? -1e300:
+    """
+    Returns `value` as a double, raising TypeError if it is not a number, and ValueError if it is not finite
+    or is over LIMIT in magnitude.
+    """
+
+    cdef double rv
+
+    if isinstance(value, bool) or not isinstance(value, (float, int)):
+        raise TypeError("{} must be a number, not {!r}.".format(what, value))
+
+    try:
+        rv = float(value)
+    except OverflowError:
+        raise ValueError("{} is too large.".format(what))
+
+    if not isfinite(rv) or fabs(rv) > LIMIT:
+        raise ValueError("{} must be finite, and at most 1e9 in magnitude.".format(what))
+
+    return rv
+
+
+cdef double check_non_negative(object value, str what) except? -1e300:
+    """
+    As check_number, but also raises ValueError for a negative number.
+    """
+
+    cdef double rv = check_number(value, what)
+
+    if rv < 0:
+        raise ValueError("{} must not be negative.".format(what))
+
+    return rv
+
+
+cdef bint check_bool(object value, str what) except -1:
+    """
+    Returns `value`, raising TypeError if it is not a bool.
+    """
+
+    if type(value) is not bool:
+        raise TypeError("{} must be True or False, not {!r}.".format(what, value))
+
+    return value
+
+
+cdef int check_constant(dict table, object value, str what) except -1:
+    """
+    Returns the enum that `table` maps `value` to, raising ValueError if there is none.
+    """
+
+    if not isinstance(value, str) or value not in table:
+        raise ValueError("{!r} is not a known {}.".format(value, what))
+
+    return table[value]
+
+
+cdef double[::1] check_doubles(object value, str what, int multiple):
+    """
+    Returns a view of `value`, which must be an array of doubles with a length that is a multiple of
+    `multiple`, all finite and at most LIMIT in magnitude.
+    """
+
+    cdef double[::1] rv
+    cdef Py_ssize_t i
+    cdef double v
+
+    if not isinstance(value, array.array) or value.typecode != "d":
+        raise TypeError("{} must be an array of doubles.".format(what))
+
+    rv = value
+
+    if rv.shape[0] % multiple:
+        raise ValueError("{} must have {} numbers for each entry.".format(what, multiple))
+
+    for i in range(rv.shape[0]):
+        v = rv[i]
+
+        if not isfinite(v) or fabs(v) > LIMIT:
+            raise ValueError("{} must be finite, and at most 1e9 in magnitude.".format(what))
+
+    return rv
+
+
+cdef int check_length(tuple op, Py_ssize_t length) except -1:
+    """
+    Raises ValueError unless the operation `op` has `length` fields.
+    """
+
+    if len(op) != length:
+        raise ValueError("The Canvas operation {!r} is not valid.".format(op[0]))
+
+    return 0
+
+
+cdef int check_tex_rect(object value, double *rect) except -1:
+    """
+    Stores the four numbers of `value`, the texture coordinates a shape's bounding box maps to, in `rect`.
+    """
+
+    cdef int i
+
+    if type(value) is not tuple or len(value) != 4:
+        raise ValueError("tex must be (u0, v0, u1, v1), not {!r}.".format(value))
+
+    for i in range(4):
+        rect[i] = check_number(value[i], "tex")
+
+    return 0
+
+
+################################################################################
+# Paths
+################################################################################
+
+cdef object new_doubles(Py_ssize_t count):
+    """
+    Returns a new array of `count` doubles, all zero.
+    """
+
+    return array.array("d", bytes(8 * count))
+
+
+cdef class Path:
+    """
+    The points of one shape, after curves have been flattened, with what each needs to become vertices. A
+    path is filled in with untransformed positions, and Tessellator.finish_path then transforms it.
+    """
+
+    # The number of points in the outline.
+    cdef Py_ssize_t n
+
+    # 1 if a centre point, which is not part of the outline, is stored after the outline's points.
+    cdef int extra
+
+    # How texture coordinates are assigned, one of the TEX_ constants.
+    cdef int tex_mode
+
+    # The number of attribute floats stored for each point.
+    cdef int nvals
+
+    # The positions, two doubles for each point.
+    cdef double[::1] pos
+
+    # The texture coordinates used in the SHAPE and EXPLICIT modes, two doubles for each point.
+    cdef double[::1] uv
+
+    # The attribute values of each point: a_color, then the declared attributes.
+    cdef double[::1] vals
+
+    # True if the first point of the outline, and if the point before its last, has its place in the fringe
+    # given here, as an offset from the point, because the edges that decide it are not all in this path.
+    cdef bint fringe_given[2]
+    cdef double fringe_x[2]
+    cdef double fringe_y[2]
+
+    def __init__(self, Py_ssize_t n, int extra, int tex_mode, int nvals, object vals=None):
+        """
+        `vals`
+            If not None, an array that already holds the attribute values of each point.
+        """
+
+        self.n = n
+        self.extra = extra
+        self.tex_mode = tex_mode
+        self.nvals = nvals
+        self.pos = new_doubles(2 * (n + extra))
+        self.uv = new_doubles(2 * (n + extra))
+        self.vals = new_doubles(nvals * (n + extra)) if vals is None else vals
+
+    cdef void copy_from(self, Path other, Py_ssize_t source, Py_ssize_t target) noexcept:
+        """
+        Copies everything about the point at `source` in `other`, which has the same attributes, to `target`.
+        """
+
+        cdef int k
+
+        self.pos[2 * target] = other.pos[2 * source]
+        self.pos[2 * target + 1] = other.pos[2 * source + 1]
+        self.uv[2 * target] = other.uv[2 * source]
+        self.uv[2 * target + 1] = other.uv[2 * source + 1]
+
+        for k in range(self.nvals):
+            self.vals[target * self.nvals + k] = other.vals[source * other.nvals + k]
+
+    cdef void copy_between(self, Path other, Py_ssize_t source, double t, Py_ssize_t target) noexcept:
+        """
+        Copies the point at `source` in `other` to `target`, with its position and texture coordinates moved
+        the fraction `t` of the way to those of the next point in `other`.
+        """
+
+        cdef int k
+
+        # At the next point exactly, rather than as near to it as adding the difference comes.
+        if t == 1:
+            self.copy_from(other, source + 1, target)
+            return
+
+        self.copy_from(other, source, target)
+
+        for k in range(2):
+            self.pos[2 * target + k] += t * (other.pos[2 * source + 2 + k] - other.pos[2 * source + k])
+            self.uv[2 * target + k] += t * (other.uv[2 * source + 2 + k] - other.uv[2 * source + k])
+
+    cdef void copy_point(self, Py_ssize_t source, Py_ssize_t target) noexcept:
+        """
+        Copies everything about the point at `source` to `target`.
+        """
+
+        self.copy_from(self, source, target)
+
+    cdef void remove_duplicates(self, bint closed, double nearness=0.0) noexcept:
+        """
+        Removes each point that is at the same position as the point before it, and, when `closed`, a last
+        point that is at the position of the first. The first point of a run is the one kept.
+
+        `nearness`
+            Points are at the same position when the square of the distance between them is no more than
+            this.
+        """
+
+        cdef Py_ssize_t i
+        cdef Py_ssize_t count = 0
+
+        for i in range(self.n):
+            if count and (self.pos[2 * i] - self.pos[2 * count - 2]) ** 2 + (self.pos[2 * i + 1] - self.pos[2 * count - 1]) ** 2 <= nearness:
+                continue
+
+            if i != count:
+                self.copy_point(i, count)
+
+            count += 1
+
+        if closed and count > 1 and (self.pos[2 * count - 2] - self.pos[0]) ** 2 + (self.pos[2 * count - 1] - self.pos[1]) ** 2 <= nearness:
+            count -= 1
+
+        if self.extra and count != self.n:
+            self.copy_point(self.n, count)
+
+        self.n = count
+
+    cdef void set_vals(self, Py_ssize_t target, double[::1] rows, Py_ssize_t a, Py_ssize_t b, double t) noexcept:
+        """
+        Sets the attribute values of the point at `target` to those of row `a` of `rows`, moved the
+        fraction `t` of the way to those of row `b`.
+        """
+
+        cdef int k
+        cdef double va
+
+        for k in range(self.nvals):
+            va = rows[a * self.nvals + k]
+            self.vals[target * self.nvals + k] = va + (rows[b * self.nvals + k] - va) * t
+
+
+    cdef void set_bilinear(self, Py_ssize_t target, double[::1] rows, double fx, double fy) noexcept:
+        """
+        Sets the attribute values of the point at `target` from the four rows of `rows`, which are the values
+        at the top left, top right, bottom right, and bottom left of a rectangle, for the point the fraction
+        `fx` across it and `fy` down it.
+        """
+
+        cdef int k
+        cdef int nvals = self.nvals
+        cdef double top, bottom
+
+        for k in range(nvals):
+            top = rows[k] + (rows[nvals + k] - rows[k]) * fx
+            bottom = rows[3 * nvals + k] + (rows[2 * nvals + k] - rows[3 * nvals + k]) * fx
+            self.vals[target * nvals + k] = top + (bottom - top) * fy
+
+
+cdef struct Stroke:
+    # The offsets of the rails, the lines of vertices that run along a stroke, from its centre line, and
+    # the coverage of each. Rails before the middle are on the negative side.
+    double offset[4]
+    double coverage[4]
+
+    # The number of rails: 4 when antialiasing, otherwise 2.
+    int rails
+
+    # The half-width of the fully covered body, the half-width including the fringe, and the coverage of
+    # the body.
+    double body
+    double outer
+    double body_coverage
+
+    # The parameters the stroke was requested with.
+    double width
+    int join
+    double miter_limit
+
+
+cdef int turn_segments(double radius, double tolerance) noexcept:
+    """
+    Returns the number of segments used to draw a full turn of an arc of `radius`.
+    """
+
+    cdef double rv = 8
+
+    if tolerance < radius:
+        rv = ceil(M_PI / acos(1.0 - tolerance / radius))
+
+    if not rv >= 8:
+        return 8
+
+    if rv > 1024:
+        return 1024
+
+    return <int> rv
+
+
+cdef int arc_segments(double radius, double angle, double tolerance) noexcept:
+    """
+    Returns the number of segments used to draw `angle` radians of an arc of `radius`.
+    """
+
+    cdef double rv = ceil(turn_segments(radius, tolerance) * angle / (2 * M_PI) - 1e-9)
+
+    if not rv >= 1:
+        return 1
+
+    if rv > 1024:
+        return 1024
+
+    return <int> rv
+
+
+################################################################################
+# Tessellator
+################################################################################
+
+cdef class Tessellator:
+    """
+    Turns the operations of a Canvas into points and triangles, for one scale of the window. The number and
+    order of the points and triangles an operation produces never depends on the scale, only their positions
+    and coverage do, so a canvas that is within the limits at one scale is within them at every scale.
+    """
+
+    # The positions of the points, two floats each, and the number of points there is room for.
+    cdef float *position
+    cdef size_t position_capacity
+
+    # The attributes of the points, `stride` floats each, and the number of points there is room for.
+    cdef float *attribute
+    cdef size_t attribute_capacity
+
+    # The triangles, three point indices each, and the number of triangles there is room for.
+    cdef unsigned int *index
+    cdef size_t index_capacity
+
+    # The number of points and triangles in use, and the most there may be.
+    cdef int points
+    cdef int triangles
+    cdef int max_points
+    cdef int max_triangles
+
+    # The number of attribute floats in each vertex, and the number of those that callers supply (a_color and
+    # the declared attributes).
+    cdef int stride
+    cdef int nvals
+
+    # The current transform: x' = m[0] * x + m[1] * y + m[2], y' = m[3] * x + m[4] * y + m[5].
+    cdef double m[6]
+
+    # The transforms saved by push, as tuples of six floats.
+    cdef list stack
+
+    # The number of drawable pixels in each virtual pixel that this was created for.
+    cdef readonly double scale
+
+    # The width of the antialiasing fringe, the curve tolerance, and the size of the canvas, all in virtual
+    # pixels.
+    cdef double aa
+    cdef double tolerance
+    cdef double width
+    cdef double height
+
+    # A map from attribute name to (offset into the caller-supplied values, number of floats).
+    cdef dict attr_info
+
+    # The default caller-supplied values, an array of doubles.
+    cdef object defaults
+
+    def __init__(self, canvas, double scale):
+        cdef int offset = 0
+        cdef object limit
+        cdef double antialias
+
+        attributes = canvas._attributes
+
+        if type(attributes) is not tuple or not attributes or len(attributes) > MAX_ATTRIBUTES + 1:
+            raise ValueError("The attributes of this Canvas are not valid.")
+
+        self.attr_info = {}
+        self.defaults = array.array("d")
+
+        for entry in attributes:
+            if type(entry) is not tuple or len(entry) != 3:
+                raise ValueError("The attributes of this Canvas are not valid.")
+
+            name, kind, default = entry
+            length = KIND_LENGTH.get(kind, None) if isinstance(kind, str) else None
+
+            if not isinstance(name, str) or length is None or type(default) is not tuple or len(default) != length:
+                raise ValueError("The attributes of this Canvas are not valid.")
+
+            for value in default:
+                self.defaults.append(check_number(value, name))
+
+            self.attr_info[name] = (offset, length)
+            offset += length
+
+        if attributes[0][0] != "a_color" or attributes[0][1] != "vec4" or len(self.attr_info) != len(attributes):
+            raise ValueError("The attributes of this Canvas are not valid.")
+
+        self.nvals = offset
+        self.stride = offset + BUILTIN_STRIDE - 4
+
+        # Clipping a mesh can allocate 32 times as many points as the mesh has triangles, and the size of that
+        # allocation is computed as an int.
+        limit = min(MAX_TRIANGLES, (2 ** 31 - 1) // (32 * self.stride))
+
+        self.max_triangles = max(limit, 0)
+        self.max_points = 2 * self.max_triangles
+
+        self.width, self.height = canvas._size
+        self.tolerance = canvas._tolerance
+        self.scale = scale
+        antialias = canvas._antialias
+
+        # The comparisons are written so that they are false for a NaN.
+        if not (scale > 0 and isfinite(scale) and 0 <= antialias <= LIMIT and 0 < self.tolerance <= LIMIT
+                and MIN_SIZE <= self.width <= LIMIT and MIN_SIZE <= self.height <= LIMIT):
+            raise ValueError("The settings of this Canvas are not valid.")
+
+        # Whether there is a fringe decides how many vertices are produced, so it depends only on the setting,
+        # and the width is kept in a range where no scale makes it zero, or too large to store.
+        if antialias > 0:
+            self.aa = min(max(antialias / scale, MIN_FRINGE), LIMIT)
+        else:
+            self.aa = 0.0
+
+        self.m = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        self.stack = []
+
+    def __dealloc__(self):
+        free(self.position)
+        free(self.attribute)
+        free(self.index)
+
+    ############################################################################
+    # State
+
+    cdef object snapshot(self):
+        """
+        Returns the state that restore needs to undo the operations applied after this call.
+        """
+
+        return (self.points, self.triangles, (self.m[0], self.m[1], self.m[2], self.m[3], self.m[4], self.m[5]), list(self.stack))
+
+    cdef int restore(self, object state) except -1:
+        """
+        Returns to the state that `state`, a result of snapshot, was taken in.
+        """
+
+        self.points, self.triangles, matrix, self.stack = state
+        self.m = matrix
+
+        return 0
+
+    def lists(self):
+        """
+        Returns (points, attributes, triangles) as lists of tuples.
+        """
+
+        cdef int i, j
+
+        points = [(self.position[2 * i], self.position[2 * i + 1]) for i in range(self.points)]
+        attributes = [tuple([self.attribute[i * self.stride + j] for j in range(self.stride)]) for i in range(self.points)]
+        triangles = [(self.index[3 * i], self.index[3 * i + 1], self.index[3 * i + 2]) for i in range(self.triangles)]
+
+        return points, attributes, triangles
+
+    cdef Mesh2 make_mesh(self, AttributeLayout layout):
+        """
+        Returns a new mesh that holds a copy of the points and triangles, or None if there are no triangles.
+        """
+
+        cdef Mesh2 rv
+
+        if not self.triangles or not self.points:
+            return None
+
+        if layout.stride != self.stride:
+            raise ValueError("The attributes of this Canvas are not valid.")
+
+        # A shader can declare an attribute with more components than the canvas did, which reads past the
+        # end of a point. The spare point keeps that read inside the allocation.
+        rv = Mesh2(layout, self.points + 1, self.triangles)
+
+        # Mesh2 does not check its allocations.
+        if should_fail_allocation() or rv.point == NULL or rv.attribute == NULL or rv.triangle == NULL:
+            raise MemoryError("Out of memory while creating the mesh of a Canvas.")
+
+        memset(rv.point + self.points, 0, sizeof(Point2))
+        memset(rv.attribute + self.points * self.stride, 0, self.stride * sizeof(float))
+
+        memcpy(rv.point, self.position, self.points * sizeof(Point2))
+        memcpy(rv.attribute, self.attribute, self.points * self.stride * sizeof(float))
+        memcpy(rv.triangle, self.index, self.triangles * 3 * sizeof(unsigned int))
+
+        rv.points = self.points
+        rv.triangles = self.triangles
+
+        # The mesh never changes, so its buffers can stay on the GPU.
+        rv.point_version = 1
+        rv.attribute_version = 1
+        rv.triangle_version = 1
+
+        return rv
+
+    ############################################################################
+    # Output
+
+    cdef int add_point(self, double x, double y, double coverage, double u, double v, double *vals) except -1:
+        """
+        Adds a point, and returns its index. `vals` points to the `nvals` caller-supplied attribute values.
+        """
+
+        cdef float *a
+        cdef int i
+        cdef int rv = self.points
+
+        if rv >= self.max_points:
+            raise Exception("Canvas has too many points.")
+
+        if <size_t> rv >= self.position_capacity:
+            grow(<void **> &self.position, &self.position_capacity, rv + 1, 2 * sizeof(float))
+
+        if <size_t> rv >= self.attribute_capacity:
+            grow(<void **> &self.attribute, &self.attribute_capacity, rv + 1, self.stride * sizeof(float))
+
+        self.position[2 * rv] = x
+        self.position[2 * rv + 1] = y
+
+        a = self.attribute + rv * self.stride
+
+        a[0] = u
+        a[1] = v
+        a[2] = vals[0]
+        a[3] = vals[1]
+        a[4] = vals[2]
+        a[5] = vals[3]
+        a[6] = coverage
+
+        for i in range(4, self.nvals):
+            a[i + 3] = vals[i]
+
+        self.points = rv + 1
+
+        return rv
+
+    cdef int add_triangle(self, int a, int b, int c) except -1:
+        """
+        Adds a triangle between the points with the given indices.
+        """
+
+        cdef unsigned int *t
+
+        if self.triangles >= self.max_triangles:
+            raise Exception("Canvas has too many points.")
+
+        if <size_t> self.triangles >= self.index_capacity:
+            grow(<void **> &self.index, &self.index_capacity, self.triangles + 1, 3 * sizeof(unsigned int))
+
+        t = self.index + 3 * self.triangles
+
+        t[0] = a
+        t[1] = b
+        t[2] = c
+
+        self.triangles += 1
+
+        return 0
+
+    cdef int add_quad(self, int a, int b, int c, int d) except -1:
+        """
+        Adds two triangles that cover the quadrilateral with the given corners, in order around it.
+        """
+
+        self.add_triangle(a, b, c)
+        self.add_triangle(a, c, d)
+
+        return 0
+
+    cdef int emit(self, Path p, Py_ssize_t i, double x, double y, double coverage, double su, double sv) except -1:
+        """
+        Adds a vertex generated for point `i` of `p`, at (`x`, `y`), and returns its index. `su` and `sv` are
+        the texture coordinates used in the STROKE mode.
+        """
+
+        cdef double u, v
+
+        if p.tex_mode == TEX_CANVAS:
+            u = x / self.width
+            v = y / self.height
+        elif p.tex_mode == TEX_STROKE:
+            u = su
+            v = sv
+        else:
+            u = p.uv[2 * i]
+            v = p.uv[2 * i + 1]
+
+        return self.add_point(x, y, coverage, u, v, &p.vals[i * p.nvals])
+
+    ############################################################################
+    # Paths
+
+    cdef object resolve_attrs(self, object attrs, Py_ssize_t npoints, bint per_point_allowed):
+        """
+        Checks the recorded attribute values `attrs`, and returns an array holding the caller-supplied values
+        of each of `npoints` input points (of one point, when `npoints` is 0).
+        """
+
+        cdef Py_ssize_t rows = npoints if npoints > 0 else 1
+        cdef Py_ssize_t i
+        cdef int nvals = self.nvals
+        cdef int k, offset, length
+        cdef double[::1] out
+        cdef double[::1] defaults = self.defaults
+        cdef double[::1] source
+
+        if type(attrs) is not tuple:
+            raise TypeError("The attributes of a Canvas operation must be a tuple.")
+
+        rv = new_doubles(rows * nvals)
+        out = rv
+
+        for i in range(rows):
+            for k in range(nvals):
+                out[i * nvals + k] = defaults[k]
+
+        for entry in attrs:
+            if type(entry) is not tuple or len(entry) != 3:
+                raise ValueError("An attribute of a Canvas operation must be (name, per_point, data).")
+
+            name, per_point, data = entry
+
+            if not isinstance(name, str) or name not in self.attr_info:
+                raise ValueError("{!r} is not an attribute declared by this Canvas.".format(name))
+
+            check_bool(per_point, name)
+            source = check_doubles(data, name, 1)
+            offset, length = self.attr_info[name]
+
+            if per_point:
+                if not per_point_allowed:
+                    raise ValueError("{} must be a single value for this shape.".format(name))
+
+                if source.shape[0] != npoints * length:
+                    raise ValueError("{} must have one value of {} numbers for each of the {} points.".format(name, length, npoints))
+
+                for i in range(npoints):
+                    for k in range(length):
+                        out[i * nvals + offset + k] = source[i * length + k]
+
+            else:
+                if source.shape[0] != length:
+                    raise ValueError("{} must be a value of {} numbers.".format(name, length))
+
+                for i in range(rows):
+                    for k in range(length):
+                        out[i * nvals + offset + k] = source[k]
+
+        return rv
+
+    cdef int finish_path(self, Path p, double *tex_rect) except -1:
+        """
+        Finishes a path that holds untransformed positions: computes the texture coordinates of the SHAPE
+        mode, and of the EXPLICIT mode when `tex_rect` is not NULL, and transforms the positions.
+        """
+
+        cdef Py_ssize_t i
+        cdef Py_ssize_t total = p.n + p.extra
+        cdef double x, y, min_x, min_y, max_x, max_y, w, h
+        cdef double u0 = 0.0, v0 = 0.0, u1 = 1.0, v1 = 1.0
+
+        if p.n and (p.tex_mode == TEX_SHAPE or (p.tex_mode == TEX_EXPLICIT and tex_rect != NULL)):
+
+            if p.tex_mode == TEX_EXPLICIT:
+                u0, v0, u1, v1 = tex_rect[0], tex_rect[1], tex_rect[2], tex_rect[3]
+
+            min_x = max_x = p.pos[0]
+            min_y = max_y = p.pos[1]
+
+            for i in range(1, p.n):
+                x = p.pos[2 * i]
+                y = p.pos[2 * i + 1]
+
+                min_x = min(min_x, x)
+                max_x = max(max_x, x)
+                min_y = min(min_y, y)
+                max_y = max(max_y, y)
+
+            w = max_x - min_x
+            h = max_y - min_y
+
+            for i in range(total):
+                p.uv[2 * i] = u0 + ((p.pos[2 * i] - min_x) / w if w > 0 else 0.0) * (u1 - u0)
+                p.uv[2 * i + 1] = v0 + ((p.pos[2 * i + 1] - min_y) / h if h > 0 else 0.0) * (v1 - v0)
+
+        for i in range(total):
+            x = p.pos[2 * i]
+            y = p.pos[2 * i + 1]
+
+            p.pos[2 * i] = self.m[0] * x + self.m[1] * y + self.m[2]
+            p.pos[2 * i + 1] = self.m[3] * x + self.m[4] * y + self.m[5]
+
+        return 0
+
+    cdef double transformed_radius(self, double ux, double uy, double vx, double vy) noexcept:
+        """
+        Returns the length of the longer of the vectors (`ux`, `uy`) and (`vx`, `vy`) once transformed, which
+        is used as the radius of a transformed curve when choosing how many segments to flatten it into.
+        """
+
+        return max(
+            hypot(self.m[0] * ux + self.m[1] * uy, self.m[3] * ux + self.m[4] * uy),
+            hypot(self.m[0] * vx + self.m[1] * vy, self.m[3] * vx + self.m[4] * vy))
+
+    ############################################################################
+    # Strokes
+
+    cdef int stroke(self, Path p, bint closed, double width, int cap, int join, double miter_limit) except -1:
+        """
+        Draws a line of `width` along `p`.
+        """
+
+        cdef Stroke st
+        cdef Py_ssize_t n, nseg, i, j
+        cdef int k
+        cdef int start[4]
+        cdef int end[4]
+        cdef int next_start[4]
+        cdef int last_end[4]
+        cdef double d0x, d0y, l0, d1x = 0, d1y = 0, l1 = 0, total, u
+
+        p.remove_duplicates(closed)
+        n = p.n
+
+        if n < 2 or width <= 0:
+            return 0
+
+        st.width = width
+        st.join = join
+        st.miter_limit = miter_limit
+
+        if self.aa > 0:
+            st.rails = 4
+            st.body = max((width - self.aa) / 2, 0.0)
+            st.outer = (width + self.aa) / 2
+            st.body_coverage = 1.0 if width >= self.aa else width / self.aa
+            st.offset = [-st.outer, -st.body, st.body, st.outer]
+            st.coverage = [0.0, st.body_coverage, st.body_coverage, 0.0]
+        else:
+            st.rails = 2
+            st.body = st.outer = width / 2
+            st.body_coverage = 1.0
+            st.offset = [-st.body, st.body, 0.0, 0.0]
+            st.coverage = [1.0, 1.0, 0.0, 0.0]
+
+        # A width so small that half of it is 0 can't be drawn.
+        if not st.outer > 0:
+            return 0
+
+        nseg = n if closed else n - 1
+
+        if closed:
+            total = 0.0
+
+            for i in range(n):
+                segment(p, i, (i + 1) % n, &d0x, &d0y, &l0)
+                total += l0
+
+            segment(p, n - 1, 0, &d0x, &d0y, &l0)
+            segment(p, 0, 1 % n, &d1x, &d1y, &l1)
+
+            self.join(p, &st, 0, d0x, d0y, l0, d1x, d1y, l1, total, 0.0, last_end, start)
+
+        else:
+            segment(p, 0, 1, &d1x, &d1y, &l1)
+            self.cap(p, &st, 0, d1x, d1y, l1, n == 2, -1.0, 0.0, cap, start)
+
+        u = 0.0
+
+        for i in range(nseg):
+            j = (i + 1) % n
+
+            d0x = d1x
+            d0y = d1y
+            l0 = l1
+            u += l0
+
+            if i < nseg - 1:
+                segment(p, j, (j + 1) % n, &d1x, &d1y, &l1)
+                self.join(p, &st, j, d0x, d0y, l0, d1x, d1y, l1, u, u, end, next_start)
+            elif closed:
+                end = last_end
+            else:
+                self.cap(p, &st, j, d0x, d0y, l0, n == 2, 1.0, u, cap, end)
+
+            for k in range(st.rails - 1):
+                self.add_quad(start[k], start[k + 1], end[k + 1], end[k])
+
+            start = next_start
+
+        return 0
+
+    cdef int cap(self, Path p, Stroke *st, Py_ssize_t j, double dx, double dy, double length, bint single,
+            double along, double u, int cap, int *row) except -1:
+        """
+        Adds the vertices and triangles that end a stroke at point `j`, and stores in `row` the index of
+        the vertex on each rail that the adjoining segment connects to.
+
+        `dx`, `dy`, `length`
+            The direction and length of the adjoining segment.
+
+        `single`
+            True if the adjoining segment is the whole stroke, so its other end is a cap as well.
+
+        `along`
+            1.0 if this is the end of the stroke, -1.0 if it is the start.
+
+        `u`
+            The distance of point `j` along the stroke.
+        """
+
+        cdef double px = p.pos[2 * j]
+        cdef double py = p.pos[2 * j + 1]
+        cdef double nx = -dy
+        cdef double ny = dx
+        cdef double ox = along * dx
+        cdef double oy = along * dy
+        cdef double aa = self.aa
+        cdef double extent = st.width / 2 if cap == CAP_SQUARE else 0.0
+        cdef double shift, bx, by, ex, ey, a, rx, ry, along_r, across_r
+        cdef double inset = 0.0, factor = 1.0
+        cdef int rails = st.rails
+        cdef int first_body = rails // 2 - 1
+        cdef int last_body = rails // 2
+        cdef int k, segments, left, right
+        cdef int prev_body, prev_outer = 0, cur_body, cur_outer = 0
+
+        # With a fringe, a flat end is drawn by ending the body half a fringe early, and fading out over the
+        # fringe's width. The body never ends past the middle of the segment, where the body from the other
+        # end of the segment may end. When the segment is the whole stroke and, with its caps, is shorter than
+        # the fringe, the body has no length left, and its coverage is the fraction of the fringe the stroke
+        # is long, as it is for a stroke narrower than the fringe.
+        if cap == CAP_ROUND:
+            shift = 0.0
+        elif rails == 4:
+            inset = min(aa / 2, length / 2 + extent)
+            shift = extent - inset
+
+            if single:
+                factor = 2 * inset / aa
+        else:
+            shift = extent
+
+        bx = px + ox * shift
+        by = py + oy * shift
+
+        for k in range(rails):
+            row[k] = self.emit(
+                p, j, bx + st.offset[k] * nx, by + st.offset[k] * ny, st.coverage[k] * factor,
+                u + along * shift, 0.5 + st.offset[k] / (2 * st.outer))
+
+        if cap != CAP_ROUND:
+
+            if rails == 4:
+                ex = px + ox * (extent + aa / 2)
+                ey = py + oy * (extent + aa / 2)
+
+                left = self.emit(p, j, ex - st.outer * nx, ey - st.outer * ny, 0.0, u + along * (extent + aa / 2), 0.0)
+                right = self.emit(p, j, ex + st.outer * nx, ey + st.outer * ny, 0.0, u + along * (extent + aa / 2), 1.0)
+
+                self.add_quad(row[1], row[2], right, left)
+                self.add_triangle(row[1], row[0], left)
+                self.add_triangle(row[2], row[3], right)
+
+            return 0
+
+        # A round cap is a fan around the end of the body, from the negative side to the positive side.
+        segments = arc_segments(st.width / 2, M_PI, self.tolerance)
+
+        prev_body = row[first_body]
+
+        if rails == 4:
+            prev_outer = row[0]
+
+        for k in range(1, segments + 1):
+
+            if k == segments:
+                cur_body = row[last_body]
+
+                if rails == 4:
+                    cur_outer = row[3]
+
+            else:
+                a = along * M_PI * k / segments
+                rx = -nx * cos(a) + ny * sin(a)
+                ry = -nx * sin(a) - ny * cos(a)
+
+                along_r = rx * dx + ry * dy
+                across_r = rx * nx + ry * ny
+
+                cur_body = self.emit(
+                    p, j, px + st.body * rx, py + st.body * ry, st.body_coverage,
+                    u + st.body * along_r, 0.5 + st.body * across_r / (2 * st.outer))
+
+                if rails == 4:
+                    cur_outer = self.emit(
+                        p, j, px + st.outer * rx, py + st.outer * ry, 0.0,
+                        u + st.outer * along_r, 0.5 + across_r / 2)
+
+            if k >= 2:
+                self.add_triangle(row[first_body], prev_body, cur_body)
+
+            if rails == 4:
+                self.add_quad(prev_body, prev_outer, cur_outer, cur_body)
+
+            prev_body = cur_body
+            prev_outer = cur_outer
+
+        return 0
+
+    cdef int join(self, Path p, Stroke *st, Py_ssize_t j,
+            double d0x, double d0y, double l0, double d1x, double d1y, double l1,
+            double u_end, double u_start, int *end, int *start) except -1:
+        """
+        Adds the vertices and triangles that join the two segments of a stroke that meet at point `j`. The
+        index of the vertex on each rail is stored in `end` for the segment that ends at the point, and
+        in `start` for the segment that starts there.
+
+        The same number of vertices and triangles is added however the join is drawn, as the choice between
+        the two ways of drawing the inner side depends on the width of the fringe.
+
+        `d0x`, `d0y`, `l0`
+            The direction and length of the segment that ends at the point.
+
+        `d1x`, `d1y`, `l1`
+            The direction and length of the segment that starts at the point.
+
+        `u_end`, `u_start`
+            The distance of the point along the stroke, for each of the two segments.
+        """
+
+        cdef double px = p.pos[2 * j]
+        cdef double py = p.pos[2 * j + 1]
+        cdef double n0x = -d0y
+        cdef double n0y = d0x
+        cdef double n1x = -d1y
+        cdef double n1y = d1x
+
+        # Adding 0.0 turns a negative zero into a positive one, so an exact reversal turns one way.
+        cdef double cross = d0x * d1y - d0y * d1x + 0.0
+        cdef double dot = d0x * d1x + d0y * d1y
+        cdef double one_dot = 1.0 + dot
+
+        # The side of the stroke that is on the outside of the turn.
+        cdef double s = -1.0 if cross >= 0 else 1.0
+
+        cdef double mx = 0, my = 0, o, v, x, y, angle = 0, a, rx, ry
+        cdef int rails = st.rails
+        cdef int k, segments, pivot, body_rail, outer_rail
+        cdef int prev_body, prev_outer = 0, cur_body, cur_outer = 0
+        cdef bint mitered
+
+        # On the inside of the turn, the edges of the two segments meet at the miter point, so a translucent
+        # stroke does not overlap itself. When that point would be past the end of a segment, or the path
+        # reverses, the segments are drawn as overlapping rectangles instead.
+        mitered = one_dot > 1e-12 and st.outer * fabs(cross) <= one_dot * min(l0, l1)
+
+        if mitered:
+            mx = (n0x + n1x) / one_dot
+            my = (n0y + n1y) / one_dot
+
+        for k in range(rails):
+            o = st.offset[k]
+            v = 0.5 + o / (2 * st.outer)
+
+            if mitered and (-1.0 if k < rails // 2 else 1.0) != s:
+                x = px + o * mx
+                y = py + o * my
+
+                end[k] = self.emit(p, j, x, y, st.coverage[k], u_end, v)
+                start[k] = self.emit(p, j, x, y, st.coverage[k], u_start, v)
+            else:
+                end[k] = self.emit(p, j, px + o * n0x, py + o * n0y, st.coverage[k], u_end, v)
+                start[k] = self.emit(p, j, px + o * n1x, py + o * n1y, st.coverage[k], u_start, v)
+
+        # The outside of the turn is a fan around a pivot: the inner edge of the body, or the point itself
+        # when the segments overlap.
+        if mitered:
+            pivot = self.emit(
+                p, j, px - s * st.body * mx, py - s * st.body * my, st.body_coverage,
+                u_start, 0.5 - s * st.body / (2 * st.outer))
+        else:
+            pivot = self.emit(p, j, px, py, st.body_coverage, u_start, 0.5)
+
+        if s > 0:
+            body_rail = rails // 2
+            outer_rail = rails - 1
+        else:
+            body_rail = rails // 2 - 1
+            outer_rail = 0
+
+        if st.join == JOIN_BEVEL:
+            segments = 1
+        elif st.join == JOIN_MITER:
+            segments = 2
+        else:
+            angle = atan2(cross, dot)
+            segments = arc_segments(st.width / 2, fabs(angle), self.tolerance)
+
+        prev_body = end[body_rail]
+
+        if rails == 4:
+            prev_outer = end[outer_rail]
+
+        # Where a closed stroke meets its start, the distance along it jumps from its length back to 0. The
+        # fan is on the starting side, so it gets its own copies of the vertices it begins at, rather than
+        # stretching the whole range of distances across its first triangle.
+        if u_end != u_start:
+            prev_body = self.emit(
+                p, j, px + st.offset[body_rail] * n0x, py + st.offset[body_rail] * n0y, st.body_coverage,
+                u_start, 0.5 + s * st.body / (2 * st.outer))
+
+            if rails == 4:
+                prev_outer = self.emit(
+                    p, j, px + st.offset[outer_rail] * n0x, py + st.offset[outer_rail] * n0y, 0.0, u_start, 0.5 + s * 0.5)
+
+        for k in range(1, segments + 1):
+
+            if k == segments:
+                cur_body = start[body_rail]
+
+                if rails == 4:
+                    cur_outer = start[outer_rail]
+
+            else:
+                if st.join == JOIN_ROUND:
+                    a = angle * k / segments
+                    rx = s * (n0x * cos(a) - n0y * sin(a))
+                    ry = s * (n0x * sin(a) + n0y * cos(a))
+
+                elif mitered and 2.0 <= st.miter_limit * st.miter_limit * one_dot:
+                    # The tip of the miter, which is sqrt(2 / one_dot) times the half-width from the point.
+                    rx = s * mx
+                    ry = s * my
+
+                else:
+                    # The middle of the bevel.
+                    rx = s * (n0x + n1x) / 2
+                    ry = s * (n0y + n1y) / 2
+
+                cur_body = self.emit(
+                    p, j, px + st.body * rx, py + st.body * ry, st.body_coverage,
+                    u_start, 0.5 + s * st.body / (2 * st.outer))
+
+                if rails == 4:
+                    cur_outer = self.emit(p, j, px + st.outer * rx, py + st.outer * ry, 0.0, u_start, 0.5 + s * 0.5)
+
+            self.add_triangle(pivot, prev_body, cur_body)
+
+            if rails == 4:
+                self.add_quad(prev_body, prev_outer, cur_outer, cur_body)
+
+            prev_body = cur_body
+            prev_outer = cur_outer
+
+        return 0
+
+    ############################################################################
+    # Fills
+
+    cdef double outline_area(self, Path p) noexcept:
+        """
+        Returns twice the signed area of the outline of `p`, measured around the outline's first point, which
+        keeps it accurate far from the origin.
+        """
+
+        cdef Py_ssize_t i, j
+        cdef double rv = 0.0
+        cdef double x, y
+
+        if p.n == 0:
+            return 0.0
+
+        x = p.pos[0]
+        y = p.pos[1]
+
+        for i in range(p.n):
+            j = (i + 1) % p.n
+            rv += (p.pos[2 * i] - x) * (p.pos[2 * j + 1] - y) - (p.pos[2 * j] - x) * (p.pos[2 * i + 1] - y)
+
+        return rv
+
+    cdef bint is_flat(self, Path p) noexcept:
+        """
+        Returns true if every point of the outline of `p` is on one line, so that the outline has no inside.
+        An outline that crosses itself can have no area without being flat.
+        """
+
+        cdef Py_ssize_t i
+        cdef Py_ssize_t far = 0
+        cdef double x, y, fx, fy, distance
+        cdef double longest = 0.0
+
+        if p.n < 3:
+            return True
+
+        x = p.pos[0]
+        y = p.pos[1]
+
+        for i in range(1, p.n):
+            distance = (p.pos[2 * i] - x) ** 2 + (p.pos[2 * i + 1] - y) ** 2
+
+            if distance > longest:
+                longest = distance
+                far = i
+
+        fx = p.pos[2 * far] - x
+        fy = p.pos[2 * far + 1] - y
+
+        for i in range(1, p.n):
+            if fabs(fx * (p.pos[2 * i + 1] - y) - fy * (p.pos[2 * i] - x)) > FLAT * longest:
+                return False
+
+        return True
+
+    cdef void fringe_offset(self, double nax, double nay, double nbx, double nby, double *ox, double *oy) noexcept:
+        """
+        Stores the offset from a corner of an outline to the outside of the fringe, half the fringe's width
+        out from both edges that meet at the corner, which have the outward normals (`nax`, `nay`) and
+        (`nbx`, `nby`). The offset is limited in length, as it would be unbounded at a sharp corner.
+        """
+
+        cdef double half = self.aa / 2
+        cdef double scale = 1.0 + nax * nbx + nay * nby
+        cdef double x, y, length
+
+        if scale > 1e-9:
+            x = half * (nax + nbx) / scale
+            y = half * (nay + nby) / scale
+            length = hypot(x, y)
+
+            if length > FRINGE_MITER_LIMIT * half:
+                x *= FRINGE_MITER_LIMIT * half / length
+                y *= FRINGE_MITER_LIMIT * half / length
+
+        else:
+            x = half * nax
+            y = half * nay
+
+        ox[0] = x
+        oy[0] = y
+
+    cdef Py_ssize_t inset(self, Path p, double sign, double distance, int shared, double[::1] a, double[::1] b) noexcept:
+        """
+        Stores in `a` the corners of the convex outline of `p` after each of its edges, except the `shared`
+        ones, has been moved in by `distance`, and returns how many there are. It returns 0 if nothing is
+        left of the outline. `b` is working space the size of `a`.
+        """
+
+        cdef Py_ssize_t n = p.n
+        cdef Py_ssize_t limit = a.shape[0] // 2
+        cdef Py_ssize_t m, count, i, j, k
+        cdef double nx, ny, ax, ay, sj, sk, t
+
+        for i in range(n):
+            a[2 * i] = p.pos[2 * i]
+            a[2 * i + 1] = p.pos[2 * i + 1]
+
+        m = n
+
+        for i in range(n):
+            if is_shared(i, n, shared):
+                continue
+
+            edge_normal(p, i, (i + 1) % n, sign, &nx, &ny)
+            ax = p.pos[2 * i]
+            ay = p.pos[2 * i + 1]
+
+            # Keep what is at least the distance inside this edge.
+            count = 0
+
+            for j in range(m):
+                k = (j + 1) % m
+                sj = (a[2 * j] - ax) * nx + (a[2 * j + 1] - ay) * ny + distance
+                sk = (a[2 * k] - ax) * nx + (a[2 * k + 1] - ay) * ny + distance
+
+                if sj <= 0 and count < limit:
+                    b[2 * count] = a[2 * j]
+                    b[2 * count + 1] = a[2 * j + 1]
+                    count += 1
+
+                if (sj <= 0) != (sk <= 0) and count < limit:
+                    t = sj / (sj - sk)
+                    b[2 * count] = a[2 * j] + t * (a[2 * k] - a[2 * j])
+                    b[2 * count + 1] = a[2 * j + 1] + t * (a[2 * k + 1] - a[2 * j + 1])
+                    count += 1
+
+            m = count
+
+            if m == 0:
+                return 0
+
+            for j in range(2 * m):
+                a[j] = b[j]
+
+        return m
+
+    cdef bint inset_edge(self, Path p, double sign, double distance, int shared, Py_ssize_t internal, double *first, double *last) noexcept:
+        """
+        Finds the part of the shared edge that starts at the point `internal` of the convex outline of `p`
+        that is left after every edge that is not shared has been moved in by `distance`. If there is one,
+        this stores how far along the edge it starts and ends, as fractions, and returns true.
+        """
+
+        cdef Py_ssize_t n = p.n
+        cdef Py_ssize_t i
+        cdef Py_ssize_t end = (internal + 1) % n
+        cdef double nx, ny, ax, ay, sa, sb, t
+        cdef double low = 0.0
+        cdef double high = 1.0
+
+        for i in range(n):
+            if is_shared(i, n, shared):
+                continue
+
+            edge_normal(p, i, (i + 1) % n, sign, &nx, &ny)
+            ax = p.pos[2 * i]
+            ay = p.pos[2 * i + 1]
+
+            sa = (p.pos[2 * internal] - ax) * nx + (p.pos[2 * internal + 1] - ay) * ny + distance
+            sb = (p.pos[2 * end] - ax) * nx + (p.pos[2 * end + 1] - ay) * ny + distance
+
+            if sa > 0 and sb > 0:
+                return False
+
+            if sa > 0:
+                low = max(low, sa / (sa - sb))
+            elif sb > 0:
+                high = min(high, sa / (sa - sb))
+
+        if low > high:
+            return False
+
+        first[0] = low
+        last[0] = high
+
+        return True
+
+    cdef void nearest(self, double[::1] corners, Py_ssize_t m, double sign, double x, double y, double *ox, double *oy) noexcept:
+        """
+        Stores the point nearest to (`x`, `y`) that is in the convex shape with the `m` given corners, which
+        go around it the way `sign` says the outline does.
+        """
+
+        cdef Py_ssize_t j, k
+        cdef double ax, ay, ex, ey, length, t, px, py, distance
+        cdef double best = INFINITY
+        cdef bint inside = m >= 3
+        cdef bint has_edge = False
+
+        ox[0] = corners[0]
+        oy[0] = corners[1]
+
+        for j in range(m):
+            k = (j + 1) % m
+            ax = corners[2 * j]
+            ay = corners[2 * j + 1]
+            ex = corners[2 * k] - ax
+            ey = corners[2 * k + 1] - ay
+            length = ex * ex + ey * ey
+
+            if length > 0:
+                has_edge = True
+
+                # A point on an edge is not inside, so that a shape that has collapsed onto a line has no
+                # inside.
+                if sign * (ex * (y - ay) - ey * (x - ax)) <= 0:
+                    inside = False
+
+                t = min(max(((x - ax) * ex + (y - ay) * ey) / length, 0.0), 1.0)
+            else:
+                t = 0.0
+
+            px = ax + t * ex
+            py = ay + t * ey
+            distance = (x - px) ** 2 + (y - py) ** 2
+
+            if distance < best:
+                best = distance
+                ox[0] = px
+                oy[0] = py
+
+        if inside and has_edge:
+            ox[0] = x
+            oy[0] = y
+
+    cdef int fill_convex(self, Path p, int shared) except -1:
+        """
+        Fills the convex outline of `p` as a fan of triangles around the centre point stored after it, which
+        is inside the outline.
+
+        With a fringe, the fully covered body is what is left of the outline when each edge is moved in by
+        half the fringe's width, and the fringe reaches half its width outside the outline. Each point of the
+        outline gives the body its nearest point, so points whose part of the outline has shrunk away share a
+        corner of the body. When the outline is too thin for anything to be left, the edges are moved in as
+        far as they can be, and the body's coverage is that distance as a fraction of half the fringe's
+        width, so a shape fades as it becomes thinner than the fringe.
+
+        `shared`
+            Which of the two edges at the last point of the outline are shared with another outline, that
+            is drawn on the other side of them: SHARED_IN for the edge that ends at the last point,
+            SHARED_OUT for the one that starts there, both, or 0. A shared edge is not moved in and has no
+            fringe. The fringe of the edge next to it ends square to that edge, unless the path gives the
+            place of the fringe at that end, as the parts of a pie do where the pie's arc is divided.
+        """
+
+        cdef Py_ssize_t n = p.n
+        cdef Py_ssize_t i, j, m, before, edge, end
+        cdef int centre, body = 0, fringe = 0, index, step, k
+        cdef double sign, cx, cy, x, y, half, low, high, middle, length
+        cdef double nax, nay, nbx, nby, ox, oy
+        cdef double coverage = 1.0
+        cdef double extent = 0.0
+        cdef double first[2]
+        cdef double last[2]
+        cdef bint left[2]
+        cdef double[::1] corners
+        cdef double[::1] work
+
+        if n < 3:
+            return 0
+
+        x = p.pos[2 * n - 2]
+        y = p.pos[2 * n - 1]
+
+        # Points that are almost at the same place are one point, as the direction of the edge between them
+        # is lost to rounding, and the body is found from the directions of the edges.
+        for i in range(1, n):
+            extent = max(extent, (p.pos[2 * i] - p.pos[0]) ** 2 + (p.pos[2 * i + 1] - p.pos[1]) ** 2)
+
+        p.remove_duplicates(True, NEARNESS * extent)
+        n = p.n
+
+        if n < 3 or self.is_flat(p):
+            return 0
+
+        # The shared edges are still at the last point unless that point was removed.
+        if shared and (p.pos[2 * n - 2] != x or p.pos[2 * n - 1] != y):
+            return 0
+
+        sign = 1.0 if self.outline_area(p) >= 0 else -1.0
+        cx = p.pos[2 * n]
+        cy = p.pos[2 * n + 1]
+
+        if not self.aa > 0:
+            centre = self.emit(p, n, cx, cy, 1.0, 0.0, 0.0)
+
+            for i in range(n):
+                index = self.emit(p, i, p.pos[2 * i], p.pos[2 * i + 1], 1.0, 0.0, 0.0)
+
+                if i == 0:
+                    body = index
+
+            for i in range(n):
+                self.add_triangle(centre, body + i, body + (i + 1) % n)
+
+            return 0
+
+        half = self.aa / 2
+
+        # Moving an edge in adds at most one corner.
+        corners = new_doubles(2 * (2 * n + 8))
+        work = new_doubles(2 * (2 * n + 8))
+
+        m = self.inset(p, sign, half, shared, corners, work)
+
+        if m == 0:
+            low = 0.0
+            high = half
+
+            for step in range(INSET_STEPS):
+                middle = (low + high) / 2
+
+                if self.inset(p, sign, middle, shared, corners, work):
+                    low = middle
+                else:
+                    high = middle
+
+            m = self.inset(p, sign, low, shared, corners, work)
+            coverage = low / half
+
+            if m == 0:
+                corners[0] = cx
+                corners[1] = cy
+                m = 1
+                coverage = 0.0
+
+        self.nearest(corners, m, sign, cx, cy, &x, &y)
+        centre = self.emit(p, n, x, y, coverage, 0.0, 0.0)
+
+        # The part of each shared edge that the body reaches. The edge that ends at the last point is the
+        # first of the two, and the edge that starts there the second.
+        for k in range(2):
+            left[k] = is_shared(n - 2 + k, n, shared) and self.inset_edge(
+                p, sign, coverage * half, shared, n - 2 + k, &first[k], &last[k])
+
+        for i in range(n):
+            self.nearest(corners, m, sign, p.pos[2 * i], p.pos[2 * i + 1], &x, &y)
+
+            # The body's point for an end of a shared edge is where the body reaches along that edge, and
+            # for the point between two shared edges, the point itself.
+            for k in range(2):
+                edge = n - 2 + k
+                end = (edge + 1) % n
+
+                if not left[k] or (i != edge and i != end):
+                    continue
+
+                if shared == SHARED_IN | SHARED_OUT and i == n - 1:
+                    length = 1.0 if k == 0 else 0.0
+                else:
+                    length = first[k] if i == edge else last[k]
+
+                x = p.pos[2 * edge] + length * (p.pos[2 * end] - p.pos[2 * edge])
+                y = p.pos[2 * edge + 1] + length * (p.pos[2 * end + 1] - p.pos[2 * edge + 1])
+
+            index = self.emit(p, i, x, y, coverage, 0.0, 0.0)
+
+            if i == 0:
+                body = index
+
+        for i in range(n):
+            before = (i + n - 1) % n
+
+            edge_normal(p, before, i, sign, &nax, &nay)
+            edge_normal(p, i, (i + 1) % n, sign, &nbx, &nby)
+
+            # An end of a shared edge has the fringe of its other edge alone, if that has one, unless the
+            # path says where the fringe of the outline it is part of goes.
+            if i == 0 and p.fringe_given[0]:
+                ox = p.fringe_x[0]
+                oy = p.fringe_y[0]
+            elif i == n - 2 and p.fringe_given[1]:
+                ox = p.fringe_x[1]
+                oy = p.fringe_y[1]
+            elif is_shared(before, n, shared) and is_shared(i, n, shared):
+                ox = 0.0
+                oy = 0.0
+            else:
+                if is_shared(before, n, shared):
+                    nax = nbx
+                    nay = nby
+                elif is_shared(i, n, shared):
+                    nbx = nax
+                    nby = nay
+
+                self.fringe_offset(nax, nay, nbx, nby, &ox, &oy)
+
+            index = self.emit(p, i, p.pos[2 * i] + ox, p.pos[2 * i + 1] + oy, 0.0, 0.0, 0.0)
+
+            if i == 0:
+                fringe = index
+
+        for i in range(n):
+            j = (i + 1) % n
+
+            self.add_triangle(centre, body + i, body + j)
+
+            if not is_shared(i, n, shared):
+                self.add_quad(body + i, fringe + i, fringe + j, body + j)
+
+        return 0
+
+    cdef int fill_polygon(self, Path p) except -1:
+        """
+        Fills the outline of `p`, which may be concave, by cutting ears off it. The outline is fully covered,
+        and with a fringe, the fringe reaches half its width outside it.
+
+        An outline that crosses itself has no valid triangulation. It is still covered with triangles between
+        its points, so drawing it always finishes and gives finite geometry.
+        """
+
+        cdef Py_ssize_t n, i
+        cdef int body = 0, fringe = 0, index
+        cdef int a, b, c, q, current, remaining, misses
+        cdef double sign, nax, nay, nbx, nby, ox, oy
+        cdef double ax, ay, bx, by, cx, cy, qx, qy
+        cdef bint ear
+        cdef int[::1] before
+        cdef int[::1] after
+
+        p.remove_duplicates(True)
+        n = p.n
+
+        if n < 3:
+            return 0
+
+        if self.is_flat(p):
+            return 0
+
+        # An outline that crosses itself can have no area, and is still drawn.
+        sign = 1.0 if self.outline_area(p) >= 0 else -1.0
+
+        for i in range(n):
+            index = self.emit(p, i, p.pos[2 * i], p.pos[2 * i + 1], 1.0, 0.0, 0.0)
+
+            if i == 0:
+                body = index
+
+        if self.aa > 0:
+            for i in range(n):
+                edge_normal(p, (i + n - 1) % n, i, sign, &nax, &nay)
+                edge_normal(p, i, (i + 1) % n, sign, &nbx, &nby)
+                self.fringe_offset(nax, nay, nbx, nby, &ox, &oy)
+
+                index = self.emit(p, i, p.pos[2 * i] + ox, p.pos[2 * i + 1] + oy, 0.0, 0.0, 0.0)
+
+                if i == 0:
+                    fringe = index
+
+            for i in range(n):
+                self.add_quad(body + i, fringe + i, fringe + (i + 1) % n, body + (i + 1) % n)
+
+        # The points still in the outline, as a doubly linked list.
+        before = array.array("i", bytes(4 * n))
+        after = array.array("i", bytes(4 * n))
+
+        for i in range(n):
+            before[i] = (i + n - 1) % n
+            after[i] = (i + 1) % n
+
+        current = 0
+        remaining = n
+        misses = 0
+
+        # Each pass either removes a point or counts a miss, and a run of misses as long as the outline ends
+        # the loop, so this finishes.
+        while remaining > 3 and misses < remaining:
+            a = before[current]
+            b = current
+            c = after[current]
+
+            ax = p.pos[2 * a]
+            ay = p.pos[2 * a + 1]
+            bx = p.pos[2 * b]
+            by = p.pos[2 * b + 1]
+            cx = p.pos[2 * c]
+            cy = p.pos[2 * c + 1]
+
+            # An ear is a convex corner whose triangle holds none of the other points.
+            ear = sign * ((bx - ax) * (cy - by) - (by - ay) * (cx - bx)) > 0
+
+            if ear:
+                q = after[c]
+
+                while q != a:
+                    qx = p.pos[2 * q]
+                    qy = p.pos[2 * q + 1]
+
+                    if (sign * ((bx - ax) * (qy - ay) - (by - ay) * (qx - ax)) >= 0
+                            and sign * ((cx - bx) * (qy - by) - (cy - by) * (qx - bx)) >= 0
+                            and sign * ((ax - cx) * (qy - cy) - (ay - cy) * (qx - cx)) >= 0
+                            and not (qx == ax and qy == ay) and not (qx == bx and qy == by) and not (qx == cx and qy == cy)):
+                        ear = False
+                        break
+
+                    q = after[q]
+
+            if ear:
+                self.add_triangle(body + a, body + b, body + c)
+
+                after[a] = c
+                before[c] = a
+                remaining -= 1
+                misses = 0
+                current = a
+            else:
+                misses += 1
+                current = c
+
+        # What is left is a triangle, or an outline that no ear could be found on.
+        a = current
+        b = after[a]
+        c = after[b]
+
+        for i in range(remaining - 2):
+            self.add_triangle(body + a, body + b, body + c)
+            b = c
+            c = after[c]
+
+        return 0
+
+    ############################################################################
+    # Operations
+
+    cdef int op_polyline(self, tuple op) except -1:
+        cdef double[::1] source
+        cdef double width, miter_limit
+        cdef int cap, join, tex_mode, per
+        cdef bint closed
+        cdef Py_ssize_t n, i
+        cdef Path p
+
+        check_length(op, 10)
+        _, _, points, width_o, cap_o, join_o, miter_limit_o, closed_o, tex_o, attrs = op
+
+        tex_mode = check_constant(TEX_MODES, tex_o, "texture coordinate mode")
+        per = 4 if tex_mode == TEX_EXPLICIT else 2
+        source = check_doubles(points, "points", per)
+        n = source.shape[0] // per
+
+        if n < 2:
+            raise ValueError("A line needs at least 2 points.")
+
+        width = check_non_negative(width_o, "width")
+        cap = check_constant(CAPS, cap_o, "cap")
+        join = check_constant(JOINS, join_o, "join")
+        miter_limit = check_number(miter_limit_o, "miter_limit")
+        closed = check_bool(closed_o, "closed")
+
+        if miter_limit < 1:
+            raise ValueError("miter_limit must be at least 1.")
+
+        vals = self.resolve_attrs(attrs, n, True)
+
+        if width == 0:
+            return 0
+
+        p = Path(n, 0, tex_mode, self.nvals, vals)
+
+        for i in range(n):
+            p.pos[2 * i] = source[per * i]
+            p.pos[2 * i + 1] = source[per * i + 1]
+
+            if per == 4:
+                p.uv[2 * i] = source[per * i + 2]
+                p.uv[2 * i + 1] = source[per * i + 3]
+
+        self.finish_path(p, NULL)
+        self.stroke(p, closed, width, cap, join, miter_limit)
+
+        return 0
+
+    cdef int op_triangles(self, tuple op) except -1:
+        cdef double[::1] source
+        cdef unsigned int[::1] index_view
+        cdef int tex_mode, per, base = 0
+        cdef Py_ssize_t n, i, count
+        cdef Path p
+
+        check_length(op, 6)
+        _, _, points, indices, tex_o, attrs = op
+
+        tex_mode = check_constant(TEX_MODES, tex_o, "texture coordinate mode")
+        per = 4 if tex_mode == TEX_EXPLICIT else 2
+        source = check_doubles(points, "points", per)
+        n = source.shape[0] // per
+
+        if indices is None:
+            if n % 3:
+                raise ValueError("triangles needs 3 points for each triangle when indices is not given.")
+
+            count = n
+
+        else:
+            if not isinstance(indices, array.array) or indices.typecode != "I":
+                raise TypeError("indices must be an array of unsigned ints.")
+
+            index_view = indices
+            count = index_view.shape[0]
+
+            if count % 3:
+                raise ValueError("indices must have 3 entries for each triangle.")
+
+            for i in range(count):
+                if index_view[i] >= n:
+                    raise ValueError("indices contains {}, but there are only {} points.".format(index_view[i], n))
+
+        vals = self.resolve_attrs(attrs, n, True)
+
+        # Triangles have no path to measure distance along.
+        if tex_mode == TEX_STROKE:
+            tex_mode = TEX_SHAPE
+
+        p = Path(n, 0, tex_mode, self.nvals, vals)
+
+        for i in range(n):
+            p.pos[2 * i] = source[per * i]
+            p.pos[2 * i + 1] = source[per * i + 1]
+
+            if per == 4:
+                p.uv[2 * i] = source[per * i + 2]
+                p.uv[2 * i + 1] = source[per * i + 3]
+
+        self.finish_path(p, NULL)
+
+        for i in range(n):
+            if i == 0:
+                base = self.emit(p, i, p.pos[0], p.pos[1], 1.0, 0.0, 0.0)
+            else:
+                self.emit(p, i, p.pos[2 * i], p.pos[2 * i + 1], 1.0, 0.0, 0.0)
+
+        for i in range(0, count, 3):
+            if indices is None:
+                self.add_triangle(base + i, base + i + 1, base + i + 2)
+            else:
+                self.add_triangle(base + index_view[i], base + index_view[i + 1], base + index_view[i + 2])
+
+        return 0
+
+    cdef int op_polygon(self, tuple op) except -1:
+        cdef double[::1] source
+        cdef int tex_mode, per
+        cdef Py_ssize_t n, i
+        cdef Path p
+
+        check_length(op, 5)
+        _, _, points, tex_o, attrs = op
+
+        tex_mode = check_constant(TEX_MODES, tex_o, "texture coordinate mode")
+        per = 4 if tex_mode == TEX_EXPLICIT else 2
+        source = check_doubles(points, "points", per)
+        n = source.shape[0] // per
+
+        if n < 3:
+            raise ValueError("A polygon needs at least 3 points.")
+
+        vals = self.resolve_attrs(attrs, n, True)
+
+        # A fill has no path to measure distance along.
+        if tex_mode == TEX_STROKE:
+            tex_mode = TEX_SHAPE
+
+        p = Path(n, 0, tex_mode, self.nvals, vals)
+
+        for i in range(n):
+            p.pos[2 * i] = source[per * i]
+            p.pos[2 * i + 1] = source[per * i + 1]
+
+            if per == 4:
+                p.uv[2 * i] = source[per * i + 2]
+                p.uv[2 * i + 1] = source[per * i + 3]
+
+        self.finish_path(p, NULL)
+        self.fill_polygon(p)
+
+        return 0
+
+    cdef int op_rect(self, tuple op) except -1:
+        cdef double x, y, w, h, radius, width, angle, px, py
+        cdef double corner_x[4]
+        cdef double corner_y[4]
+        cdef double tex_rect[4]
+        cdef double[::1] rows
+        cdef int join, tex_mode, corner, k, segments = 0
+        cdef bint fill
+        cdef Py_ssize_t count, i
+        cdef Path p
+
+        check_length(op, 13)
+        _, _, x_o, y_o, w_o, h_o, fill_o, radius_o, width_o, join_o, tex_o, tex_rect_o, attrs = op
+
+        x = check_number(x_o, "x")
+        y = check_number(y_o, "y")
+        w = check_non_negative(w_o, "w")
+        h = check_non_negative(h_o, "h")
+        fill = check_bool(fill_o, "fill")
+        radius = check_non_negative(radius_o, "radius")
+        width = check_non_negative(width_o, "width")
+        join = check_constant(JOINS, join_o, "join")
+        tex_mode = check_constant(TEX_MODES, tex_o, "texture coordinate mode")
+        check_tex_rect(tex_rect_o, tex_rect)
+
+        rows = self.resolve_attrs(attrs, 4, True)
+
+        if fill:
+            if tex_mode == TEX_STROKE:
+                tex_mode = TEX_SHAPE
+        elif width == 0:
+            return 0
+
+        radius = min(radius, w / 2, h / 2)
+
+        if radius > 0:
+            segments = arc_segments(self.transformed_radius(radius, 0.0, 0.0, radius), M_PI / 2, self.tolerance)
+            count = 4 * (segments + 1)
+        else:
+            count = 4
+
+        p = Path(count, 1 if fill else 0, tex_mode, self.nvals)
+
+        # The corners, clockwise from the top left, or the centres of the arcs that round them.
+        corner_x = [x + radius, x + w - radius, x + w - radius, x + radius]
+        corner_y = [y + radius, y + radius, y + h - radius, y + h - radius]
+
+        i = 0
+
+        for corner in range(4):
+            for k in range(segments + 1):
+                if radius > 0:
+                    angle = M_PI + (corner + <double> k / segments) * M_PI / 2
+                    px = corner_x[corner] + radius * cos(angle)
+                    py = corner_y[corner] + radius * sin(angle)
+                else:
+                    px = corner_x[corner]
+                    py = corner_y[corner]
+
+                # Rounding can put a point of an arc just outside the rectangle.
+                px = min(max(px, x), x + w)
+                py = min(max(py, y), y + h)
+
+                p.pos[2 * i] = px
+                p.pos[2 * i + 1] = py
+                p.set_bilinear(i, rows, (px - x) / w if w > 0 else 0.0, (py - y) / h if h > 0 else 0.0)
+
+                i += 1
+
+        if fill:
+            p.pos[2 * count] = x + w / 2
+            p.pos[2 * count + 1] = y + h / 2
+            p.set_bilinear(count, rows, 0.5, 0.5)
+
+        self.finish_path(p, tex_rect if tex_mode == TEX_EXPLICIT else NULL)
+
+        if fill:
+            self.fill_convex(p, 0)
+        else:
+            self.stroke(p, True, width, CAP_BUTT, join, DEFAULT_MITER_LIMIT)
+
+        return 0
+
+    cdef Path part_of_pie(self, Path p, Py_ssize_t before, double before_t, Py_ssize_t first, Py_ssize_t last, Py_ssize_t after, double after_t):
+        """
+        Returns a path with the outline of part of the finished pie `p`, the last point of whose outline is
+        the centre of the pie: a point the fraction `before_t` of the way from the point `before` of the arc
+        to the next, if `before` is not -1, the points `first` to `last` of the arc, a point `after_t` of the
+        way from the point `after` to the next, if `after` is not -1, and the centre of the pie. The centre
+        point that the path is filled around is between its first point, the last of its arc, and the centre
+        of the pie.
+        """
+
+        cdef Py_ssize_t count = last - first + 2 + (before >= 0) + (after >= 0)
+        cdef Py_ssize_t i = 0
+        cdef Py_ssize_t j
+        cdef int k
+        cdef Path rv = Path(count, 1, p.tex_mode, p.nvals)
+
+        if before >= 0:
+            rv.copy_between(p, before, before_t, i)
+            i += 1
+
+        for j in range(first, last + 1):
+            rv.copy_from(p, j, i)
+            i += 1
+
+        if after >= 0:
+            rv.copy_between(p, after, after_t, i)
+            i += 1
+
+        rv.copy_from(p, p.n - 1, i)
+        rv.copy_from(p, p.n - 1, count)
+
+        for k in range(2):
+            rv.pos[2 * count + k] = (rv.pos[k] + rv.pos[2 * (count - 2) + k] + rv.pos[2 * (count - 1) + k]) / 3
+            rv.uv[2 * count + k] = (rv.uv[k] + rv.uv[2 * (count - 2) + k] + rv.uv[2 * (count - 1) + k]) / 3
+
+        return rv
+
+    cdef int fill_reflex_pie(self, Path p, Py_ssize_t segments) except -1:
+        """
+        Fills the finished pie `p`, which is more than half a turn and so is not convex, whose arc has
+        `segments` lines, and returns 1, or returns 0 if it can't be filled this way.
+
+        The pie is filled as three convex pies that share edges. The first and the last reach a quarter turn,
+        as it is drawn, from the straight edges of the pie. That is as far as a straight edge is the nearest
+        part of the outline, so moving that edge in leaves the right body, and it leaves the middle pie less
+        than half a turn.
+        """
+
+        cdef Py_ssize_t centre = p.n - 1
+        cdef Py_ssize_t k
+        cdef Py_ssize_t first = -1, last = -1
+        cdef double cx = p.pos[2 * centre]
+        cdef double cy = p.pos[2 * centre + 1]
+        cdef double ax = p.pos[0] - cx
+        cdef double ay = p.pos[1] - cy
+        cdef double bx = p.pos[2 * segments] - cx
+        cdef double by = p.pos[2 * segments + 1] - cy
+        cdef double sign = 1.0 if self.outline_area(p) >= 0 else -1.0
+        cdef double here, there, first_t = 0.0, last_t = 0.0
+        cdef double fx, fy, lx, ly
+        cdef Path part
+
+        # The line of the arc that crosses the quarter turn from the first straight edge, and where.
+        for k in range(segments):
+            there = ax * (p.pos[2 * k + 2] - cx) + ay * (p.pos[2 * k + 3] - cy)
+
+            if there < 0:
+                here = ax * (p.pos[2 * k] - cx) + ay * (p.pos[2 * k + 1] - cy)
+                first = k
+                first_t = snap_fraction(here / (here - there))
+                break
+
+        # The same, a quarter turn back from the last straight edge.
+        for k in range(segments - 1, -1, -1):
+            here = bx * (p.pos[2 * k] - cx) + by * (p.pos[2 * k + 1] - cy)
+
+            if here < 0:
+                there = bx * (p.pos[2 * k + 2] - cx) + by * (p.pos[2 * k + 3] - cy)
+                last = k
+                last_t = snap_fraction(here / (here - there))
+                break
+
+        if first < 0 or last < first or (last == first and last_t < first_t):
+            return 0
+
+        # The lines of a very flat pie can turn so far that these are not quarter turns.
+        fx = p.pos[2 * first] + first_t * (p.pos[2 * first + 2] - p.pos[2 * first]) - cx
+        fy = p.pos[2 * first + 1] + first_t * (p.pos[2 * first + 3] - p.pos[2 * first + 1]) - cy
+        lx = p.pos[2 * last] + last_t * (p.pos[2 * last + 2] - p.pos[2 * last]) - cx
+        ly = p.pos[2 * last + 1] + last_t * (p.pos[2 * last + 3] - p.pos[2 * last + 1]) - cy
+
+        if not (sign * (ax * fy - ay * fx) > 0 and sign * (lx * by - ly * bx) > 0 and sign * (fx * ly - fy * lx) >= 0):
+            return 0
+
+        # Where the fringe goes at each place the pie is divided, from the lines of the arc on both sides of
+        # it, so that the parts on either side agree.
+        self.split_fringe(p, sign, first, first_t, segments, &fx, &fy)
+        self.split_fringe(p, sign, last, last_t, segments, &lx, &ly)
+
+        part = self.part_of_pie(p, -1, 0.0, 0, first, first, first_t)
+        part.fringe_given[1] = True
+        part.fringe_x[1] = fx
+        part.fringe_y[1] = fy
+        self.fill_convex(part, SHARED_IN)
+
+        part = self.part_of_pie(p, first, first_t, first + 1, last, last, last_t)
+        part.fringe_given[0] = True
+        part.fringe_x[0] = fx
+        part.fringe_y[0] = fy
+        part.fringe_given[1] = True
+        part.fringe_x[1] = lx
+        part.fringe_y[1] = ly
+        self.fill_convex(part, SHARED_IN | SHARED_OUT)
+
+        part = self.part_of_pie(p, last, last_t, last + 1, segments, -1, 0.0)
+        part.fringe_given[0] = True
+        part.fringe_x[0] = lx
+        part.fringe_y[0] = ly
+        self.fill_convex(part, SHARED_OUT)
+
+        return 1
+
+    cdef void split_fringe(self, Path p, double sign, Py_ssize_t line, double t, Py_ssize_t segments, double *ox, double *oy) noexcept:
+        """
+        Stores the offset to the outside of the fringe from the point the fraction `t` of the way along the
+        line that starts at the point `line` of the arc of the pie `p`, which has `segments` lines. A point
+        at an end of the line is a corner of the arc, between that line and the one it meets there.
+        """
+
+        cdef Py_ssize_t a = line
+        cdef Py_ssize_t b = line
+        cdef double nax, nay, nbx, nby
+
+        ox[0] = 0.0
+        oy[0] = 0.0
+
+        if not self.aa > 0:
+            return
+
+        if t == 0 and line > 0:
+            a = line - 1
+        elif t == 1 and line < segments - 1:
+            b = line + 1
+
+        edge_normal(p, a, a + 1, sign, &nax, &nay)
+        edge_normal(p, b, b + 1, sign, &nbx, &nby)
+
+        self.fringe_offset(nax, nay, nbx, nby, ox, oy)
+
+    cdef int op_arc(self, tuple op) except -1:
+        cdef double cx, cy, rx, ry, start, end, sweep, rotation, width, angle, middle
+        cdef double ux, uy, vx, vy
+        cdef double tex_rect[4]
+        cdef double[::1] rows
+        cdef int close, cap, join, tex_mode, segments, k
+        cdef bint fill, full, pie
+        cdef Py_ssize_t count, arc_points
+        cdef Path p
+
+        check_length(op, 17)
+        _, _, cx_o, cy_o, rx_o, ry_o, start_o, end_o, rotation_o, fill_o, close_o, width_o, cap_o, join_o, tex_o, tex_rect_o, attrs = op
+
+        cx = check_number(cx_o, "center")
+        cy = check_number(cy_o, "center")
+        rx = check_non_negative(rx_o, "rx")
+        ry = check_non_negative(ry_o, "ry")
+        start = check_number(start_o, "start")
+        end = check_number(end_o, "end")
+        rotation = check_number(rotation_o, "rotation") * M_PI / 180.0
+        fill = check_bool(fill_o, "fill")
+        close = check_constant(CLOSES, close_o, "way of closing an arc")
+        width = check_non_negative(width_o, "width")
+        cap = check_constant(CAPS, cap_o, "cap")
+        join = check_constant(JOINS, join_o, "join")
+        tex_mode = check_constant(TEX_MODES, tex_o, "texture coordinate mode")
+        check_tex_rect(tex_rect_o, tex_rect)
+
+        rows = self.resolve_attrs(attrs, 0, False)
+
+        # A negative sweep covers the same angles as its reverse.
+        sweep = end - start
+
+        if sweep < 0:
+            start = end
+            sweep = -sweep
+
+        if sweep == 0 or rx == 0 or ry == 0:
+            return 0
+
+        full = sweep >= 360
+
+        if fill:
+            if close == CLOSE_OPEN:
+                close = CLOSE_CHORD
+
+            if tex_mode == TEX_STROKE:
+                tex_mode = TEX_SHAPE
+
+        elif width == 0:
+            return 0
+
+        # A point of the ellipse is the centre, plus u times the cosine of its angle and v times the sine.
+        ux = rx * cos(rotation)
+        uy = rx * sin(rotation)
+        vx = -ry * sin(rotation)
+        vy = ry * cos(rotation)
+
+        if full:
+            sweep = 360.0
+            segments = turn_segments(self.transformed_radius(ux, uy, vx, vy), self.tolerance)
+            arc_points = segments
+        else:
+            segments = arc_segments(self.transformed_radius(ux, uy, vx, vy), sweep * M_PI / 180.0, self.tolerance)
+
+            # A chord needs two lines to have an inside, and so does a pie that is filled in parts.
+            if fill and segments < 2:
+                segments = 2
+
+            arc_points = segments + 1
+
+        pie = not full and close == CLOSE_PIE
+        count = arc_points + (1 if pie else 0)
+
+        p = Path(count, 1 if fill else 0, tex_mode, self.nvals)
+
+        for k in range(arc_points):
+            angle = (start + sweep * k / segments) * M_PI / 180.0
+
+            p.pos[2 * k] = cx + ux * cos(angle) + vx * sin(angle)
+            p.pos[2 * k + 1] = cy + uy * cos(angle) + vy * sin(angle)
+            p.set_vals(k, rows, 0, 0, 0.0)
+
+        if pie:
+            p.pos[2 * arc_points] = cx
+            p.pos[2 * arc_points + 1] = cy
+            p.set_vals(arc_points, rows, 0, 0, 0.0)
+
+        if fill:
+            # A point that the whole outline can be seen from, for the fan to be drawn around.
+            middle = (start + sweep / 2) * M_PI / 180.0
+
+            if full:
+                p.pos[2 * count] = cx
+                p.pos[2 * count + 1] = cy
+            elif pie:
+                p.pos[2 * count] = cx + (ux * cos(middle) + vx * sin(middle)) / 2
+                p.pos[2 * count + 1] = cy + (uy * cos(middle) + vy * sin(middle)) / 2
+            else:
+                p.pos[2 * count] = ((p.pos[0] + p.pos[2 * arc_points - 2]) / 2 + cx + ux * cos(middle) + vx * sin(middle)) / 2
+                p.pos[2 * count + 1] = ((p.pos[1] + p.pos[2 * arc_points - 1]) / 2 + cy + uy * cos(middle) + vy * sin(middle)) / 2
+
+            p.set_vals(count, rows, 0, 0, 0.0)
+
+        self.finish_path(p, tex_rect if tex_mode == TEX_EXPLICIT else NULL)
+
+        if not fill:
+            self.stroke(p, full or close != CLOSE_OPEN, width, cap, join, DEFAULT_MITER_LIMIT)
+        elif pie and sweep > 180:
+            if not self.fill_reflex_pie(p, segments):
+                self.fill_polygon(p)
+        else:
+            self.fill_convex(p, 0)
+
+        return 0
+
+    cdef int op_bezier(self, tuple op) except -1:
+        cdef double[::1] source
+        cdef double[::1] rows
+        cdef int[::1] counts
+        cdef double width, length, t, mt, x, y, value
+        cdef double weight[4]
+        cdef int cap, join, tex_mode, per, degree, k, c, w, steps
+        cdef bint fill, closed
+        cdef Py_ssize_t n, curves, curve, total, i, first
+        cdef Path p
+
+        check_length(op, 11)
+        _, _, points, degree_o, fill_o, closed_o, width_o, cap_o, join_o, tex_o, attrs = op
+
+        tex_mode = check_constant(TEX_MODES, tex_o, "texture coordinate mode")
+        per = 4 if tex_mode == TEX_EXPLICIT else 2
+        source = check_doubles(points, "points", per)
+        n = source.shape[0] // per
+
+        if type(degree_o) is not int or degree_o not in (2, 3):
+            raise ValueError("The degree of a bezier curve must be 2 or 3, not {!r}.".format(degree_o))
+
+        degree = degree_o
+
+        if n < degree + 1 or (n - 1) % degree:
+            raise ValueError("A bezier curve of degree {} needs {} points for each curve, plus 1.".format(degree, degree))
+
+        fill = check_bool(fill_o, "fill")
+        closed = check_bool(closed_o, "closed")
+        width = check_non_negative(width_o, "width")
+        cap = check_constant(CAPS, cap_o, "cap")
+        join = check_constant(JOINS, join_o, "join")
+
+        curves = (n - 1) // degree
+        rows = self.resolve_attrs(attrs, curves + 1, True)
+
+        if fill:
+            if tex_mode == TEX_STROKE:
+                tex_mode = TEX_SHAPE
+        elif width == 0:
+            return 0
+
+        # The number of lines each curve is flattened into, from the transformed length of the lines between
+        # its points, which is at least the length of the curve.
+        counts = array.array("i", bytes(4 * curves))
+        total = 1
+
+        for curve in range(curves):
+            first = curve * degree
+            length = 0.0
+
+            for k in range(degree):
+                x = source[per * (first + k + 1)] - source[per * (first + k)]
+                y = source[per * (first + k + 1) + 1] - source[per * (first + k) + 1]
+                length += hypot(self.m[0] * x + self.m[1] * y, self.m[3] * x + self.m[4] * y)
+
+            length = ceil(sqrt(length / (2 * self.tolerance)))
+
+            if not length >= 1:
+                steps = 1
+            elif length > 256:
+                steps = 256
+            else:
+                steps = <int> length
+
+            counts[curve] = steps
+            total += steps
+
+        p = Path(total, 0, tex_mode, self.nvals)
+        i = 0
+
+        for curve in range(curves + 1):
+
+            # The last anchor is a point of its own, after the points of the last curve.
+            if curve == curves:
+                first = (curves - 1) * degree
+                steps = 1
+            else:
+                first = curve * degree
+                steps = counts[curve]
+
+            for k in range(steps):
+                t = 1.0 if curve == curves else <double> k / steps
+                mt = 1.0 - t
+
+                if degree == 2:
+                    weight = [mt * mt, 2 * mt * t, t * t, 0.0]
+                else:
+                    weight = [mt * mt * mt, 3 * mt * mt * t, 3 * mt * t * t, t * t * t]
+
+                for c in range(per):
+                    value = 0.0
+
+                    for w in range(degree + 1):
+                        value += weight[w] * source[per * (first + w) + c]
+
+                    if c < 2:
+                        p.pos[2 * i + c] = value
+                    else:
+                        p.uv[2 * i + c - 2] = value
+
+                if curve == curves:
+                    p.set_vals(i, rows, curves, curves, 0.0)
+                else:
+                    p.set_vals(i, rows, curve, curve + 1, t)
+
+                i += 1
+
+        self.finish_path(p, NULL)
+
+        if fill:
+            self.fill_polygon(p)
+        else:
+            self.stroke(p, closed, width, cap, join, DEFAULT_MITER_LIMIT)
+
+        return 0
+
+    cdef int set_matrix(self, double a, double b, double c, double d, double e, double f) except -1:
+        """
+        Makes the current transform the one with the given entries, after checking that they are usable.
+        """
+
+        cdef double[6] m = [a, b, c, d, e, f]
+        cdef int i
+
+        for i in range(6):
+            if not isfinite(m[i]) or fabs(m[i]) > LIMIT:
+                raise ValueError("The transform of a Canvas must stay finite, and at most 1e9 in magnitude.")
+
+        self.m = m
+
+        return 0
+
+    cdef int op_transform(self, str name, tuple op) except -1:
+        cdef double x, y, c, s
+        cdef double *m = self.m
+
+        check_length(op, TRANSFORM_OPS[name])
+
+        if name == "translate":
+            _, _, x_o, y_o = op
+            x = check_number(x_o, "x")
+            y = check_number(y_o, "y")
+
+            self.set_matrix(m[0], m[1], m[0] * x + m[1] * y + m[2], m[3], m[4], m[3] * x + m[4] * y + m[5])
+
+        elif name == "scale":
+            _, _, x_o, y_o = op
+            x = check_number(x_o, "sx")
+            y = check_number(y_o, "sy")
+
+            self.set_matrix(m[0] * x, m[1] * y, m[2], m[3] * x, m[4] * y, m[5])
+
+        elif name == "rotate":
+            _, _, x_o = op
+            x = check_number(x_o, "degrees") * M_PI / 180.0
+            c = cos(x)
+            s = sin(x)
+
+            self.set_matrix(m[0] * c + m[1] * s, m[1] * c - m[0] * s, m[2], m[3] * c + m[4] * s, m[4] * c - m[3] * s, m[5])
+
+        elif name == "push":
+            _, _ = op
+
+            if len(self.stack) >= MAX_STACK:
+                raise ValueError("Canvas.push was called more than {} times without a pop.".format(MAX_STACK))
+
+            self.stack.append((m[0], m[1], m[2], m[3], m[4], m[5]))
+
+        else:
+            _, _ = op
+
+            if not self.stack:
+                raise ValueError("Canvas.pop was called without a matching push.")
+
+            self.m = self.stack.pop()
+
+        return 0
+
+    cdef int apply(self, object op) except -1:
+        """
+        Checks the operation `op`, and adds what it draws. This is the only way geometry is produced, so
+        an operation loaded from a save gets the same checks as one made by a drawing call.
+
+        Raises ValueError or TypeError if `op` is not valid. When this raises, points and triangles may
+        have been added, and the caller is responsible for restoring a snapshot.
+        """
+
+        if type(op) is not tuple or len(op) < 2:
+            raise ValueError("{!r} is not a Canvas operation.".format(op))
+
+        name = op[0]
+        version = op[1]
+
+        if version != 1 or type(version) is not int or not isinstance(name, str):
+            pass
+        elif name == "polyline":
+            return self.op_polyline(op)
+        elif name == "triangles":
+            return self.op_triangles(op)
+        elif name == "polygon":
+            return self.op_polygon(op)
+        elif name == "rect":
+            return self.op_rect(op)
+        elif name == "arc":
+            return self.op_arc(op)
+        elif name == "bezier":
+            return self.op_bezier(op)
+        elif name in TRANSFORM_OPS:
+            return self.op_transform(name, op)
+
+        raise ValueError("Unknown Canvas operation {!r}, version {!r}. It may be from a newer version of Ren'Py.".format(name, version))
+
+
+cdef void segment(Path p, Py_ssize_t a, Py_ssize_t b, double *dx, double *dy, double *length) noexcept:
+    """
+    Stores the direction and length of the line from point `a` to point `b` of `p`.
+    """
+
+    cdef double x = p.pos[2 * b] - p.pos[2 * a]
+    cdef double y = p.pos[2 * b + 1] - p.pos[2 * a + 1]
+    cdef double l = hypot(x, y)
+
+    length[0] = l
+
+    if l > 0:
+        dx[0] = x / l
+        dy[0] = y / l
+    else:
+        dx[0] = 1.0
+        dy[0] = 0.0
+
+
+cdef double snap_fraction(double t) noexcept:
+    """
+    Returns `t`, a fraction of the way along a line, as exactly 0.0 or 1.0 if it is within a billionth of it,
+    so that a point made from it is either at an end of the line or clear of it.
+    """
+
+    if t < 1e-9:
+        return 0.0
+
+    if t > 1 - 1e-9:
+        return 1.0
+
+    return t
+
+
+cdef bint is_shared(Py_ssize_t edge, Py_ssize_t n, int shared) noexcept:
+    """
+    Returns true if the edge that starts at the point `edge` of an outline of `n` points is one of those that
+    `shared`, a combination of SHARED_IN and SHARED_OUT, says is shared with another outline.
+    """
+
+    return (shared & SHARED_IN and edge == n - 2) or (shared & SHARED_OUT and edge == n - 1)
+
+
+cdef void edge_normal(Path p, Py_ssize_t a, Py_ssize_t b, double sign, double *nx, double *ny) noexcept:
+    """
+    Stores the unit normal of the edge from point `a` to point `b` of the outline `p`, pointing out of the
+    outline. `sign` is 1.0 if twice the outline's area is positive, and -1.0 if it is negative.
+    """
+
+    cdef double dx, dy, length
+
+    segment(p, a, b, &dx, &dy, &length)
+
+    nx[0] = sign * dy
+    ny[0] = -sign * dx
+
+
+################################################################################
+# Conversion of arguments
+################################################################################
+
+def convert_number(value, what):
+    """
+    Returns `value` as a float, raising TypeError if it is not a number.
+    """
+
+    if isinstance(value, (str, bytes)):
+        raise TypeError("{} must be a number, not {!r}.".format(what, value))
+
+    try:
+        return float(value)
+    except TypeError:
+        raise TypeError("{} must be a number, not {!r}.".format(what, value))
+    except OverflowError:
+        raise ValueError("{} is too large.".format(what))
+
+
+def convert_point(value, what):
+    """
+    Returns the point `value` as a pair of floats.
+    """
+
+    try:
+        x, y = value
+    except (TypeError, ValueError):
+        raise ValueError("{} must be an (x, y) pair, not {!r}.".format(what, value))
+
+    return convert_number(x, what), convert_number(y, what)
+
+
+def convert_points(points, explicit):
+    """
+    Returns `points`, an iterable of (x, y) points, or of (x, y, u, v) points when `explicit` is true, as a
+    flat array of doubles.
+    """
+
+    per = 4 if explicit else 2
+    rv = array.array("d")
+
+    for point in points:
+        try:
+            point = tuple(point)
+        except TypeError:
+            point = ()
+
+        if len(point) != per:
+            raise ValueError("Each point must be {}, not {!r}.".format("(x, y, u, v)" if explicit else "(x, y)", point))
+
+        for value in point:
+            rv.append(convert_number(value, "A coordinate"))
+
+    return rv
+
+
+def convert_tex_rect(value):
+    """
+    Returns `value`, the (u0, v0, u1, v1) texture coordinates a shape's bounding box maps to, as a tuple of
+    four floats.
+    """
+
+    try:
+        value = tuple(value)
+    except TypeError:
+        value = ()
+
+    if len(value) != 4:
+        raise ValueError("tex must be (u0, v0, u1, v1), not {!r}.".format(value))
+
+    return tuple(convert_number(i, "tex") for i in value)
+
+
+def is_color(value):
+    """
+    Returns true if `value` is something only a vec4 attribute accepts, a color string or Color object.
+    """
+
+    return isinstance(value, (str, renpy.color.Color))
+
+
+def convert_value(name, kind, value):
+    """
+    Returns `value`, a single value of the attribute `name` of `kind`, as a tuple of floats.
+    """
+
+    if kind == "bool":
+        if isinstance(value, bool):
+            return (1.0 if value else 0.0,)
+
+        return (1.0 if check_number(convert_number(value, name), name) else 0.0,)
+
+    if kind == "float":
+        return (convert_number(value, name),)
+
+    length = KIND_LENGTH[kind]
+
+    if is_color(value):
+        if length != 4:
+            raise ValueError("{} is a {}, so it can't be given the color {!r}.".format(name, kind, value))
+
+        try:
+            return tuple(renpy.color.Color(value).premultiplied)
+        except renpy.game.CONTROL_EXCEPTIONS:
+            raise
+        except Exception:
+            raise ValueError("{!r} is not a color that {} can be given.".format(value, name))
+
+    try:
+        value = tuple(value)
+    except TypeError:
+        value = None
+
+    if value is None or len(value) != length:
+        raise ValueError("{} must be given {} numbers, not {!r}.".format(name, length, value))
+
+    return tuple(convert_number(i, name) for i in value)
+
+
+def is_single_value(kind, value):
+    """
+    Returns true if `value` is a single value for an attribute of `kind`, and false if it is a sequence with
+    a value for each point.
+    """
+
+    if is_color(value):
+        return True
+
+    try:
+        value = iter(value)
+    except TypeError:
+        return True
+
+    if KIND_LENGTH[kind] == 1:
+        return False
+
+    for first in value:
+        if is_color(first):
+            return False
+
+        try:
+            iter(first)
+        except TypeError:
+            return True
+
+        return False
+
+    return False
+
+
+def declare_attribute(name, value):
+    """
+    Returns the (name, kind, default) that declares the attribute `name` with the default `value`.
+    """
+
+    if name in RESERVED_ATTRIBUTES:
+        raise ValueError("{} is supplied by Canvas, and can't be declared.".format(name))
+
+    if isinstance(value, bool):
+        kind = "bool"
+    elif is_color(value):
+        kind = "vec4"
+    else:
+        try:
+            length = len(value)
+        except TypeError:
+            kind = "float"
+        else:
+            if not 2 <= length <= 4:
+                raise ValueError("The default of {} must be a bool, a number, 2 to 4 numbers, or a color, not {!r}.".format(name, value))
+
+            kind = "vec{}".format(length)
+
+    if name == "a_color" and kind != "vec4":
+        raise ValueError("a_color must be a color or 4 numbers, not {!r}.".format(value))
+
+    default = convert_value(name, kind, value)
+
+    for i in default:
+        check_number(i, name)
+
+    return (name, kind, default)
+
+
+################################################################################
+# Canvas
+################################################################################
+
+def current_scale():
+    """
+    :undocumented:
+
+    Returns the number of drawable pixels in each virtual pixel, which a Canvas uses to make its
+    antialiasing fringe a fixed number of drawable pixels wide. This is 1.0 before the window exists.
+    """
+
+    try:
+        rv = float(renpy.display.draw.draw_per_virt)
+    except Exception:
+        return 1.0
+
+    if math.isfinite(rv) and rv > 0:
+        return rv
+
+    return 1.0
+
+
+def replay(canvas, scale):
+    """
+    Returns a new Tessellator, for `scale`, that all the operations of `canvas` have been applied to.
+    """
+
+    cdef Tessellator rv = Tessellator(canvas, scale)
+
+    ops = canvas._ops
+
+    if type(ops) is not list:
+        raise ValueError("The operations of this Canvas are not valid.")
+
+    for op in list(ops):
+        rv.apply(op)
+
+    return rv
+
+
+def tessellate(canvas, replay=False, scale=1.0):
+    """
+    :undocumented:
+
+    Returns the geometry of `canvas` as (points, attributes, triangles, layout_offsets). The first three are
+    lists with an (x, y) tuple for each point, a tuple of the attribute floats of each point, and a tuple of
+    three point indices for each triangle. The last maps each attribute name to the offset of its first
+    float. This is for tests.
+
+    `replay`
+        If false, the result is the geometry the canvas has now: that of its mesh if one has been built,
+        otherwise what its drawing calls have produced so far. If true, the operations of the canvas are
+        applied again, for `scale`, and the canvas is not changed.
+    """
+
+    cdef Tessellator tess
+    cdef Mesh2 mesh
+    cdef int i, j
+
+    offsets = canvas._layout().offset
+
+    if replay:
+        tess = globals()["replay"](canvas, scale)
+    elif not canvas._frozen:
+        tess = canvas._ensure_tess()
+    elif canvas._mesh_scale is None:
+        tess = globals()["replay"](canvas, current_scale())
+    elif canvas._mesh is None:
+        return [], [], [], offsets
+    else:
+        mesh = canvas._mesh
+        stride = mesh.layout.stride
+
+        points = [(mesh.point[i].x, mesh.point[i].y) for i in range(mesh.points)]
+        attributes = [tuple([mesh.attribute[i * stride + j] for j in range(stride)]) for i in range(mesh.points)]
+        triangles = [(mesh.triangle[3 * i], mesh.triangle[3 * i + 1], mesh.triangle[3 * i + 2]) for i in range(mesh.triangles)]
+
+        return points, attributes, triangles, offsets
+
+    return tess.lists() + (offsets,)
+
+
+def build(canvas, scale=1.0):
+    """
+    :undocumented:
+
+    Builds the mesh of `canvas` for `scale`, as rendering it would, which freezes it. This is for tests.
+    """
+
+    canvas._build(scale)
+
+
+class Canvas(renpy.display.displayable.Displayable):
+    """
+    :doc: canvas class
+    :args: (size, tex_coords=Canvas.CANVAS, antialias=1.0, tolerance=0.25, **kwargs)
+
+    A displayable that draws lines and shapes. The drawing methods turn what they draw into a single mesh
+    of triangles, which is drawn in one operation by the model-based renderer, using the textures,
+    shaders, and uniforms given here or by an enclosing Transform.
+
+    `size`
+        A (width, height) tuple giving the size of the canvas, in virtual pixels. Both must be more than 0
+        (at least 1e-9).
+
+    `tex_coords`
+        How ``a_tex_coord`` is assigned to what is drawn, one of Canvas.CANVAS, Canvas.SHAPE,
+        Canvas.STROKE, or Canvas.EXPLICIT. Each drawing method can override this.
+
+    `antialias`
+        The width of the fringe drawn around the edges of shapes to smooth them, in drawable pixels. 0
+        disables antialiasing.
+
+    `tolerance`
+        The largest distance, in virtual pixels, a curve should be from the straight lines that are drawn
+        to approximate it. This is a target, as a curve is drawn with a limited number of lines. A
+        tolerance less than 0.01 is treated as 0.01.
+
+    Keyword arguments beginning with ``a_`` declare attributes that are supplied to shaders for each vertex.
+    The value is the default value of the attribute, and determines its type. Other keyword arguments
+    are properties, as with other displayables.
+
+    All methods except :meth:`copy` return the canvas, making it possible to chain calls.
+    """
+
+    CANVAS = "canvas"
+    SHAPE = "shape"
+    STROKE = "stroke"
+    EXPLICIT = "explicit"
+
+    BUTT = "butt"
+    SQUARE = "square"
+    ROUND = "round"
+
+    MITER = "miter"
+    BEVEL = "bevel"
+
+    OPEN = "open"
+    PIE = "pie"
+    CHORD = "chord"
+
+    # The mesh and what it was built from are rebuilt from the operations after a load.
+    nosave = ["_tess", "_mesh", "_mesh_scale"]
+
+    # Class-level defaults, so that fields added later have a value in a Canvas loaded from an older save.
+
+    # The (width, height) of the canvas.
+    _size = (1.0, 1.0)
+
+    # The default texture coordinate mode.
+    _tex_coords = "canvas"
+
+    # The width of the fringe, in drawable pixels.
+    _antialias = 1.0
+
+    # The curve tolerance, in virtual pixels.
+    _tolerance = 0.25
+
+    # A tuple of (name, kind, default) for a_color and then each declared attribute, where default is a
+    # tuple of floats.
+    _attributes = (("a_color", "vec4", (1.0, 1.0, 1.0, 1.0)),)
+
+    # True once the mesh has been built, after which the canvas can't be changed.
+    _frozen = False
+
+    # The Tessellator that the drawing calls made so far have been applied to, or None if there is none.
+    _tess = None
+
+    # The mesh, or None if it has not been built or there is nothing to draw.
+    _mesh = None
+
+    # The scale _mesh was built for, or None if it has not been built.
+    _mesh_scale = None
+
+    # Every canvas also has these fields, which have no class-level default as they are changed in place:
+    #
+    # _ops
+    #     The recorded operations, a list of tuples that start with a name and a version.
+    #
+    # textures, shaders, uniforms, properties
+    #     The renpy.display.model.Texture objects, shader names, uniforms, and GL properties used to draw.
+
+    def __init__(self, size, tex_coords="canvas", antialias=1.0, tolerance=0.25, **kwargs):
+        declared = {k: kwargs.pop(k) for k in list(kwargs) if k.startswith("a_")}
+
+        super(Canvas, self).__init__(**kwargs)
+
+        try:
+            width, height = size
+        except (TypeError, ValueError):
+            raise ValueError("The size of a Canvas must be (width, height), not {!r}.".format(size))
+
+        width = check_number(convert_number(width, "width"), "width")
+        height = check_number(convert_number(height, "height"), "height")
+
+        if width < MIN_SIZE or height < MIN_SIZE:
+            raise ValueError("The width and height of a Canvas must be at least 1e-9.")
+
+        check_constant(TEX_MODES, tex_coords, "texture coordinate mode")
+        antialias = check_non_negative(convert_number(antialias, "antialias"), "antialias")
+        tolerance = check_number(convert_number(tolerance, "tolerance"), "tolerance")
+
+        attributes = {"a_color": declare_attribute("a_color", (1.0, 1.0, 1.0, 1.0))}
+
+        for name, value in declared.items():
+            attributes[name] = declare_attribute(name, value)
+
+        if len(attributes) > MAX_ATTRIBUTES + 1:
+            raise ValueError("A Canvas can declare at most {} attributes.".format(MAX_ATTRIBUTES))
+
+        self._size = (width, height)
+        self._tex_coords = tex_coords
+        self._antialias = antialias
+        self._tolerance = max(tolerance, 0.01)
+        self._attributes = tuple(attributes.values())
+
+        self._ops = []
+        self._frozen = False
+        self._tess = None
+        self._mesh = None
+        self._mesh_scale = None
+
+        self.textures = []
+        self.shaders = []
+        self.uniforms = {}
+        self.properties = {}
+
+    # These are defined before the property method, which hides the builtin of that name.
+
+    @property
+    def size(self):
+        """
+        The (width, height) of the canvas, in virtual pixels.
+        """
+
+        return self._size
+
+    @property
+    def tex_coords(self):
+        """
+        The default texture coordinate mode.
+        """
+
+        return self._tex_coords
+
+    @property
+    def antialias(self):
+        """
+        The width of the antialiasing fringe, in drawable pixels.
+        """
+
+        return self._antialias
+
+    @property
+    def tolerance(self):
+        """
+        The curve tolerance, in virtual pixels.
+        """
+
+        return self._tolerance
+
+    ############################################################################
+    # Setup
+
+    def texture(self, displayable, focus=False, main=False, texture_wrap=None):
+        """
+        :doc: canvas method
+
+        Adds a texture to this canvas, by rendering the given displayable at the size of the canvas. The
+        first texture added will be ``tex0``, the second ``tex1``, and so on.
+
+        `focus`
+            If true, focus events are passed to the displayable. It's assumed that coordinates relative to
+            the canvas map 1:1 with coordinates relative to the displayable.
+
+        `main`
+            If true, this is marked as a main child of this displayable, which allows it to be inspected
+            using the displayable inspector.
+
+        `texture_wrap`
+            If not None, this is the :ref:`gl_texture_wrap GL property <gl-properties>` that will be
+            applied to this texture.
+        """
+
+        self._check_mutable()
+        self.textures.append(renpy.display.model.Texture(displayable, focus, main, False, texture_wrap, True))
+        return self
+
+    def shader(self, shader):
+        """
+        :doc: canvas method
+
+        Adds a shader to this canvas. Once this has been called, the shaders a canvas uses by default are
+        no longer used.
+
+        `shader`
+            A string giving the name of a shader to use with this canvas.
+        """
+
+        self._check_mutable()
+        self.shaders.append(shader)
+        return self
+
+    def uniform(self, name, value):
+        """
+        :doc: canvas method
+
+        Sets the value of a uniform that is passed to the shaders.
+
+        `name`
+            A string giving the name of the uniform to set, including the "u\\_" prefix.
+
+        `value`
+            The value of the uniform. Either a float, a 2, 3, or 4 element tuple of floats, or a Matrix.
+        """
+
+        self._check_mutable()
+        self.uniforms[name] = value
+        return self
+
+    def property(self, name, value):
+        """
+        :doc: canvas method
+
+        Sets the value of a GL property.
+
+        `name`
+            A string giving the name of the GL property, including the "gl\\_" prefix.
+
+        `value`
+            The value of the GL property.
+        """
+
+        self._check_mutable()
+        self.properties[name] = value
+        return self
+
+    ############################################################################
+    # Transforms
+
+    def translate(self, x, y):
+        """
+        :doc: canvas method
+
+        Moves the origin used by later drawing calls to (`x`, `y`).
+        """
+
+        return self._record(("translate", 1, convert_number(x, "x"), convert_number(y, "y")))
+
+    def scale(self, sx, sy=None):
+        """
+        :doc: canvas method
+
+        Scales the positions and sizes given to later drawing calls by `sx` horizontally and `sy` vertically.
+        If `sy` is None, `sx` is used for both. The widths of lines are not scaled.
+        """
+
+        if sy is None:
+            sy = sx
+
+        return self._record(("scale", 1, convert_number(sx, "sx"), convert_number(sy, "sy")))
+
+    def rotate(self, degrees):
+        """
+        :doc: canvas method
+
+        Rotates what later drawing calls draw by `degrees` clockwise, around the origin.
+        """
+
+        return self._record(("rotate", 1, convert_number(degrees, "degrees")))
+
+    def push(self):
+        """
+        :doc: canvas method
+
+        Saves the effect of the translate, scale, and rotate calls made so far, so that :meth:`pop` can
+        return to it.
+        """
+
+        return self._record(("push", 1))
+
+    def pop(self):
+        """
+        :doc: canvas method
+
+        Returns to what the translate, scale, and rotate calls had done when the matching :meth:`push`
+        was called.
+        """
+
+        return self._record(("pop", 1))
+
+    ############################################################################
+    # Drawing
+
+    def line(self, p0, p1, width=1.0, cap="butt", tex_coords=None, **attrs):
+        """
+        :doc: canvas method
+        :args: (p0, p1, width=1.0, cap=Canvas.BUTT, tex_coords=None, **attrs)
+
+        Draws a line from `p0` to `p1`. An attribute may be given a sequence of two values, one for each end.
+
+        `width`
+            The width of the line.
+
+        `cap`
+            How the ends are drawn. Canvas.BUTT ends the line at the points, Canvas.SQUARE extends it by
+            half its width, and Canvas.ROUND adds a semicircle.
+        """
+
+        return self.polyline((p0, p1), width, cap, "miter", 4.0, False, tex_coords, **attrs)
+
+    def polyline(self, points, width=1.0, cap="butt", join="miter", miter_limit=4.0, closed=False, tex_coords=None, **attrs):
+        """
+        :doc: canvas method
+        :args: (points, width=1.0, cap=Canvas.BUTT, join=Canvas.MITER, miter_limit=4.0, closed=False, tex_coords=None, **attrs)
+
+        Draws a line through each of `points` in turn. An attribute may be given a sequence with a value
+        for each point.
+
+        `width`
+            The width of the line.
+
+        `cap`
+            How the ends are drawn, as for :meth:`line`.
+
+        `join`
+            How the corners are drawn. Canvas.MITER extends the edges until they meet, Canvas.BEVEL cuts
+            the corner off, and Canvas.ROUND rounds it.
+
+        `miter_limit`
+            A Canvas.MITER corner that would extend more than this many times half the width from its
+            point is drawn as Canvas.BEVEL instead.
+
+        `closed`
+            If true, the last point is joined to the first, and there are no ends.
+        """
+
+        tex = self._tex_coords if tex_coords is None else tex_coords
+        points = convert_points(points, tex == "explicit")
+
+        return self._record((
+            "polyline", 1, points, convert_number(width, "width"), cap, join,
+            convert_number(miter_limit, "miter_limit"), bool(closed), tex, self._convert_attrs(attrs)))
+
+    def rect(self, x, y, w, h, fill=True, radius=0.0, width=1.0, join="miter", tex_coords=None, tex=(0.0, 0.0, 1.0, 1.0), **attrs):
+        """
+        :doc: canvas method
+        :args: (x, y, w, h, fill=True, radius=0.0, width=1.0, join=Canvas.MITER, tex_coords=None, tex=(0.0, 0.0, 1.0, 1.0), **attrs)
+
+        Draws a rectangle with its top left corner at (`x`, `y`), that is `w` wide and `h` high. An
+        attribute may be given a sequence of four values, for the top left, top right, bottom right, and
+        bottom left corners, which are blended across the rectangle.
+
+        `fill`
+            If true, the rectangle is filled. Otherwise, its outline is drawn as a line.
+
+        `radius`
+            The radius of the rectangle's rounded corners. This is limited to half of the smaller of `w`
+            and `h`. If 0, the corners are sharp.
+
+        `width`, `join`
+            The width of the outline, and how its corners are drawn, as for :meth:`polyline`. These
+            are used when `fill` is false.
+
+        `tex`
+            In the Canvas.EXPLICIT mode, the (u0, v0, u1, v1) texture coordinates of the top left and bottom
+            right corners.
+        """
+
+        return self._record((
+            "rect", 1, convert_number(x, "x"), convert_number(y, "y"), convert_number(w, "w"), convert_number(h, "h"),
+            bool(fill), convert_number(radius, "radius"), convert_number(width, "width"), join,
+            self._tex_coords if tex_coords is None else tex_coords, convert_tex_rect(tex), self._convert_attrs(attrs)))
+
+    def circle(self, center, radius, fill=True, width=1.0, tex_coords=None, tex=(0.0, 0.0, 1.0, 1.0), **attrs):
+        """
+        :doc: canvas method
+
+        Draws a circle of `radius` around `center`, an (x, y) point. Attributes must be single values.
+
+        `fill`
+            If true, the circle is filled. Otherwise, its outline is drawn as a line, `width` wide.
+
+        `tex`
+            In the Canvas.EXPLICIT mode, the (u0, v0, u1, v1) texture coordinates of the top left and bottom
+            right corners of the square around the circle.
+        """
+
+        return self._arc(center, radius, radius, 0.0, 360.0, 0.0, fill, "open", width, "butt", "miter", tex_coords, tex, attrs)
+
+    def ellipse(self, center, rx, ry, rotation=0.0, fill=True, width=1.0, tex_coords=None, tex=(0.0, 0.0, 1.0, 1.0), **attrs):
+        """
+        :doc: canvas method
+
+        Draws an ellipse around `center`, an (x, y) point, with the horizontal radius `rx` and the vertical
+        radius `ry`. Attributes must be single values.
+
+        `rotation`
+            The number of degrees the ellipse is rotated clockwise around its center.
+
+        `fill`
+            If true, the ellipse is filled. Otherwise, its outline is drawn as a line, `width` wide.
+
+        `tex`
+            In the Canvas.EXPLICIT mode, the (u0, v0, u1, v1) texture coordinates of the top left and bottom
+            right corners of the box around the ellipse.
+        """
+
+        return self._arc(center, rx, ry, 0.0, 360.0, rotation, fill, "open", width, "butt", "miter", tex_coords, tex, attrs)
+
+    def arc(self, center, rx, ry, start, end, rotation=0.0, fill=False, close="open", width=1.0, cap="butt", join="miter", tex_coords=None, tex=(0.0, 0.0, 1.0, 1.0), **attrs):
+        """
+        :doc: canvas method
+        :args: (center, rx, ry, start, end, rotation=0.0, fill=False, close=Canvas.OPEN, width=1.0, cap=Canvas.BUTT, join=Canvas.MITER, tex_coords=None, tex=(0.0, 0.0, 1.0, 1.0), **attrs)
+
+        Draws part of the ellipse around `center`, an (x, y) point, with the horizontal radius `rx` and the
+        vertical radius `ry`. Attributes must be single values.
+
+        `start`, `end`
+            The angles the arc runs between, in degrees clockwise from the positive x axis. The arc covers the
+            same part of the ellipse whichever of the two is larger. If they are equal, nothing is drawn, and
+            if they differ by 360 or more, the whole ellipse is drawn, without ends.
+
+        `rotation`
+            The number of degrees the ellipse is rotated clockwise around its center.
+
+        `fill`
+            If true, the shape is filled. Otherwise, it is drawn as a line, using `width`, `cap`, and `join`
+            as :meth:`polyline` does.
+
+        `close`
+            Canvas.OPEN draws only the arc. Canvas.PIE joins both ends of the arc to the center, making a
+            slice of a pie. Canvas.CHORD joins the ends to each other. When `fill` is true, Canvas.OPEN is
+            treated as Canvas.CHORD.
+
+        `tex`
+            In the Canvas.EXPLICIT mode, the (u0, v0, u1, v1) texture coordinates of the top left and bottom
+            right corners of the box around what is drawn.
+        """
+
+        return self._arc(center, rx, ry, start, end, rotation, fill, close, width, cap, join, tex_coords, tex, attrs)
+
+    def polygon(self, points, fill=True, width=1.0, join="miter", tex_coords=None, **attrs):
+        """
+        :doc: canvas method
+        :args: (points, fill=True, width=1.0, join=Canvas.MITER, tex_coords=None, **attrs)
+
+        Draws the polygon with corners at each of `points`. The polygon may be concave, but its edges may
+        not cross each other. An attribute may be given a sequence with a value for each point.
+
+        `fill`
+            If true, the polygon is filled. Otherwise, its outline is drawn as a line, using `width` and
+            `join` as :meth:`polyline` does.
+        """
+
+        tex = self._tex_coords if tex_coords is None else tex_coords
+
+        if not fill:
+            self._check_mutable()
+            points = list(points)
+
+            if len(points) < 3:
+                raise ValueError("A polygon needs at least 3 points.")
+
+            return self.polyline(points, width, "butt", join, 4.0, True, tex_coords, **attrs)
+
+        return self._record(("polygon", 1, convert_points(points, tex == "explicit"), tex, self._convert_attrs(attrs)))
+
+    def bezier(self, points, degree=3, fill=False, closed=False, width=1.0, cap="butt", join="miter", tex_coords=None, **attrs):
+        """
+        :doc: canvas method
+        :args: (points, degree=3, fill=False, closed=False, width=1.0, cap=Canvas.BUTT, join=Canvas.MITER, tex_coords=None, **attrs)
+
+        Draws one or more bezier curves, each starting where the one before it ends.
+
+        `points`
+            The points of the curves. The first curve starts at the first point, and each curve is then given
+            by `degree` more points: its control points, and then the point it ends at.
+
+        `degree`
+            3 for cubic curves, which have two control points each, or 2 for quadratic curves, which have one.
+
+        `fill`
+            If true, the area inside the curves is filled, which must not cross itself. Otherwise, the curves
+            are drawn as a line, using `width`, `cap`, and `join` as :meth:`polyline` does.
+
+        `closed`
+            If true, a straight line joins the end of the last curve to the start of the first.
+
+        An attribute may be given a sequence with a value for the start of the first curve, and for the end of
+        each curve. The values are blended along each curve.
+        """
+
+        tex = self._tex_coords if tex_coords is None else tex_coords
+
+        return self._record((
+            "bezier", 1, convert_points(points, tex == "explicit"), degree, bool(fill), bool(closed),
+            convert_number(width, "width"), cap, join, tex, self._convert_attrs(attrs)))
+
+    def triangles(self, points, indices=None, tex_coords=None, **attrs):
+        """
+        :doc: canvas method
+
+        Draws triangles between `points`, without antialiasing. An attribute may be given a sequence with
+        a value for each point.
+
+        `indices`
+            If None, each three points make a triangle. Otherwise, a sequence of indexes into `points`, each
+            three of which make a triangle.
+        """
+
+        tex = self._tex_coords if tex_coords is None else tex_coords
+        points = convert_points(points, tex == "explicit")
+
+        if indices is not None:
+            try:
+                indices = array.array("I", indices)
+            except OverflowError:
+                raise ValueError("indices must not be negative, or too large.")
+
+        return self._record(("triangles", 1, points, indices, tex, self._convert_attrs(attrs)))
+
+    def copy(self):
+        """
+        :doc: canvas method
+
+        Returns a new canvas that draws what this one does, and that can be drawn to even if this one has
+        been displayed.
+        """
+
+        rv = self._copy()
+        rv._frozen = False
+
+        return rv
+
+    ############################################################################
+    # Internals
+
+    def _check_mutable(self):
+        """
+        Raises an exception if this canvas can no longer be changed.
+        """
+
+        if self._frozen:
+            raise Exception("This Canvas has been rendered, and can no longer be changed. Use copy() to make a new one.")
+
+    def _convert_attrs(self, attrs):
+        """
+        Returns the attribute keyword arguments `attrs` of a drawing call as they are recorded: a tuple of
+        (name, per_point, array of doubles).
+        """
+
+        kinds = {name: kind for name, kind, _default in self._attributes}
+        rv = []
+
+        for name, value in attrs.items():
+            if name not in kinds:
+                if name.startswith("a_"):
+                    raise ValueError("{} is not an attribute declared by this Canvas.".format(name))
+
+                raise TypeError("{!r} is not an argument of this Canvas method.".format(name))
+
+            kind = kinds[name]
+            data = array.array("d")
+
+            # An iterator can only be looked at once.
+            if not is_color(value) and not isinstance(value, (list, tuple)):
+                try:
+                    value = list(value)
+                except TypeError:
+                    pass
+
+            if is_single_value(kind, value):
+                data.extend(convert_value(name, kind, value))
+                rv.append((name, False, data))
+            else:
+                for i in value:
+                    data.extend(convert_value(name, kind, i))
+
+                rv.append((name, True, data))
+
+        return tuple(rv)
+
+    def _arc(self, center, rx, ry, start, end, rotation, fill, close, width, cap, join, tex_coords, tex, attrs):
+        """
+        Records the operation that circle, ellipse, and arc share.
+        """
+
+        cx, cy = convert_point(center, "center")
+
+        return self._record((
+            "arc", 1, cx, cy, convert_number(rx, "rx"), convert_number(ry, "ry"), convert_number(start, "start"),
+            convert_number(end, "end"), convert_number(rotation, "rotation"), bool(fill), close,
+            convert_number(width, "width"), cap, join, self._tex_coords if tex_coords is None else tex_coords,
+            convert_tex_rect(tex), self._convert_attrs(attrs)))
+
+    def _ensure_tess(self):
+        """
+        Returns the Tessellator that drawing calls are applied to, creating it from the recorded operations
+        if there is none.
+        """
+
+        if self._tess is None:
+            self._tess = replay(self, current_scale())
+
+        return self._tess
+
+    def _record(self, op):
+        """
+        Applies the operation `op` and records it. If that fails, the canvas is left as it was.
+        """
+
+        cdef Tessellator tess
+
+        self._check_mutable()
+
+        tess = self._ensure_tess()
+        state = tess.snapshot()
+
+        try:
+            tess.apply(op)
+            self._ops.append(op)
+        except BaseException:
+            tess.restore(state)
+            raise
+
+        return self
+
+    def _layout(self):
+        """
+        Returns a new AttributeLayout that describes the attributes of each vertex.
+        """
+
+        rv = AttributeLayout()
+        rv.add_attribute("a_tex_coord", 2)
+
+        for i, (name, kind, _default) in enumerate(self._attributes):
+            rv.add_attribute(name, KIND_LENGTH[kind])
+
+            if not i:
+                rv.add_attribute("a_canvas_coverage", 1)
+
+        return rv
+
+    def _build(self, scale):
+        """
+        Makes the mesh one built for `scale`, and freezes the canvas. If this fails, nothing is changed.
+        """
+
+        cdef Tessellator tess
+
+        if self._mesh_scale == scale:
+            return
+
+        tess = self._tess
+
+        if tess is None or tess.scale != scale:
+            tess = replay(self, scale)
+
+        mesh = tess.make_mesh(self._layout())
+
+        self._mesh = mesh
+        self._mesh_scale = scale
+        self._frozen = True
+        self._tess = None
+
+    def _shaders(self):
+        """
+        Returns a tuple of the names of the shaders that are used to draw the canvas.
+        """
+
+        if self.shaders:
+            return tuple(dict.fromkeys(self.shaders))
+
+        if self.textures:
+            return ("renpy.canvas", "renpy.canvas_texture")
+
+        return ("renpy.canvas",)
+
+    def __getstate__(self):
+        rv = super(Canvas, self).__getstate__()
+
+        # A save is pickled on another thread, which must not iterate a container that a drawing call is
+        # adding to.
+        rv["_ops"] = list(self._ops)
+        rv["textures"] = list(self.textures)
+        rv["shaders"] = list(self.shaders)
+        rv["uniforms"] = dict(self.uniforms)
+        rv["properties"] = dict(self.properties)
+
+        return rv
+
+    def after_setstate(self):
+        self._tess = None
+        self._mesh = None
+        self._mesh_scale = None
+
+    def predict_shaders(self, shaders):
+        renpy.gl2.gl2shadercache.predict_shader(shaders + self._shaders())
+
+        return ()
+
+    def _handles_event(self, event):
+        for i in self.textures:
+            if i.displayable._handles_event(event):
+                return True
+
+        return False
+
+    def set_style_prefix(self, prefix, root):
+        super(Canvas, self).set_style_prefix(prefix, root)
+
+        for i in self.textures:
+            i.displayable.set_style_prefix(prefix, False)
+
+    def _in_current_store(self):
+        textures = []
+
+        changed = False
+
+        for old in self.textures:
+            new = old._in_current_store()
+            changed |= old is not new
+            textures.append(new)
+
+        if not changed:
+            return self
+
+        rv = self._copy()
+        rv.textures = textures
+
+        # Copying drops the mesh, which never changes and so can be shared.
+        rv._mesh = self._mesh
+        rv._mesh_scale = self._mesh_scale
+
+        return rv
+
+    def visit(self):
+        return [i.displayable for i in self.textures]
+
+    def render(self, width, height, st, at):
+        if not renpy.display.render.models:
+            raise Exception("The Canvas displayable may only be used when model-based rendering is active.")
+
+        self._build(current_scale())
+
+        width, height = self._size
+        rv = renpy.display.render.Render(width, height)
+
+        if self._mesh is None:
+            return rv
+
+        renders = [renpy.display.im.render_for_texture(i.displayable, width, height, st, at) for i in self.textures]
+
+        for i, (cr, t) in enumerate(zip(renders, self.textures)):
+            rv.blit(cr, (0, 0), focus=t.focus, main=t.main)
+
+            if t.texture_wrap is not None:
+                rv.add_property("texture_wrap_tex{}".format(i), t.texture_wrap)
+
+        rv.mesh = self._mesh
+
+        for i in self._shaders():
+            rv.add_shader(i)
+
+        for k, v in self.uniforms.items():
+            rv.add_uniform(k, v)
+
+        for k, v in self.properties.items():
+            rv.add_property(k, v)
+
+        return rv

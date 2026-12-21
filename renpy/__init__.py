@@ -269,6 +269,7 @@ name_blacklist = {
     "renpy.sl2.slast.serial",
     "renpy.gl2.assimp.loader",
     "renpy.gl2.assimp.loader_lock",
+    "renpy.gl2.canvas.__pyx_unpickle_Enum",
     "renpy.gl2.gl2draw.default_position",
     "renpy.asynctask.default_runner",
     "renpy.asynctask._sync_state",
@@ -583,6 +584,7 @@ def import_all():
     import renpy.gl2.gl2texture
     import renpy.gl2.live2d
     import renpy.gl2.assimp
+    import renpy.gl2.canvas
 
     import renpy.minstore
     import renpy.defaultstore

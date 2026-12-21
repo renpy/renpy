@@ -193,6 +193,7 @@ Matrix = renpy.display.matrix.Matrix
 Live2D = renpy.gl2.live2d.Live2D
 
 Model = renpy.display.model.Model
+Canvas = renpy.gl2.canvas.Canvas
 GLTFModel = renpy.gl2.assimp.GLTFModel
 
 # Currying things.
