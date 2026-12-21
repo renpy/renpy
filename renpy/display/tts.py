@@ -373,7 +373,14 @@ class LinuxTTS(object):
         self.process = None
 
     def is_speaking(self):
-        return self.process is not None
+        if self.process is None:
+            return False
+
+        if self.process.poll() is None:
+            return True
+
+        # A failed process stays pending until periodic() has handled it, since that may speak the line again.
+        return bool(self.process.returncode) and process is self.process
 
     def speak(self, s):
         global process
@@ -410,7 +417,8 @@ class LinuxTTS(object):
                 voice = voice.split(": ", 1)[0]
             cmd.extend(["-v", voice])
 
-        cmd.append(s)
+        # Without "--", espeak would treat text starting with a dash as options.
+        cmd.extend(["--", s])
 
         self.process = subprocess.Popen(cmd)
         process = self.process
@@ -606,7 +614,14 @@ class WindowsTTS(object):
         self.process = None
 
     def is_speaking(self):
-        return self.process is not None
+        if self.process is None:
+            return False
+
+        if self.process.poll() is None:
+            return True
+
+        # A failed process stays pending until periodic() has handled it, since that may speak the line again.
+        return bool(self.process.returncode) and process is self.process
 
     def speak(self, s):
         global process
@@ -635,27 +650,31 @@ class WindowsTTS(object):
         speed = renpy.game.preferences.tts_speed
         rate = max(-10, min(10, int(5 * (speed - 1))))
 
+        # The text and voice are passed through the environment, so that no text can end the PowerShell string
+        # and run commands.
+        env = dict(os.environ, RENPY_TTS_TEXT=s)
+
         if voice is not None:
             # Voice format is "lang: name", extract the name for SAPI.
             if ": " in voice:
                 voice = voice.split(": ", 1)[1]
-            voice = voice.replace("'", "''")
+            env["RENPY_TTS_VOICE"] = voice
             script = """
 Add-Type -AssemblyName System.Speech
 $synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
 $synth.Volume = {volume}
 $synth.Rate = {rate}
-try {{ $synth.SelectVoice('{voice}') }} catch {{ }}
-$synth.Speak('{text}')
-""".format(volume=amplitude_100, rate=rate, voice=voice, text=s)
+try {{ $synth.SelectVoice($env:RENPY_TTS_VOICE) }} catch {{ }}
+$synth.Speak($env:RENPY_TTS_TEXT)
+""".format(volume=amplitude_100, rate=rate)
         else:
             script = """
 Add-Type -AssemblyName System.Speech
 $synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
 $synth.Volume = {volume}
 $synth.Rate = {rate}
-$synth.Speak('{text}')
-""".format(volume=amplitude_100, rate=rate, text=s)
+$synth.Speak($env:RENPY_TTS_TEXT)
+""".format(volume=amplitude_100, rate=rate)
 
         self.process = subprocess.Popen(
             [
@@ -664,6 +683,7 @@ $synth.Speak('{text}')
                 "-Command",
                 script,
             ],
+            env=env,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
         process = self.process

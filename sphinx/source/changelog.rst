@@ -46,6 +46,10 @@ Movies whose resolution changes partway through, as some VP8 and VP9 files do, p
 corrupted frames or crashing. This affected movies shown with a mask, and movies not stored with 4:2:0 chroma
 subsampling.
 
+When self-voicing falls back to the system speech command, auto-forward and ``{nw}`` continue once speech ends.
+On Windows, lines containing quotes are spoken, and spoken text can't run commands. On Linux, lines starting with a
+dash are spoken.
+
 Fixed a crash that occasionally occured while stopping a movie.
 
 On the web, an audio file that can't be opened plays nothing, instead of freezing the browser tab. This affected

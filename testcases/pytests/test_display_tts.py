@@ -286,3 +286,116 @@ def test_quit_releases_the_android_engine(mocker, prism_contexts):
 
     assert engine.shut_down
     assert tts_module.platform_tts is None
+
+
+@pytest.fixture
+def fallback_tts(mocker):
+    """
+    Returns a function that builds a subprocess-backed TTS backend with its preferences stubbed and
+    ``subprocess.Popen`` replaced by a mock, which is returned alongside the backend. The voices ``en-US: O'Brien’s
+    voice`` and ``en: english`` are installed.
+    """
+
+    popen = mocker.patch.object(tts_module.subprocess, "Popen")
+    mocker.patch.object(tts_module.subprocess, "CREATE_NO_WINDOW", 0, create=True)
+    mocker.patch.object(tts_module, "get_tts_voices", return_value=["en-US: O'Brien’s voice", "en: english"])
+
+    def make(backend, voice=None):
+        prefs = SimpleNamespace(get_mixer=lambda name: 0.5, tts_speed=1.0, tts_voice=voice)
+        mocker.patch.object(renpy.game, "preferences", prefs, create=True)
+        mocker.patch.object(tts_module, "process", None)
+        return getattr(tts_module, backend)(), popen
+
+    return make
+
+
+@pytest.mark.parametrize("backend", ["LinuxTTS", "WindowsTTS"])
+def test_fallback_is_speaking_follows_the_process(fallback_tts, backend):
+    """
+    is_speaking() is true only while the speech subprocess runs, so auto-forward and {nw} continue after the speech
+    ends.
+    """
+
+    tts, popen = fallback_tts(backend)
+    assert not tts.is_speaking()
+
+    tts.speak("Hello there.")
+    popen.return_value.poll.return_value = None
+    assert tts.is_speaking()
+
+    popen.return_value.poll.return_value = 0
+    popen.return_value.returncode = 0
+    assert not tts.is_speaking()
+
+
+def test_linux_speak_ends_options_before_the_text(fallback_tts):
+    """
+    espeak treats text starting with a dash as options, so the text follows "--".
+    """
+
+    tts, popen = fallback_tts("LinuxTTS")
+    tts.speak("-hello there")
+
+    cmd = popen.call_args.args[0]
+    assert cmd[0] == "espeak"
+    assert cmd[-2:] == ["--", "-hello there"]
+
+
+def test_windows_speak_passes_text_and_voice_by_environment(fallback_tts):
+    """
+    The spoken text and voice reach PowerShell through environment variables, exactly as given, rather than being
+    formatted into the script, where quotes would break out of the string and run commands.
+    """
+
+    text = "It's ’quoted’ '; Remove-Item x; '"
+    voice = "en-US: O'Brien’s voice"
+
+    tts, popen = fallback_tts("WindowsTTS", voice=voice)
+    tts.speak(text)
+
+    args = popen.call_args.args[0]
+    env = popen.call_args.kwargs["env"]
+    script = args[-1]
+
+    assert env["RENPY_TTS_TEXT"] == text
+    assert env["RENPY_TTS_VOICE"] == "O'Brien’s voice"
+    assert "$env:RENPY_TTS_TEXT" in script
+    assert "$env:RENPY_TTS_VOICE" in script
+    assert "Remove-Item" not in script
+    assert "Brien" not in script
+    assert "quoted" not in script
+
+
+def test_windows_speak_without_voice_sets_no_voice(fallback_tts):
+    """
+    When no voice is selected, the voice variable is neither set nor used by the script.
+    """
+
+    tts, popen = fallback_tts("WindowsTTS")
+    tts.speak("It's fine.")
+
+    env = popen.call_args.kwargs["env"]
+
+    assert env["RENPY_TTS_TEXT"] == "It's fine."
+    assert "RENPY_TTS_VOICE" not in env
+    assert "RENPY_TTS_VOICE" not in popen.call_args.args[0][-1]
+
+
+@pytest.mark.parametrize("backend", ["LinuxTTS", "WindowsTTS"])
+def test_failed_speech_is_pending_until_periodic_handles_it(fallback_tts, mocker, backend):
+    """
+    When the speech process fails, speech stays pending until periodic() has handled the failure, which may speak the
+    line again without the failed voice, so a {nw} wait doesn't end before that retry starts.
+    """
+
+    tts, popen = fallback_tts(backend)
+    mocker.patch.object(tts_module, "platform_tts", tts)
+    mocker.patch.object(tts_module, "last_spoken", "Hello there.")
+
+    tts.speak("Hello there.")
+    popen.return_value.poll.return_value = 1
+    popen.return_value.returncode = 1
+    assert tts.is_speaking()
+
+    tts_module.periodic()
+    assert not tts.is_speaking()
