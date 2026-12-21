@@ -1443,6 +1443,7 @@ PyObject *RPS_read_video_yuv(int channel) {
 	MediaVideoYUV *frame;
 	int got_frame;
 	PyObject *capsule;
+	MediaState *playing;
 
 	if (check_channel(channel)) {
 		Py_INCREF(Py_None);
@@ -1452,8 +1453,11 @@ PyObject *RPS_read_video_yuv(int channel) {
 	c = &channels[channel];
 
 	/* An ENDED channel keeps its decoder only for an explicit seek, and has
-	 * no frames to show. */
-	if (!c->playing || c->state == CHANNEL_ENDED) {
+	 * no frames to show. Read c->playing once, since the audio thread can set
+	 * it to NULL at any time. */
+	playing = (c->state != CHANNEL_ENDED) ? c->playing : NULL;
+
+	if (!playing) {
 		Py_INCREF(Py_None);
 		return Py_None;
 	}
@@ -1464,7 +1468,7 @@ PyObject *RPS_read_video_yuv(int channel) {
 	}
 
 	/* The read keeps the GIL, as in RPS_read_video. */
-	got_frame = media_read_video_yuv(c->playing, frame);
+	got_frame = media_read_video_yuv(playing, frame);
 
 	if (!got_frame) {
 		PyMem_Free(frame);
@@ -1496,9 +1500,12 @@ int RPS_video_ready(int channel) {
 
     /* An ENDED channel keeps its decoder only for an explicit seek. Report it
      * as ready, as before natural EOF retained the decoder, so that it doesn't
-     * hold back the redraw of other movies. */
-    if (c->playing && c->state != CHANNEL_ENDED) {
-        rv = media_video_ready(c->playing);
+     * hold back the redraw of other movies. Read c->playing once, since the
+     * audio thread can set it to NULL at any time. */
+    MediaState *playing = (c->state != CHANNEL_ENDED) ? c->playing : NULL;
+
+    if (playing) {
+        rv = media_video_ready(playing);
     } else {
         rv = 1;
     }

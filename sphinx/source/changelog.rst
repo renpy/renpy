@@ -42,6 +42,8 @@ Studio Code support.
 Fixes
 -----
 
+Fixed a crash that occasionally occured while stopping a movie.
+
 On the web, an audio file that can't be opened plays nothing, instead of freezing the browser tab. This affected
 browsers that use the wasm decoder (see :var:`config.webaudio_required_types`), such as Safari.
 
