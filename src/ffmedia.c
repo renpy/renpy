@@ -724,6 +724,8 @@ static AVCodecContext *find_context(AVFormatContext *ctx, int index) {
 		goto fail;
 	}
 
+	av_dict_free(&opts);
+
 	return codec_ctx;
 
 fail:
@@ -1527,6 +1529,9 @@ static int decode_thread(void *arg) {
 
 	err = avformat_open_input(&ctx, ms->filename, NULL, NULL);
 	if (err) {
+		/* FFmpeg leaves custom IO open, and may have replaced its buffer. */
+		av_freep(&io_context->buffer);
+		avio_context_free(&io_context);
 		avformat_free_context(ctx);
 		ms->ctx = NULL;
 		goto finish;
@@ -1729,6 +1734,9 @@ static int decode_sync_start(void *arg) {
 
 	err = avformat_open_input(&ctx, ms->filename, NULL, NULL);
 	if (err) {
+		/* FFmpeg leaves custom IO open, and may have replaced its buffer. */
+		av_freep(&io_context->buffer);
+		avio_context_free(&io_context);
 		avformat_free_context(ctx);
 		ms->ctx = NULL;
 		decode_sync_fail(ms);
