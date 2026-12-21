@@ -209,7 +209,9 @@ typedef struct MediaState {
 
 	/*
 	 * This is set to true when data has been read, in order to ask the
-	 * decode thread to shut down and deallocate all resources.
+	 * decode thread to shut down and deallocate all resources. On the web,
+	 * where there is no decode thread, it is set when the stream fails to
+	 * open, so that nothing decodes or seeks it.
 	 */
 	int quit; // Lock
 
@@ -722,6 +724,8 @@ static AVCodecContext *find_context(AVFormatContext *ctx, int index) {
 		goto fail;
 	}
 
+	av_dict_free(&opts);
+
 	return codec_ctx;
 
 fail:
@@ -1076,41 +1080,57 @@ static SurfaceQueueEntry *decode_video_frame(MediaState *ms) {
 
 	SDL_Surface *sample = rgba_surface;
 
-	if (ms->sws == NULL) {
-		ms->sws = sws_getContext(
-			ms->video_decode_frame->width,
-			ms->video_decode_frame->height,
-			ms->video_decode_frame->format,
+	enum AVPixelFormat src_format = ms->video_decode_frame->format;
+	int src_range = (ms->video_decode_frame->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
 
-			ms->video_decode_frame->width,
-			ms->video_decode_frame->height,
-			get_pixel_format(sample),
-
-			SWS_POINT | SWS_FULL_CHR_H_INP | SWS_FULL_CHR_H_INT,
-
-			NULL,
-			NULL,
-			NULL
-			);
-
-
-		if (!ms->sws) {
-			ms->video_finished = 1;
-			return NULL;
-		}
-
-		int colorspace = ms->video_decode_frame->colorspace;
-		if (colorspace == AVCOL_SPC_UNSPECIFIED) {
-			colorspace = SWS_CS_DEFAULT;
-		}
-
-		int src_range = (ms->video_decode_frame->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
-
-		sws_setColorspaceDetails(ms->sws,
-			sws_getCoefficients(colorspace), src_range,
-			sws_getCoefficients(SWS_CS_DEFAULT), 0,
-			0, 1 << 16, 1 << 16);
+	// The deprecated full-range formats are given to swscale as their plain
+	// equivalents with full range. swscale stores them that way itself, so
+	// passing them unchanged would make sws_getCachedContext see a different
+	// format, and rebuild the context, on every frame.
+	switch (src_format) {
+		case AV_PIX_FMT_YUVJ420P: src_format = AV_PIX_FMT_YUV420P; src_range = 1; break;
+		case AV_PIX_FMT_YUVJ422P: src_format = AV_PIX_FMT_YUV422P; src_range = 1; break;
+		case AV_PIX_FMT_YUVJ444P: src_format = AV_PIX_FMT_YUV444P; src_range = 1; break;
+		case AV_PIX_FMT_YUVJ440P: src_format = AV_PIX_FMT_YUV440P; src_range = 1; break;
+		case AV_PIX_FMT_YUVJ411P: src_format = AV_PIX_FMT_YUV411P; src_range = 1; break;
+		default: break;
 	}
+
+	// Frames can change size or format partway through a stream, so the context is
+	// re-created when needed. sws_getCachedContext frees the old context if it
+	// allocates a new one.
+	ms->sws = sws_getCachedContext(
+		ms->sws,
+
+		ms->video_decode_frame->width,
+		ms->video_decode_frame->height,
+		src_format,
+
+		ms->video_decode_frame->width,
+		ms->video_decode_frame->height,
+		get_pixel_format(sample),
+
+		SWS_POINT | SWS_FULL_CHR_H_INP | SWS_FULL_CHR_H_INT,
+
+		NULL,
+		NULL,
+		NULL
+		);
+
+	if (!ms->sws) {
+		ms->video_finished = 1;
+		return NULL;
+	}
+
+	int colorspace = ms->video_decode_frame->colorspace;
+	if (colorspace == AVCOL_SPC_UNSPECIFIED) {
+		colorspace = SWS_CS_DEFAULT;
+	}
+
+	sws_setColorspaceDetails(ms->sws,
+		sws_getCoefficients(colorspace), src_range,
+		sws_getCoefficients(SWS_CS_DEFAULT), 0,
+		0, 1 << 16, 1 << 16);
 
 	SurfaceQueueEntry *rv = av_malloc(sizeof(SurfaceQueueEntry));
 	if (rv == NULL) {
@@ -1205,7 +1225,6 @@ static void decode_video(MediaState *ms) {
 
 static int decode_sync_start(void *arg);
 void media_read_sync(struct MediaState *ms);
-void media_read_sync_finish(struct MediaState *ms);
 
 
 /**
@@ -1526,6 +1545,9 @@ static int decode_thread(void *arg) {
 
 	err = avformat_open_input(&ctx, ms->filename, NULL, NULL);
 	if (err) {
+		/* FFmpeg leaves custom IO open, and may have replaced its buffer. */
+		av_freep(&io_context->buffer);
+		avio_context_free(&io_context);
 		avformat_free_context(ctx);
 		ms->ctx = NULL;
 		goto finish;
@@ -1695,28 +1717,14 @@ finish:
 }
 
 
-void media_read_sync_finish(struct MediaState *ms) {
-	// copy/paste from end of decode_thread
-
-	/* Data used by the decoder should be freed here, while data shared with
-	 * the readers should be freed in media_close.
-	 */
-
-	SDL_LockMutex(ms->lock);
-
-	/* Ensures that every stream becomes ready. */
-	if (!ms->ready) {
-		ms->ready = 1;
-		SDL_BroadcastCondition(ms->cond);
-	}
-
-	while (!ms->quit) {
-		/* SDL_WaitCondition(ms->cond, ms->lock); */
-	}
-
-	SDL_UnlockMutex(ms->lock);
-
-	deallocate(ms);
+/*
+ * Stops a stream that decode_sync_start could not open, as decode_thread does
+ * when it reaches finish. The readers see a ready stream with no data, and
+ * media_close deallocates it.
+ */
+static void decode_sync_fail(MediaState *ms) {
+	ms->ready = 1;
+	ms->quit = 1;
 }
 
 
@@ -1728,26 +1736,33 @@ static int decode_sync_start(void *arg) {
 
 	AVFormatContext *ctx = avformat_alloc_context();
 	if (ctx == NULL) {
-		media_read_sync_finish(ms);
+		decode_sync_fail(ms);
+		return 0;
 	}
 	ms->ctx = ctx;
 
 	AVIOContext *io_context = rwops_open(ms->rwops);
 	if (io_context == NULL) {
-		media_read_sync_finish(ms);
+		decode_sync_fail(ms);
+		return 0;
 	}
 	ctx->pb = io_context;
 
 	err = avformat_open_input(&ctx, ms->filename, NULL, NULL);
 	if (err) {
+		/* FFmpeg leaves custom IO open, and may have replaced its buffer. */
+		av_freep(&io_context->buffer);
+		avio_context_free(&io_context);
 		avformat_free_context(ctx);
 		ms->ctx = NULL;
-		media_read_sync_finish(ms);
+		decode_sync_fail(ms);
+		return 0;
 	}
 
 	err = avformat_find_stream_info(ctx, NULL);
 	if (err) {
-		media_read_sync_finish(ms);
+		decode_sync_fail(ms);
+		return 0;
 	}
 
 
@@ -1773,7 +1788,8 @@ static int decode_sync_start(void *arg) {
 
 	ms->swr = swr_alloc();
 	if (ms->swr == NULL) {
-		media_read_sync_finish(ms);
+		decode_sync_fail(ms);
+		return 0;
 	}
 
 	// Compute the number of samples we need to play back.
@@ -2058,7 +2074,7 @@ void media_pause(MediaState *ms, int pause) {
 
 void media_seek(MediaState *ms, double position) {
 #ifdef __EMSCRIPTEN__
-    if (position < 0.0 || !ms->ctx) {
+    if (position < 0.0 || !ms->ctx || ms->quit) {
         return;
     }
 
@@ -2099,11 +2115,6 @@ void media_close(MediaState *ms) {
 	/* Tell the decoder to terminate. It will deallocate everything for us. */
 	SDL_LockMutex(ms->lock);
 	ms->quit = 1;
-
-#ifdef __EMSCRIPTEN__
-	media_read_sync_finish(ms);
-#endif
-
 	SDL_BroadcastCondition(ms->cond);
 	SDL_UnlockMutex(ms->lock);
 

@@ -55,6 +55,24 @@ screen sl2_slast_scope_textbutton():
 screen sl2_slast_scope_dynamic(x="screen"):
     text "[x] [sl2_slast_store]" id "t" scope {"x": sl2_slast_given}
 
+## The child of a `use ... as` statement, which names its main displayable.
+screen sl2_slast_use_as_child():
+    text "child-main" as main
+
+## A screen with a transclude that uses another screen with `as`, and shows what the variable was given.
+screen sl2_slast_use_as_wrapper():
+    vbox:
+        use sl2_slast_use_as_child as child
+        text "[child.text[0]]" id "t"
+        transclude
+
+## Using the wrapper with a block that is not constant makes it run the not-constant copy of the wrapper. (The id
+## stops the block from being constant.)
+screen sl2_slast_use_as_transclude():
+    use sl2_slast_use_as_wrapper:
+        text "block" id "block"
+
+
 # ==============
 # === Tests ====
 # ==============
@@ -93,3 +111,11 @@ testsuite sl2_slast_scope:
         run SetVariable("sl2_slast_given", "given-b")
         assert eval (sl2_slast_text("sl2_slast_scope_dynamic", "t") == "given-b store-b") timeout 2.0
         run Hide("sl2_slast_scope_dynamic")
+
+
+testsuite sl2_slast_use_as:
+
+    testcase in_transcluding_screen:
+        run Show("sl2_slast_use_as_transclude")
+        assert eval sl2_slast_text("sl2_slast_use_as_transclude", "t") == "child-main"
+        run Hide("sl2_slast_use_as_transclude")

@@ -337,3 +337,65 @@ def test_video_read_before_decoder_ready_returns_no_frame(audio, reader, yuv):
     finally:
         gate.set()
         timer.cancel()
+
+
+def test_movie_resolution_change_scales_new_frames(audio, video_channel):
+    """
+    When a movie's resolution changes partway through, frames after the change have the new size and correct pixels.
+
+    The fixture video/resize.ts is MPEG-TS with MPEG-1 video and MP2 audio, 0.32 seconds at 32x24 followed by 0.32
+    seconds at 64x48. Each part has a black left half and a white right half. It was made by concatenating the output
+    of two runs of the following, with "32x24 0 a.ts" then "64x48 0.32 b.ts" as the size, timestamp offset, and output
+    file:
+
+        ffmpeg -f lavfi -i "color=c=black:s=$SIZE:r=25:d=0.32,drawbox=x=iw/2:y=0:w=iw/2:h=ih:color=white:t=fill"
+            -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=0.32"
+            -c:v mpeg1video -b:v 200k -g 5 -bf 0 -pix_fmt yuv420p -c:a mp2 -b:a 32k -ac 2
+            -muxdelay 0 -muxpreload 0 -output_ts_offset $OFFSET -f mpegts $OUTPUT
+
+    The converter used to be created for the first frame's size and never replaced, so the larger frames were only
+    converted within the smaller size's geometry, leaving the rest of each frame blank (and a change to a smaller size
+    wrote outside the frame's buffer). The pattern's white half is the part that was left blank.
+    """
+
+    movie = Path(__file__).parent / "video" / "resize.ts"
+    if not movie.exists():
+        pytest.fail(f"Missing movie fixture {movie}.")
+
+    renpysound.play(0, io.BytesIO(movie.read_bytes()), "resize.ts", synchro_start=True, end=-1)
+    audio.wait_ready(audio.channel.playing)
+    renpysound.periodic()
+
+    # The video clock is real time, so the mixer is read at about real time too. Each frame is recorded as its size
+    # and the pixels sampled well inside its left and right halves, allowing for the codec's rounding.
+    frames = []
+    deadline = time.monotonic() + 5
+    event = threading.Event()
+    while audio.state != "ended":
+        assert time.monotonic() < deadline, "The movie did not reach its end."
+        audio.read(480)
+        renpysound.advance_time()
+        frame = renpysound.read_video(0)
+        while frame is not None:
+            w, h = frame.get_size()
+            rows = (h // 8, h // 2, h * 7 // 8)
+            frames.append(
+                (
+                    (w, h),
+                    [tuple(frame.get_at((w // 4, y)))[:3] for y in rows],
+                    [tuple(frame.get_at((w * 3 // 4, y)))[:3] for y in rows],
+                )
+            )
+            frame = renpysound.read_video(0)
+        event.wait(0.01)
+
+    sizes = [size for size, _, _ in frames]
+    assert (32, 24) in sizes, f"No frame had the first size: {sizes}"
+    assert (64, 48) in sizes, f"No frame had the second size: {sizes}"
+    assert set(sizes) <= {(64, 48), (32, 24)}, f"Unexpected frame sizes: {sizes}"
+
+    for size, left, right in frames:
+        for pixel in left:
+            assert max(pixel) < 50, f"Left half of a {size} frame is not black: {left}"
+        for pixel in right:
+            assert min(pixel) > 200, f"Right half of a {size} frame is not white: {right}"
