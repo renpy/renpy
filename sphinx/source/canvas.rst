@@ -56,9 +56,11 @@ At most 12 attributes can be declared. ``a_color`` can be declared to change
 its default, which is opaque white. A shader that uses an attribute must
 declare it with the type given here.
 
-Each method that draws takes the attributes as keyword arguments, and uses
-the default of each attribute it's not given. An attribute that is a ``vec4``
-can always be given a color, which is converted to premultiplied alpha.
+Each method that draws takes the attributes as keyword arguments. A method
+that draws a shape uses the default of each attribute it's not given, while
+:meth:`Canvas.stamp` leaves an attribute it's not given as it was drawn. An
+attribute that is a ``vec4`` can always be given a color, which is converted
+to premultiplied alpha.
 An attribute given as numbers is used as it is, so a color given as numbers
 should already be premultiplied.
 
@@ -72,8 +74,8 @@ between those points::
 Texture Coordinates
 -------------------
 
-The `tex_coords` argument of Canvas, which each method that draws can
-override, selects how the ``a_tex_coord`` attribute of each vertex is
+The `tex_coords` argument of Canvas, which each method that draws a shape
+can override, selects how the ``a_tex_coord`` attribute of each vertex is
 determined:
 
 ``Canvas.CANVAS``
@@ -96,10 +98,48 @@ determined:
     and :meth:`Canvas.triangles` use Canvas.SHAPE instead.
 
 ``Canvas.EXPLICIT``
-    The coordinates are given by the caller. Each point given to a method is
-    (x, y, u, v) rather than (x, y), and methods that are not given points,
+    The coordinates are given by the caller. Each point given to a method
+    that draws a shape is (x, y, u, v) rather than (x, y), and methods that
+    are not given points,
     like :meth:`Canvas.rect` and :meth:`Canvas.circle`, take a `tex` argument
     giving the coordinates of the corners of the shape's bounding box.
+
+Stamps
+------
+
+:meth:`Canvas.stamp` draws everything that has been drawn on another canvas
+at each of a list of points, optionally rotated, and optionally with its own
+attribute values at each point. The shapes are only worked out once, so this
+is the fastest way to draw many copies of the same thing, such as the
+particles of an effect or the points of a chart. The result is still part of
+the one mesh::
+
+    init python:
+
+        def stars(points, colors):
+            star = Canvas((40, 40))
+            star.polygon([ (0, -20), (6, -6), (20, 0), (6, 6),
+                (0, 20), (-6, 6), (-20, 0), (-6, -6) ])
+
+            c = Canvas((1280, 720))
+            c.stamp(star, points, a_color=colors)
+
+            return c
+
+The canvas that is stamped should be drawn around its origin, (0, 0), which
+is placed at each point. Only what has been drawn on it is used. Its size,
+`antialias`, `tolerance`, textures, and shaders are ignored, and those of the
+canvas it's stamped on apply, though its shapes keep the texture coordinate
+mode they were drawn with. The two canvases must declare the same
+attributes, with the same defaults, and a canvas that has itself been stamped
+on can't be stamped.
+
+A stamp looks the same as its shapes would if they had been drawn in place,
+though a curve may be made of slightly more or fewer lines. When the canvas
+that's stamped on has been scaled by different amounts horizontally and
+vertically, the shapes have to be worked out again each time the rotation
+changes from one stamp to the next, so stamps with the same rotation should
+be next to each other in the list.
 
 Shaders and Antialiasing
 ------------------------

@@ -1,6 +1,6 @@
 ## This file tests the Canvas displayable of renpy/gl2/canvas.pyx in the running game: that what is drawn on a
-## canvas reaches the screen with the default shaders, a texture, and a custom shader, and is still drawn after
-## a load and a rollback.
+## canvas reaches the screen with the default shaders, a texture, a custom shader, and as stamps of another
+## canvas, and is still drawn after a load and a rollback.
 
 # ==============
 # == Fixtures ==
@@ -63,8 +63,22 @@ init python:
 
         return c
 
-    # The canvases are shown side by side, 200 pixels square, with their top left corners here.
-    canvas__positions = { "plain" : (20, 20), "textured" : (280, 20), "tinted" : (540, 20) }
+    def canvas__stamped():
+        """
+        Returns a canvas on which a white circle drawn on another canvas is stamped twice: in red on the left,
+        and in blue on the right.
+        """
+
+        brush = Canvas((80, 80))
+        brush.circle((0, 0), 40)
+
+        c = Canvas((200, 200))
+        c.stamp(brush, [(50, 100), (150, 100)], rotation=[0, 90], a_color=["#f00", "#00f"])
+
+        return c
+
+    # The canvases are shown in two rows, 200 pixels square, with their top left corners here.
+    canvas__positions = { "plain" : (20, 20), "textured" : (280, 20), "tinted" : (540, 20), "stamped" : (20, 280) }
 
     # For each place that is checked, the canvas it is on, its position on that canvas, and the color that is
     # drawn there.
@@ -76,6 +90,9 @@ init python:
         ("textured", 10, 10, (0, 0, 0)),
         ("tinted", 50, 100, (0, 255, 255)),
         ("tinted", 150, 100, (255, 0, 255)),
+        ("stamped", 50, 100, (255, 0, 0)),
+        ("stamped", 150, 100, (0, 0, 255)),
+        ("stamped", 100, 20, (0, 0, 0)),
     ]
 
     def canvas__pixel(name, x, y):
@@ -132,12 +149,14 @@ label canvas__start:
     show expression canvas__plain() as canvas__plain at canvas__at("plain")
     show expression canvas__textured() as canvas__textured at canvas__at("textured")
     show expression canvas__stored as canvas__tinted at canvas__at("tinted")
+    show expression canvas__stamped() as canvas__stamped at canvas__at("stamped")
 
     "Shown"
 
     hide canvas__plain
     hide canvas__textured
     hide canvas__tinted
+    hide canvas__stamped
 
     "Hidden"
 
@@ -155,8 +174,8 @@ testsuite canvas:
             run MainMenu(confirm=False, save=False)
 
     testcase draws:
-        description "A canvas draws its shapes with the default shader, through a texture, and with a custom shader that uses a declared attribute."
-        parameter name = [ "plain", "textured", "tinted" ]
+        description "A canvas draws its shapes with the default shader, through a texture, with a custom shader that uses a declared attribute, and as stamps of another canvas."
+        parameter name = [ "plain", "textured", "tinted", "stamped" ]
 
         run Start("canvas__start")
         assert eval canvas__none_drawn() timeout 1.0

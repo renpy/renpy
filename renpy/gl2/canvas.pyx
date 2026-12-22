@@ -88,6 +88,10 @@ cdef double NEARNESS = 1e-18
 # The number of times the search for how far a thin shape can be shrunk halves its range.
 cdef int INSET_STEPS = 24
 
+# How far the columns of a transform may be from perpendicular and equally long, as a fraction of their squared
+# length, for a stamp to treat it as a transform that only rotates, scales evenly, and reflects.
+cdef double CONFORMAL = 1e-9
+
 cdef enum:
     TEX_CANVAS
     TEX_SHAPE
@@ -568,6 +572,15 @@ cdef class Tessellator:
     # The default caller-supplied values, an array of doubles.
     cdef object defaults
 
+    # True if this holds the shapes of a canvas that is being stamped, at the origin of that canvas, rather
+    # than what a canvas draws.
+    cdef bint is_brush
+
+    # In a brush, whether each point takes its texture coordinates from its position on the canvas, and the
+    # number of points there is room for. A stamp gives such a point new coordinates where it ends up.
+    cdef unsigned char *canvas_uv
+    cdef size_t canvas_uv_capacity
+
     def __init__(self, canvas, double scale):
         cdef int offset = 0
         cdef object limit
@@ -634,6 +647,7 @@ cdef class Tessellator:
         free(self.position)
         free(self.attribute)
         free(self.index)
+        free(self.canvas_uv)
 
     ############################################################################
     # State
@@ -787,6 +801,7 @@ cdef class Tessellator:
         """
 
         cdef double u, v
+        cdef int rv
 
         if p.tex_mode == TEX_CANVAS:
             u = x / self.width
@@ -798,7 +813,15 @@ cdef class Tessellator:
             u = p.uv[2 * i]
             v = p.uv[2 * i + 1]
 
-        return self.add_point(x, y, coverage, u, v, &p.vals[i * p.nvals])
+        rv = self.add_point(x, y, coverage, u, v, &p.vals[i * p.nvals])
+
+        if self.is_brush:
+            if <size_t> rv >= self.canvas_uv_capacity:
+                grow(<void **> &self.canvas_uv, &self.canvas_uv_capacity, rv + 1, sizeof(unsigned char))
+
+            self.canvas_uv[rv] = p.tex_mode == TEX_CANVAS
+
+        return rv
 
     ############################################################################
     # Paths
@@ -2414,19 +2437,176 @@ cdef class Tessellator:
 
         return 0
 
+    cdef Tessellator brush(self, tuple ops, double a, double b, double c, double d):
+        """
+        Returns a new Tessellator with the settings of this one, that the operations `ops` of a canvas being
+        stamped have been applied to. It starts with the transform that has the linear part (`a`, `b`, `c`,
+        `d`) and no translation, and with no saved transforms, so what the operations do to the transform
+        never reaches this Tessellator.
+        """
+
+        cdef Tessellator rv = Tessellator.__new__(Tessellator)
+
+        rv.attr_info = self.attr_info
+        rv.defaults = self.defaults
+        rv.nvals = self.nvals
+        rv.stride = self.stride
+        rv.max_points = self.max_points
+        rv.max_triangles = self.max_triangles
+        rv.width = self.width
+        rv.height = self.height
+        rv.tolerance = self.tolerance
+        rv.scale = self.scale
+        rv.aa = self.aa
+
+        rv.is_brush = True
+        rv.stack = []
+        rv.set_matrix(a, b, 0.0, c, d, 0.0)
+
+        for op in ops:
+            rv.apply(op)
+
+        return rv
+
+    cdef int op_stamp(self, tuple op) except -1:
+        cdef double[::1] source, turns, values
+        cdef unsigned char[::1] given
+        cdef Py_ssize_t n, i
+        cdef int j, k, base, count, offset, length
+        cdef int nvals = self.nvals
+        cdef int stride = self.stride
+        cdef double *m = self.m
+        cdef double turn, c, s, la, lb, lc, ld, tx, ty, x, y, bx, by
+        cdef double last_turn = 0.0
+        cdef bint conformal, reflected
+        cdef Tessellator brush = None
+        cdef float *target
+
+        # Stamps inside a stamp would multiply the work of each level, without a limit being reached.
+        if self.is_brush:
+            raise ValueError("A Canvas that has been stamped on can't be used as a stamp.")
+
+        check_length(op, 6)
+        _, _, ops, points, rotations, attrs = op
+
+        if type(ops) is not tuple:
+            raise TypeError("The operations of a stamp must be a tuple.")
+
+        source = check_doubles(points, "points", 2)
+        n = source.shape[0] // 2
+
+        turns = check_doubles(rotations, "rotation", 1)
+
+        if turns.shape[0] != 1 and turns.shape[0] != n:
+            raise ValueError("rotation must be a number, or have one number for each of the {} points.".format(n))
+
+        values = self.resolve_attrs(attrs, n, True)
+
+        # Which of the caller-supplied values this call gives. The rest are those the stamped canvas drew with.
+        given = bytearray(nvals)
+
+        for entry in attrs:
+            offset, length = self.attr_info[entry[0]]
+
+            for k in range(length):
+                given[offset + k] = 1
+
+        if not n:
+            return 0
+
+        # Turning a point and then applying a transform that treats every direction alike gives what applying
+        # it and then turning the result does, so one set of shapes can be turned for each stamp. Under any
+        # other transform a turned shape is a different shape, and has to be made again.
+        conformal = is_conformal(m[0], m[1], m[3], m[4])
+        reflected = m[0] * m[4] - m[1] * m[3] < 0
+
+        for i in range(n):
+            turn = turns[i if turns.shape[0] != 1 else 0]
+            c = cos(turn * M_PI / 180.0)
+            s = sin(turn * M_PI / 180.0)
+
+            # The transform this stamp is drawn with, as translate and then rotate would have left it.
+            la = m[0] * c + m[1] * s
+            lb = m[1] * c - m[0] * s
+            lc = m[3] * c + m[4] * s
+            ld = m[4] * c - m[3] * s
+            tx = m[0] * source[2 * i] + m[1] * source[2 * i + 1] + m[2]
+            ty = m[3] * source[2 * i] + m[4] * source[2 * i + 1] + m[5]
+
+            check_matrix(la, lb, tx, lc, ld, ty)
+
+            if conformal:
+                if brush is None:
+                    brush = self.brush(ops, m[0], m[1], m[3], m[4])
+
+                # A reflection reverses the direction things turn in.
+                if reflected:
+                    s = -s
+
+            elif brush is None or turn != last_turn:
+                brush = None
+                brush = self.brush(ops, la, lb, lc, ld)
+                last_turn = turn
+
+            if self.points + brush.points > self.max_points or self.triangles + brush.triangles > self.max_triangles:
+                raise Exception("Canvas has too many points.")
+
+            base = self.points
+
+            # grow always makes a buffer larger, so it is only called for one that is too small.
+            if <size_t> (base + brush.points) > self.position_capacity:
+                grow(<void **> &self.position, &self.position_capacity, base + brush.points, 2 * sizeof(float))
+
+            if <size_t> (base + brush.points) > self.attribute_capacity:
+                grow(<void **> &self.attribute, &self.attribute_capacity, base + brush.points, stride * sizeof(float))
+
+            if <size_t> (self.triangles + brush.triangles) > self.index_capacity:
+                grow(<void **> &self.index, &self.index_capacity, self.triangles + brush.triangles, 3 * sizeof(unsigned int))
+
+            for j in range(brush.points):
+                bx = brush.position[2 * j]
+                by = brush.position[2 * j + 1]
+
+                if conformal:
+                    x = c * bx - s * by + tx
+                    y = s * bx + c * by + ty
+                else:
+                    x = bx + tx
+                    y = by + ty
+
+                self.position[2 * (base + j)] = x
+                self.position[2 * (base + j) + 1] = y
+
+                target = self.attribute + (base + j) * stride
+                memcpy(target, brush.attribute + j * stride, stride * sizeof(float))
+
+                # The coverage is between the fourth and fifth caller-supplied values, as add_point stores it.
+                for k in range(nvals):
+                    if given[k]:
+                        target[k + 2 if k < 4 else k + 3] = values[i * nvals + k]
+
+                if brush.canvas_uv[j]:
+                    target[0] = x / self.width
+                    target[1] = y / self.height
+
+            count = 3 * brush.triangles
+
+            for j in range(count):
+                self.index[3 * self.triangles + j] = brush.index[j] + base
+
+            self.points += brush.points
+            self.triangles += brush.triangles
+
+        return 0
+
     cdef int set_matrix(self, double a, double b, double c, double d, double e, double f) except -1:
         """
         Makes the current transform the one with the given entries, after checking that they are usable.
         """
 
-        cdef double[6] m = [a, b, c, d, e, f]
-        cdef int i
+        check_matrix(a, b, c, d, e, f)
 
-        for i in range(6):
-            if not isfinite(m[i]) or fabs(m[i]) > LIMIT:
-                raise ValueError("The transform of a Canvas must stay finite, and at most 1e9 in magnitude.")
-
-        self.m = m
+        self.m = [a, b, c, d, e, f]
 
         return 0
 
@@ -2505,10 +2685,45 @@ cdef class Tessellator:
             return self.op_arc(op)
         elif name == "bezier":
             return self.op_bezier(op)
+        elif name == "stamp":
+            return self.op_stamp(op)
         elif name in TRANSFORM_OPS:
             return self.op_transform(name, op)
 
         raise ValueError("Unknown Canvas operation {!r}, version {!r}. It may be from a newer version of Ren'Py.".format(name, version))
+
+
+cdef int check_matrix(double a, double b, double c, double d, double e, double f) except -1:
+    """
+    Raises ValueError unless the transform x' = a * x + b * y + c, y' = d * x + e * y + f is one a Canvas can
+    have: every entry finite, and at most LIMIT in magnitude.
+    """
+
+    cdef double[6] m = [a, b, c, d, e, f]
+    cdef int i
+
+    for i in range(6):
+        if not isfinite(m[i]) or fabs(m[i]) > LIMIT:
+            raise ValueError("The transform of a Canvas must stay finite, and at most 1e9 in magnitude.")
+
+    return 0
+
+
+cdef bint is_conformal(double a, double b, double c, double d) noexcept:
+    """
+    Returns True if the linear transform x' = a * x + b * y, y' = c * x + d * y treats every direction alike:
+    it is a rotation, a uniform scale, a reflection, or several of those, to within a billionth. Its columns
+    are then perpendicular and equally long.
+    """
+
+    cdef double first = a * a + c * c
+    cdef double second = b * b + d * d
+    cdef double largest = max(first, second)
+
+    if a * d - b * c == 0:
+        return False
+
+    return fabs(first - second) <= CONFORMAL * largest and fabs(a * b + c * d) <= CONFORMAL * largest
 
 
 cdef void segment(Path p, Py_ssize_t a, Py_ssize_t b, double *dx, double *dy, double *length) noexcept:
@@ -2861,7 +3076,7 @@ class Canvas(renpy.display.displayable.Displayable):
 
     `tex_coords`
         How ``a_tex_coord`` is assigned to what is drawn, one of Canvas.CANVAS, Canvas.SHAPE,
-        Canvas.STROKE, or Canvas.EXPLICIT. Each drawing method can override this.
+        Canvas.STROKE, or Canvas.EXPLICIT. Each method that draws a shape can override this.
 
     `antialias`
         The width of the fringe drawn around the edges of shapes to smooth them, in drawable pixels. 0
@@ -3375,6 +3590,76 @@ class Canvas(renpy.display.displayable.Displayable):
                 raise ValueError("indices must not be negative, or too large.")
 
         return self._record(("triangles", 1, points, indices, tex, self._convert_attrs(attrs)))
+
+    def stamp(self, canvas, points, rotation=0.0, **attrs):
+        """
+        :doc: canvas method
+
+        Draws what has been drawn on `canvas`, another Canvas, once at each of `points`. The shapes are made
+        once and then copied, so this is much faster than drawing them again for each point, and is the way
+        to draw many copies of a shape. The exception is a canvas that has been scaled by different amounts
+        horizontally and vertically, where the shapes are made again whenever the rotation differs from that
+        of the stamp before, so stamps with the same rotation should be next to each other.
+
+        `canvas`
+            The Canvas to stamp. Only what has been drawn on it so far is used, with the origin of that
+            canvas placed at each point. Its size, antialiasing, tolerance, textures, shaders, uniforms, and
+            properties are ignored, and those of this canvas apply, but its shapes keep the texture
+            coordinate mode they were drawn with. It must declare the same attributes, with
+            the same defaults, as this canvas, and nothing may have been stamped on it. Stamping a canvas
+            does not display it, so it can still be drawn on, which doesn't change what was stamped.
+
+        `points`
+            The (x, y) points to stamp at. These are always pairs, as texture coordinates come from `canvas`.
+
+        `rotation`
+            The number of degrees each stamp is rotated clockwise around its point. Either a number, or a
+            sequence with a number for each point.
+
+        An attribute may be given a single value, or a sequence with a value for each point. An attribute
+        that is given replaces the value everything in the stamp was drawn with. One that is not given keeps
+        the values `canvas` was drawn with.
+
+        Each stamp looks as if :meth:`translate` and :meth:`rotate` had been called and the shapes drawn
+        again, apart from the following. Calls to translate, scale, rotate, push, and pop that were made on
+        `canvas` have no effect on this canvas. A curve may be drawn with slightly more or fewer lines. And
+        the shapes are made near the origin with limited precision, so `canvas` should be drawn on near its
+        origin. With Canvas.CANVAS, texture coordinates are those of where each stamp is on this canvas.
+        """
+
+        self._check_mutable()
+
+        if not isinstance(canvas, Canvas):
+            raise ValueError("stamp must be given a Canvas, not {!r}.".format(canvas))
+
+        # The operations are drawn with the attributes of this canvas, so a default that differed would change
+        # what an operation that does not give the attribute draws.
+        if {name: (kind, default) for name, kind, default in canvas._attributes} != {name: (kind, default) for name, kind, default in self._attributes}:
+            raise ValueError("A Canvas that is stamped must declare the same attributes, with the same defaults, as the Canvas it is stamped on.")
+
+        # The tuples in the list are never changed, so this is what the canvas draws now.
+        ops = tuple(canvas._ops)
+
+        for op in ops:
+            if type(op) is tuple and op and op[0] == "stamp":
+                raise ValueError("A Canvas that has been stamped on can't be used as a stamp.")
+
+        points = convert_points(points, False)
+
+        try:
+            each = iter(rotation) if not isinstance(rotation, (str, bytes)) else None
+        except TypeError:
+            each = None
+
+        if each is None:
+            rotations = array.array("d", [convert_number(rotation, "rotation")])
+        else:
+            rotations = array.array("d", [convert_number(i, "rotation") for i in each])
+
+            if len(rotations) != len(points) // 2:
+                raise ValueError("rotation must be a number, or have one number for each of the {} points.".format(len(points) // 2))
+
+        return self._record(("stamp", 1, ops, points, rotations, self._convert_attrs(attrs)))
 
     def copy(self):
         """

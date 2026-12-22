@@ -2458,3 +2458,696 @@ def test_damaged_settings_are_rejected(field: str, value: object):
 
     with pytest.raises(ValueError):
         loaded.line((0, 0), (10, 0))
+
+
+################################################################################
+# Stamps
+################################################################################
+
+# Calls that draw a canvas to stamp, around its origin, as (method name, positional arguments, keyword arguments).
+BRUSH_CALLS = [
+    ("circle", ((0, 0), 12), {}),
+    ("rect", (-10, -6, 20, 12), {"fill": False, "radius": 3, "width": 2}),
+    ("line", ((-8, 4), (9, -5)), {"width": 3, "cap": "round"}),
+    ("polygon", ([(-10, -10), (10, -10), (10, 0), (2, 1), (0, 10), (-10, 10)],), {}),
+]
+
+# Where the stamps of a test go, and a rotation for each.
+STAMP_POINTS = [(20, 30), (70, 40), (45, 80), (-15, 60)]
+STAMP_TURNS = [0, 35, -120, 250]
+
+
+def draw_calls(canvas: Canvas, calls: list = BRUSH_CALLS) -> Canvas:
+    """Makes each of `calls` on `canvas`, and returns it."""
+
+    for method, args, kwargs in calls:
+        getattr(canvas, method)(*args, **kwargs)
+
+    return canvas
+
+
+def transform_matrix(transforms: list) -> tuple[float, float, float, float, float, float]:
+    """
+    Returns (a, b, c, d, e, f) of the transform x' = a * x + b * y + c, y' = d * x + e * y + f that the calls
+    in `transforms`, a list of (method name, arguments), leave a canvas with.
+    """
+
+    a, b, c, d, e, f = 1.0, 0.0, 0.0, 0.0, 1.0, 0.0
+
+    for method, args in transforms:
+        if method == "translate":
+            x, y = args
+            c, f = a * x + b * y + c, d * x + e * y + f
+        elif method == "scale":
+            x, y = args if len(args) == 2 else (args[0], args[0])
+            a, b, d, e = a * x, b * y, d * x, e * y
+        else:
+            cos = math.cos(math.radians(args[0]))
+            sin = math.sin(math.radians(args[0]))
+            a, b, d, e = a * cos + b * sin, b * cos - a * sin, d * cos + e * sin, e * cos - d * sin
+
+    return a, b, c, d, e, f
+
+
+def apply_transforms(canvas: Canvas, transforms: list, linear: bool = False) -> Canvas:
+    """Makes the transform calls in `transforms` on `canvas`, leaving out the translations if `linear`."""
+
+    for method, args in transforms:
+        if method != "translate" or not linear:
+            getattr(canvas, method)(*args)
+
+    return canvas
+
+
+def drawn_in_place(canvas: Canvas, points: list, turns: list, calls: list = BRUSH_CALLS) -> Canvas:
+    """Draws `calls` on `canvas` at each of `points`, turned by each of `turns`, without stamping."""
+
+    for (x, y), turn in zip(points, turns):
+        draw_calls(canvas.push().translate(x, y).rotate(turn), calls).pop()
+
+    return canvas
+
+
+def assert_same_geometry(actual: Geometry, expected: Geometry) -> None:
+    """Asserts that two geometries have the same triangles, and the same points to within rounding."""
+
+    assert actual[2] == expected[2]
+    assert len(actual[0]) == len(expected[0])
+
+    for got, wanted in zip(actual[0], expected[0]):
+        assert got == pytest.approx(wanted, abs=2e-3)
+
+    for got, wanted in zip(actual[1], expected[1]):
+        assert got == pytest.approx(wanted, abs=1e-4)
+
+
+CONFORMAL_TRANSFORMS = [
+    [],
+    [("translate", (30, 40)), ("rotate", (25,)), ("scale", (1.5,))],
+    [("translate", (90, 5)), ("scale", (-1, 1))],
+    [("rotate", (-70,)), ("scale", (2, -2)), ("translate", (-20, 10))],
+]
+
+
+@pytest.mark.parametrize("antialias", [0, 1], ids=["aliased", "antialiased"])
+@pytest.mark.parametrize("each", [False, True], ids=["one_rotation", "rotation_each"])
+@pytest.mark.parametrize(
+    "transforms", CONFORMAL_TRANSFORMS, ids=["identity", "turned_and_scaled", "mirrored", "flipped"]
+)
+def test_stamp_turns_and_moves_the_shapes(transforms: list, each: bool, antialias: float):
+    """
+    Under a transform that only moves, turns, scales evenly, and mirrors, each stamp is the stamped canvas's
+    shapes, as they are made at the origin under that transform, turned by the stamp's rotation and moved to
+    its point: the same triangles, and each point where turning and moving puts it. A mirrored canvas turns
+    the other way. The expected points are worked out here from the shapes drawn once.
+    """
+
+    turns = STAMP_TURNS if each else [35] * len(STAMP_POINTS)
+
+    brush = draw_calls(Canvas((50, 50)))
+    c = apply_transforms(Canvas((100, 100), antialias=antialias), transforms)
+    g = tessellate(c.stamp(brush, STAMP_POINTS, turns if each else 35))
+
+    once = tessellate(draw_calls(apply_transforms(Canvas((100, 100), antialias=antialias), transforms, linear=True)))
+    a, b, tx, d, e, ty = transform_matrix(transforms)
+    direction = -1 if a * e - b * d < 0 else 1
+
+    points = []
+    triangles = []
+
+    for (x, y), turn in zip(STAMP_POINTS, turns):
+        cos = math.cos(math.radians(turn))
+        sin = math.sin(math.radians(turn)) * direction
+        base = len(points)
+
+        points.extend(
+            (cos * px - sin * py + a * x + b * y + tx, sin * px + cos * py + d * x + e * y + ty) for px, py in once[0]
+        )
+        triangles.extend((i + base, j + base, k + base) for i, j, k in once[2])
+
+    assert_well_formed(g)
+    assert g[2] == triangles
+    assert len(g[0]) == len(points)
+
+    for got, wanted in zip(g[0], points):
+        assert got == pytest.approx(wanted, abs=2e-3)
+
+    # Everything but the texture coordinates, which depend on where a stamp is, is as it was drawn.
+    assert [row[2:] for row in g[1]] == [row[2:] for row in once[1]] * len(STAMP_POINTS)
+
+
+UNEVEN_TRANSFORMS = [
+    [("scale", (2, 0.5))],
+    [("translate", (10, 20)), ("rotate", (30,)), ("scale", (0.5, 1.5))],
+]
+
+
+@pytest.mark.parametrize("antialias", [0, 1], ids=["aliased", "antialiased"])
+@pytest.mark.parametrize(
+    "turns",
+    [35, [10, 10, 40, 40], [10, 40, 10, 40], [0, 35, -120, 250]],
+    ids=["one_rotation", "repeated_together", "repeated_apart", "all_different"],
+)
+@pytest.mark.parametrize("transforms", UNEVEN_TRANSFORMS, ids=["stretched", "turned_and_stretched"])
+def test_stamp_under_an_uneven_scale(transforms: list, turns: object, antialias: float):
+    """
+    Under a transform that stretches one direction more than another, a turned shape is a different shape,
+    so each stamp is what drawing the shapes at its point with its rotation gives, whether or not the stamp
+    before it had the same rotation.
+    """
+
+    brush = draw_calls(Canvas((50, 50)))
+    c = apply_transforms(Canvas((100, 100), antialias=antialias), transforms)
+    g = tessellate(c.stamp(brush, STAMP_POINTS, turns))
+
+    each = turns if isinstance(turns, list) else [turns] * len(STAMP_POINTS)
+    expected = drawn_in_place(apply_transforms(Canvas((100, 100), antialias=antialias), transforms), STAMP_POINTS, each)
+
+    assert_well_formed(g)
+    assert_same_geometry(g, tessellate(expected))
+
+
+@pytest.mark.parametrize(
+    "transforms", CONFORMAL_TRANSFORMS + UNEVEN_TRANSFORMS, ids=["identity", "turned_and_scaled", "mirrored", "flipped", "stretched", "turned_and_stretched"]
+)  # fmt: skip
+def test_stamp_covers_what_drawing_in_place_covers(transforms: list):
+    """
+    Whatever the transform, stamps cover the area, and reach the edges, that drawing the same shapes at each
+    point does.
+    """
+
+    brush = draw_calls(Canvas((50, 50)))
+    g = tessellate(apply_transforms(Canvas((100, 100)), transforms).stamp(brush, STAMP_POINTS, STAMP_TURNS))
+    expected = tessellate(drawn_in_place(apply_transforms(Canvas((100, 100)), transforms), STAMP_POINTS, STAMP_TURNS))
+
+    assert covered_area(g) == pytest.approx(covered_area(expected), rel=1e-3)
+    assert bounds(g) == pytest.approx(bounds(expected), abs=0.05)
+
+
+@pytest.mark.parametrize("mode", ["shape", "stroke", "explicit"])
+def test_stamp_keeps_texture_coordinates_of_shapes(mode: str):
+    """
+    Texture coordinates that come from a shape, from the length of a line, or from the caller are part of
+    what was drawn, so every stamp has the ones the shapes were drawn with.
+    """
+
+    calls = [
+        ("circle", ((0, 0), 12), {"tex": (0.2, 0.3, 0.8, 0.9)}),
+        ("rect", (-9, -4, 15, 10), {"fill": False, "width": 3, "tex": (0.5, 0.0, 1.0, 0.4)}),
+    ]
+
+    brush = draw_calls(Canvas((50, 50), tex_coords=mode), calls)
+    g = tessellate(Canvas((200, 100)).stamp(brush, [(20, 30), (150, 60)], [0, 90]))
+    once = attribute(tessellate(draw_calls(Canvas((200, 100), tex_coords=mode), calls)), "a_tex_coord", 2)
+
+    assert len(set(once)) > 4
+    assert attribute(g, "a_tex_coord", 2) == once * 2
+
+
+def test_stamp_takes_canvas_texture_coordinates_from_where_it_is():
+    """
+    With Canvas.CANVAS, a point's texture coordinates are its position on the canvas, so each stamp has those
+    of the place it was stamped at on the canvas it was stamped on, whatever the size of the stamped canvas.
+    Shapes drawn another way in the same stamped canvas keep theirs.
+    """
+
+    brush = Canvas((50, 50)).circle((0, 0), 12).circle((0, 0), 6, tex_coords=Canvas.SHAPE)
+    g = tessellate(Canvas((200, 100)).scale(2, 0.5).stamp(brush, [(20, 30), (70, 160)], [0, 90]))
+
+    half = len(g[0]) // 2
+    first = len(tessellate(Canvas((200, 100)).scale(2, 0.5).circle((0, 0), 12))[0])
+    tex = attribute(g, "a_tex_coord", 2)
+
+    for start in (0, half):
+        for (x, y), (u, v) in zip(g[0][start : start + first], tex[start : start + first]):
+            assert (u, v) == pytest.approx((x / 200, y / 100), abs=1e-5)
+
+    assert tex[:first] != tex[half : half + first]
+    assert tex[first:half] == tex[half + first :]
+    assert all(0.0 <= u <= 1.0 and 0.0 <= v <= 1.0 for u, v in tex[first:half])
+
+
+def test_stamp_attributes_replace_those_given():
+    """
+    An attribute given to stamp replaces that attribute on every point of each stamp, with one value for all
+    or one for each point. Attributes that are not given, and the coverage, stay as the shapes were drawn.
+    """
+
+    declared = {"a_level": 0.5, "a_pair": (0.0, 0.0)}
+
+    brush = Canvas((50, 50), **declared)
+    brush.circle((0, 0), 12, a_color="#f00", a_level=0.25, a_pair=(1, 2))
+    brush.rect(-5, -5, 10, 10, a_color="#00f", a_pair=(3, 4))
+
+    once = tessellate(Canvas((100, 100), **declared).stamp(brush, [(0, 0)]))
+    colors = attribute(once, "a_color", 4)
+    levels = attribute(once, "a_level")
+    pairs = attribute(once, "a_pair", 2)
+    coverage = attribute(once, "a_canvas_coverage")
+    count = len(once[0])
+
+    assert len(set(colors)) == 2 and len(set(levels)) == 2 and len(set(pairs)) == 2 and len(set(coverage)) > 1
+
+    plain = tessellate(Canvas((100, 100), **declared).stamp(brush, [(20, 30), (60, 70)]))
+
+    assert attribute(plain, "a_color", 4) == colors * 2
+    assert attribute(plain, "a_pair", 2) == pairs * 2
+
+    each = tessellate(Canvas((100, 100), **declared).stamp(brush, [(20, 30), (60, 70)], a_pair=[(5, 6), (7, 8)]))
+
+    assert attribute(each, "a_pair", 2) == [(5, 6)] * count + [(7, 8)] * count
+    assert attribute(each, "a_color", 4) == colors * 2
+    assert attribute(each, "a_level") == levels * 2
+    assert attribute(each, "a_canvas_coverage") == coverage * 2
+
+    single = tessellate(
+        Canvas((100, 100), **declared).stamp(brush, [(20, 30), (60, 70)], a_color="#0f08", a_level=[1, 2])
+    )
+
+    assert attribute(single, "a_color", 4) == [pytest.approx((0, 136 / 255, 0, 136 / 255))] * (2 * count)
+    assert attribute(single, "a_level") == [(1,)] * count + [(2,)] * count
+    assert attribute(single, "a_pair", 2) == pairs * 2
+    assert attribute(single, "a_canvas_coverage") == coverage * 2
+
+
+def test_stamp_with_attributes_declared_in_another_order():
+    """
+    A canvas can be stamped on one that declares the same attributes in a different order, and each
+    attribute keeps its own values.
+    """
+
+    brush = Canvas((50, 50), a_level=0.5, a_pair=(0.0, 0.0)).triangles(
+        [(0, 0), (1, 0), (0, 1)], a_level=3, a_pair=(4, 5)
+    )
+    g = tessellate(Canvas((100, 100), a_pair=(0.0, 0.0), a_level=0.5).stamp(brush, [(10, 10)]))
+
+    assert attribute(g, "a_level") == [(3,)] * 3
+    assert attribute(g, "a_pair", 2) == [(4, 5)] * 3
+
+
+def stamp_target() -> Canvas:
+    """Returns a canvas with a transform and one triangle, to check that a failed stamp changes nothing."""
+
+    return plain_canvas().translate(1, 1).triangles([(0, 0), (1, 0), (0, 1)])
+
+
+@pytest.mark.parametrize(
+    "limit, calls, points, fits",
+    [
+        (4, [("triangles", ([(0, 0), (1, 0), (0, 1)],), {"indices": [0, 1, 2] * 4})], 1, 0),
+        (8, [("triangles", ([(0, 0), (1, 0), (0, 1)],), {"indices": [0, 1, 2] * 3})], 3, 2),
+        (4, [("triangles", ([(0, 0), (1, 0), (0, 1)] * 2,), {"indices": []})], 1, 0),
+        (4, [("triangles", ([(0, 0), (1, 0), (0, 1)],), {"indices": []})], 2, 1),
+        (4, [("triangles", ([(0, 0), (1, 0), (0, 1)],), {"indices": [0, 1, 2] * 5})], 1, 0),
+    ],
+    ids=["triangles_at_first_stamp", "triangles_at_a_later_stamp", "points_at_first_stamp", "points_at_a_later_stamp", "inside_the_shapes"],
+)  # fmt: skip
+def test_stamp_reaching_a_limit_draws_nothing(mocker, limit: int, calls: list, points: int, fits: int):
+    """
+    A stamp call that would take the canvas past its limit of `limit` triangles, or twice as many points,
+    raises and leaves the canvas as it was, wherever in the call the limit is reached: in the first stamp, in
+    a later one, or while the shapes to stamp are being made. Each case reaches only the limit it is named
+    for. Points that no triangle uses count. The most stamps that fit can then be made.
+    """
+
+    # The shapes are drawn before the limit is lowered, as some are over it by themselves. A stamp is held to
+    # the limit of the canvas it is made on.
+    brush = draw_calls(plain_canvas(), calls)
+    one = tessellate(brush)
+
+    mocker.patch.object(canvas_module, "MAX_TRIANGLES", limit)
+
+    c = stamp_target()
+    before = tessellate(c)
+
+    with pytest.raises(Exception, match="too many points"):
+        c.stamp(brush, [(i, i) for i in range(points)])
+
+    assert_unchanged(c, before)
+
+    g = tessellate(c.stamp(brush, [(i, i) for i in range(fits)]))
+
+    assert g[0][:3] == before[0]
+    assert len(g[0]) == 3 + fits * len(one[0])
+    assert len(g[2]) == 1 + fits * len(one[2])
+    assert tessellate(c, replay=True) == g
+
+
+@pytest.mark.parametrize("allocation", range(1, 9))
+def test_stamp_allocation_failure_draws_nothing(mocker, allocation: int):
+    """
+    A stamp call grows four buffers while the shapes are made, and three of the canvas's own when the stamps
+    don't fit in them, as these 22 stamps of three points and three triangles don't. If any of those seven
+    can't be grown, the call raises MemoryError and the canvas is as it was. There is no eighth to fail.
+    """
+
+    brush = plain_canvas().triangles([(0, 0), (1, 0), (0, 1)], indices=[0, 1, 2] * 3)
+    points = [(i, i) for i in range(22)]
+    c = stamp_target()
+    before = tessellate(c)
+
+    mocker.patch.object(canvas_module, "_fail_allocation_at", allocation)
+
+    if allocation == 8:
+        c.stamp(brush, points)
+
+        assert canvas_module._fail_allocation_at == 1
+        assert len(tessellate(c)[2]) == 67
+
+        return
+
+    with pytest.raises(MemoryError):
+        c.stamp(brush, points)
+
+    assert canvas_module._fail_allocation_at is None
+    assert_unchanged(c, before)
+
+    assert len(tessellate(c.stamp(brush, points))[2]) == 67
+
+
+def test_stamp_on_a_displayed_canvas():
+    """
+    A canvas that has been displayed can't be stamped on, and says so even when the other arguments are wrong
+    as well.
+    """
+
+    c = stamp_target()
+    build(c)
+    before = tessellate(c)
+
+    with pytest.raises(Exception, match="can no longer be changed"):
+        c.stamp(None, [(0, 0)], rotation="around")
+
+    with pytest.raises(Exception, match="can no longer be changed"):
+        c.stamp(plain_canvas().circle((0, 0), 5), [(0, 0)])
+
+    assert tessellate(c) == before
+
+
+def stamped_canvas() -> Canvas:
+    """Returns a canvas that has been stamped on."""
+
+    return plain_canvas().stamp(plain_canvas().circle((0, 0), 5), [(10, 10)])
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: None,
+        lambda: "brush",
+        lambda: [("circle", 1)],
+        lambda: plain_canvas(a_level=1.0).circle((0, 0), 5),
+        lambda: plain_canvas(a_color="#f00").circle((0, 0), 5),
+        stamped_canvas,
+    ],
+    ids=["none", "string", "list", "more_attributes", "another_default", "stamped_on"],
+)
+def test_stamp_rejects_what_it_cannot_stamp(make: Callable[[], object]):
+    """
+    Only a canvas can be stamped, and only one that declares the attributes of the canvas it is stamped on,
+    with the same defaults, and that has not been stamped on. Anything else raises and draws nothing.
+    """
+
+    c = stamp_target()
+    before = tessellate(c)
+
+    with pytest.raises(ValueError):
+        c.stamp(make(), [(5, 5)])
+
+    # It is refused for what it is, even when there is nowhere to stamp it.
+    with pytest.raises(ValueError):
+        c.stamp(make(), [])
+
+    assert_unchanged(c, before)
+
+
+def test_stamp_needs_the_same_kind_of_attribute():
+    """
+    An attribute with the same name and a different type is a different attribute, even when the two have
+    the same default, as a number and True do.
+    """
+
+    c = plain_canvas(a_level=1.0)
+
+    with pytest.raises(ValueError):
+        c.stamp(plain_canvas(a_level=True).circle((0, 0), 5), [(5, 5)])
+
+    with pytest.raises(ValueError):
+        c.stamp(plain_canvas(a_level=(1.0, 1.0)).circle((0, 0), 5), [(5, 5)])
+
+    assert_unchanged(c, tessellate(plain_canvas(a_level=1.0)))
+
+
+@pytest.mark.parametrize(
+    "points, kwargs, exception",
+    [
+        ([(5, 5), (9, 9)], {"rotation": [10]}, ValueError),
+        ([(5, 5), (9, 9)], {"rotation": [10, 20, 30]}, ValueError),
+        ([(5, 5)], {"rotation": []}, ValueError),
+        ([(5, 5)], {"rotation": "10"}, TypeError),
+        ([(5, 5)], {"rotation": math.inf}, ValueError),
+        ([(5, 5), (9, 9)], {"rotation": [10, math.nan]}, ValueError),
+        ([(5, 5), (9, 9)], {"a_color": ["#fff"]}, ValueError),
+        ([(5, 5)], {"a_missing": 1.0}, ValueError),
+        ([(5, 5)], {"a_tex_coord": (0, 0)}, ValueError),
+        ([(5, 5)], {"tex_coords": "shape"}, TypeError),
+        ([(5, math.inf)], {}, ValueError),
+        ([(2e9, 5)], {}, ValueError),
+        ([(5,)], {}, ValueError),
+        ([5], {}, ValueError),
+        (5, {}, TypeError),
+    ],
+    ids=[
+        "one_rotation_in_a_list", "too_many_rotations", "no_rotations", "rotation_string", "infinite_rotation",
+        "nan_rotation", "too_few_colors", "undeclared", "reserved", "not_an_argument", "infinite_point",
+        "huge_point", "short_point", "number_for_a_point", "number_for_points",
+    ],
+)  # fmt: skip
+def test_invalid_stamp_calls_change_nothing(points: object, kwargs: dict, exception: type[Exception]):
+    """
+    A stamp call with an argument that can't be used raises, draws nothing, and is not recorded. A sequence
+    of rotations must have one for each point, even when it holds a single rotation.
+    """
+
+    c = stamp_target()
+    before = tessellate(c)
+
+    with pytest.raises(exception):
+        c.stamp(plain_canvas().circle((0, 0), 5), points, **kwargs)
+
+    assert_unchanged(c, before)
+
+
+@pytest.mark.parametrize("scale", [(2,), (2, 0.5)], ids=["even", "uneven"])
+@pytest.mark.parametrize(
+    "points", [[(6e8, 0)], [(6e8, 0), (1, 1)], [(1, 1), (6e8, 0)], [(1, -9e8)]], ids=["only", "first", "later", "down"]
+)
+def test_stamp_past_the_transform_limit(points: list, scale: tuple):
+    """
+    A stamp at a point the canvas's transform moves past 1e9 is refused as moving the origin there would be,
+    whichever stamp of the call it is, and nothing is drawn.
+    """
+
+    scale = (2, 2) if points[0][1] < 0 and len(scale) == 1 else scale
+    scale = (0.5, 2) if points[0][1] < 0 and scale == (2, 0.5) else scale
+
+    c = stamp_target().scale(*scale)
+    before = tessellate(c)
+
+    with pytest.raises(ValueError, match="transform"):
+        c.stamp(plain_canvas().circle((0, 0), 5), points)
+
+    assert_unchanged(c, before)
+
+    with pytest.raises(ValueError, match="transform"):
+        c.translate(*points[-1] if points[-1][0] != 1 else points[0])
+
+
+def with_operations(operations: list) -> Canvas:
+    """Returns a canvas as loaded from a save in which its recorded operations were `operations`."""
+
+    state = plain_canvas().__getstate__()
+    state["_ops"] = operations
+
+    rv = Canvas.__new__(Canvas)
+    rv.__setstate__(state)
+
+    return loads(dumps(rv))
+
+
+CIRCLE_OPS = tuple(plain_canvas().circle((0, 0), 5).__getstate__()["_ops"])
+DOUBLES = array.array
+
+
+@pytest.mark.parametrize(
+    "operation, exception",
+    [
+        (("stamp", 1, CIRCLE_OPS, DOUBLES("d", [5, 5]), DOUBLES("d", [0])), ValueError),
+        (("stamp", 1, CIRCLE_OPS, DOUBLES("d", [5, 5]), DOUBLES("d", [0]), (), None), ValueError),
+        (("stamp", 1, list(CIRCLE_OPS), DOUBLES("d", [5, 5]), DOUBLES("d", [0]), ()), TypeError),
+        (("stamp", 1, CIRCLE_OPS, [5, 5], DOUBLES("d", [0]), ()), TypeError),
+        (("stamp", 1, CIRCLE_OPS, DOUBLES("d", [5, 5, 9]), DOUBLES("d", [0]), ()), ValueError),
+        (("stamp", 1, CIRCLE_OPS, DOUBLES("d", [5, math.inf]), DOUBLES("d", [0]), ()), ValueError),
+        (("stamp", 1, CIRCLE_OPS, DOUBLES("d", [5, 5, 9, 9, 3, 3]), DOUBLES("d", [0, 10]), ()), ValueError),
+        (("stamp", 1, CIRCLE_OPS, DOUBLES("d", [5, 5]), DOUBLES("d", []), ()), ValueError),
+        (("stamp", 1, CIRCLE_OPS, DOUBLES("d", [5, 5]), DOUBLES("d", [math.nan]), ()), ValueError),
+        (("stamp", 1, CIRCLE_OPS, DOUBLES("d", [5, 5]), [0], ()), TypeError),
+        (("stamp", 1, CIRCLE_OPS, DOUBLES("d", [5, 5]), DOUBLES("d", [0]), []), TypeError),
+        (("stamp", 1, CIRCLE_OPS, DOUBLES("d", [5, 5]), DOUBLES("d", [0]), (("a_missing", False, DOUBLES("d", [1])),)), ValueError),
+        (("stamp", 1, CIRCLE_OPS, DOUBLES("d", [5, 5, 9, 9]), DOUBLES("d", [0]), (("a_color", True, DOUBLES("d", [1, 1, 1, 1])),)), ValueError),
+        (("stamp", 1, (("stamp", 1, CIRCLE_OPS, DOUBLES("d", [5, 5]), DOUBLES("d", [0]), ()),), DOUBLES("d", [5, 5]), DOUBLES("d", [0]), ()), ValueError),
+        (("stamp", 1, (("circle", 1),), DOUBLES("d", [5, 5]), DOUBLES("d", [0]), ()), ValueError),
+        (("stamp", 1, ("circle",), DOUBLES("d", [5, 5]), DOUBLES("d", [0]), ()), ValueError),
+        (("stamp", 1, (("pop", 1),), DOUBLES("d", [5, 5]), DOUBLES("d", [0]), ()), ValueError),
+        (("stamp", 2, CIRCLE_OPS, DOUBLES("d", [5, 5]), DOUBLES("d", [0]), ()), ValueError),
+    ],
+    ids=[
+        "too_short", "too_long", "operations_in_a_list", "points_in_a_list", "odd_points", "infinite_point",
+        "two_rotations_for_three", "no_rotations", "nan_rotation", "rotations_in_a_list", "attributes_in_a_list",
+        "undeclared", "too_few_values", "stamp_in_a_stamp", "unknown_operation", "operation_not_a_tuple",
+        "pop_without_push", "newer_version",
+    ],
+)  # fmt: skip
+def test_damaged_stamp_operations_are_rejected(operation: tuple, exception: type[Exception]):
+    """
+    A recorded stamp that the stamp method could not have made, as from a damaged save, is rejected when the
+    canvas is built or drawn to, like every other operation. That includes a stamp inside a stamp, and shapes
+    that undo a push made by the canvas they are stamped on, which they can't reach.
+    """
+
+    loaded = with_operations([("push", 1), operation])
+
+    with pytest.raises(exception):
+        tessellate(loaded, replay=True)
+
+    with pytest.raises(exception):
+        build(loaded)
+
+
+def test_stamp_with_no_points_does_not_look_at_its_shapes():
+    """
+    The operations inside a stamp are only looked at when they are drawn, so a stamp at no points draws
+    nothing whatever they are, and the same operations with a point are rejected.
+    """
+
+    nowhere = ("stamp", 1, (("circle", 1),), array.array("d"), array.array("d", [0]), ())
+    somewhere = ("stamp", 1, (("circle", 1),), array.array("d", [5, 5]), array.array("d", [0]), ())
+
+    assert tessellate(with_operations([nowhere]), replay=True)[:3] == ([], [], [])
+
+    with pytest.raises(ValueError):
+        tessellate(with_operations([somewhere]), replay=True)
+
+
+def test_stamp_is_what_the_canvas_drew_when_stamped():
+    """
+    A stamp is what the stamped canvas drew when stamp was called. Drawing on that canvas afterwards, which
+    stamping still allows, or displaying it, changes nothing that was stamped, and a canvas that has been
+    displayed can be stamped. A canvas can be stamped on itself.
+    """
+
+    brush = plain_canvas().circle((0, 0), 5)
+    one = len(tessellate(brush)[0])
+
+    c = plain_canvas().stamp(brush, [(10, 10), (30, 30)])
+    before = tessellate(c)
+
+    assert len(before[0]) == 2 * one
+
+    more = len(tessellate(brush.rect(0, 0, 50, 50))[0])
+
+    assert more > one
+    assert_unchanged(c, before)
+
+    build(brush)
+
+    assert_unchanged(c, before)
+    assert len(tessellate(plain_canvas().stamp(brush, [(10, 10)]))[0]) == more
+
+    itself = plain_canvas().circle((20, 20), 5)
+    g = tessellate(itself.stamp(itself, [(40, 0), (0, 40)]))
+
+    assert len(g[0]) == 3 * one
+    assert bounds(g)[0::2] == pytest.approx((15, 65), abs=1e-3)
+    assert tessellate(itself, replay=True) == g
+
+
+def test_stamp_keeps_transforms_to_itself():
+    """
+    The transform calls that were made on a stamped canvas, and what it pushed, stay in the stamp: the next
+    call on the canvas that was stamped on draws where it would have, a later pop returns to what that canvas
+    pushed, and a stamp can be made when that canvas has pushed as often as it may.
+    """
+
+    brush = plain_canvas().translate(50, 50).push().scale(3).circle((0, 0), 2).push()
+
+    c = plain_canvas().translate(5, 5).push().translate(10, 10)
+    c.stamp(brush, [(0, 0)]).triangles([(0, 0), (1, 0), (0, 1)])
+
+    assert tessellate(c)[0][-3:] == [(15, 15), (16, 15), (15, 16)]
+    assert bounds(tessellate(c))[2] == pytest.approx(71, abs=1e-3)
+
+    c.pop().triangles([(0, 0), (1, 0), (0, 1)])
+
+    assert tessellate(c)[0][-3:] == [(5, 5), (6, 5), (5, 6)]
+
+    with pytest.raises(ValueError):
+        c.pop()
+
+    deep = plain_canvas()
+
+    for _ in range(64):
+        deep.push()
+
+    assert len(tessellate(deep.stamp(brush, [(0, 0)]))[2]) == len(
+        tessellate(plain_canvas().scale(3).circle((0, 0), 2))[2]
+    )
+
+    for _ in range(64):
+        deep.pop()
+
+
+@pytest.mark.parametrize(
+    "transforms", [CONFORMAL_TRANSFORMS[1], UNEVEN_TRANSFORMS[1]], ids=["turned_and_scaled", "turned_and_stretched"]
+)
+def test_stamp_is_replayed_the_same(transforms: list):
+    """
+    A stamped canvas has the same number of points and the same triangles at every scale of the window, and
+    one that is copied, or saved and loaded, draws what the original does.
+    """
+
+    brush = draw_calls(Canvas((50, 50)))
+    c = apply_transforms(Canvas((100, 100)), transforms).stamp(
+        brush, STAMP_POINTS, STAMP_TURNS, a_color=["#f00", "#0f0", "#00f", "#fff"]
+    )
+    g = tessellate(c)
+
+    assert tessellate(c, replay=True) == g
+    assert tessellate(c.copy()) == g
+    assert tessellate(loads(dumps(c)), replay=True) == g
+
+    for scale in (0.5, 3.0):
+        scaled = tessellate(c, replay=True, scale=scale)
+
+        assert scaled[2] == g[2]
+        assert len(scaled[0]) == len(g[0])
+        assert scaled[0] != g[0]
+
+
+def test_stamp_of_nothing():
+    """
+    Stamping a canvas nothing was drawn on, or stamping at no points, draws nothing, and the next call draws
+    as usual. Points that no triangle uses are stamped like any others.
+    """
+
+    c = plain_canvas().stamp(plain_canvas(), [(10, 10), (20, 20)]).stamp(plain_canvas().circle((0, 0), 5), [])
+
+    assert tessellate(c)[:3] == ([], [], [])
+    assert tessellate(c.triangles([(0, 0), (1, 0), (0, 1)]))[0] == [(0, 0), (1, 0), (0, 1)]
+    assert tessellate(c, replay=True) == tessellate(c)
+
+    unused = plain_canvas().triangles([(0, 0), (1, 0), (0, 1)], indices=[])
+    g = tessellate(plain_canvas().stamp(unused, [(10, 10), (20, 20)]))
+
+    assert g[0] == [(10, 10), (11, 10), (10, 11), (20, 20), (21, 20), (20, 21)]
+    assert g[2] == []
