@@ -40,7 +40,8 @@ The new :class:`Canvas` displayable draws lines, rectangles, circles, ellipses, 
 filled or outlined, with antialiased edges. What is drawn on a canvas becomes a single mesh that the model-based
 renderer draws in one operation, with colors that can vary from point to point, a texture, or custom shaders that
 are given attributes the canvas declares. What has been drawn on one canvas can be stamped on another at many points,
-which makes drawing thousands of copies of a shape fast. See :ref:`canvas`.
+which makes drawing thousands of copies of a shape fast. Text and other displayables can be added to a canvas at
+points given in the coordinates its shapes are drawn in, to label a chart or diagram. See :ref:`canvas`.
 
 Transform Inheritance
 ---------------------

@@ -20,10 +20,12 @@
 # WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 """
-Tests of the Canvas displayable's declaration, drawing calls, limits, freezing, and pickling.
+Tests of the Canvas displayable's declaration, drawing calls, limits, freezing, pickling, and added displayables.
 
 These check the points and triangles a Canvas produces, through renpy.gl2.canvas.tessellate and build,
-which need no GL context. Drawing the mesh with shaders is covered by the runtime testcases in testcases/game/tests/test_gl2_canvas.rpy.
+which need no GL context, and where added displayables are placed, through renpy.gl2.canvas.placed and
+placed_placement. Drawing the mesh with shaders, and drawing added displayables over and under it, is covered
+by the runtime testcases in testcases/game/tests/test_gl2_canvas.rpy.
 """
 
 from __future__ import annotations
@@ -38,7 +40,8 @@ import renpy
 import renpy.gl2.canvas as canvas_module
 from renpy.compat.pickle import dumps, loads
 from renpy.display.image import DynamicImage
-from renpy.gl2.canvas import Canvas, build, tessellate
+from renpy.display.imagelike import Solid
+from renpy.gl2.canvas import Canvas, build, placed, placed_placement, tessellate
 
 Geometry = tuple[list[tuple[float, float]], list[tuple[float, ...]], list[tuple[int, int, int]], dict[str, int]]
 
@@ -3151,3 +3154,403 @@ def test_stamp_of_nothing():
 
     assert g[0] == [(10, 10), (11, 10), (10, 11), (20, 20), (21, 20), (20, 21)]
     assert g[2] == []
+
+
+################################################################################
+# Added displayables
+################################################################################
+
+
+def block(**properties: object) -> Solid:
+    """
+    Returns a displayable to add to a canvas, with the position properties given.
+    """
+
+    return Solid("#fff", **properties)
+
+
+@pytest.fixture
+def default_style(mocker) -> None:
+    """
+    Defines the default style, which a displayable's position properties are read through, and which is
+    normally created by renpy/common/00style.rpy, a file the pytest engine doesn't run.
+    """
+
+    mocker.patch.dict(renpy.style.styles, {("default",): renpy.style.Style(None, {})})
+
+
+class Label(Solid):
+    """
+    Stands in for Text, which can only be created in a running game, where it needs an execution context,
+    the preferences, and the loaded translations. It keeps what it was created from.
+    """
+
+    def __init__(self, text: str, **properties: object) -> None:
+        super().__init__("#fff", **{k: v for k, v in properties.items() if k != "size"})
+
+        self.text = text
+        self.properties = properties
+
+
+@pytest.fixture
+def label_text(mocker) -> None:
+    """
+    Makes the text method of a canvas create a Label where it would create a Text. That real text is drawn
+    is checked by the runtime testcases.
+    """
+
+    mocker.patch.object(renpy.text.text, "Text", Label)
+
+
+def test_add_places_the_point_with_the_current_transform():
+    """
+    The point a displayable is added at is moved by the transform that is current when it is added, as the
+    points of a shape are, and transforms made afterwards do not move it. The rotation is clockwise, so
+    (10, 0) turned by 90 degrees is (0, 10), which is then doubled and translated.
+    """
+
+    c = Canvas((100, 100)).translate(10, 20).scale(2)
+    c.add(block(), (5, 5))
+    c.push().rotate(90).add(block(), (10, 0)).pop()
+    c.add(block(), (0, 1))
+    c.translate(50, 50)
+
+    assert [entry[1] for entry in placed(c)] == [
+        pytest.approx((20, 30)),
+        pytest.approx((10, 40)),
+        pytest.approx((10, 22)),
+    ]
+
+
+@pytest.mark.parametrize(
+    "properties, pos, anchor, expected",
+    [
+        ({}, (50, 50), (0.5, 0.5), (40, 45)),
+        ({"xanchor": 1.0, "yanchor": 1.0}, (50, 50), None, (30, 40)),
+        ({"xpos": 0.5, "ypos": 10}, None, (0, 1.0), (50, 0)),
+        ({"xalign": 0.5, "yalign": 1.0}, None, None, (40, 90)),
+        ({"xalign": 0.5, "yalign": 1.0}, (50, 50), None, (40, 40)),
+        ({"xalign": 0.5, "yalign": 1.0}, (50, 50), (0, 0), (50, 50)),
+        ({}, (50, 50), (5, 2), (45, 48)),
+        ({}, (50, 50), (renpy.display.position.position(-4, 1.0), 0.5), (34, 45)),
+        ({"xoffset": 3, "yoffset": -4}, (50, 50), (0.5, 0.5), (43, 41)),
+        ({"xoffset": 3, "yoffset": -4}, None, None, (3, -4)),
+        ({}, (0.5, 0.25), None, (0.5, 0.25)),
+    ],
+    ids=[
+        "pos-and-anchor",
+        "pos-with-own-anchor",
+        "anchor-with-own-pos",
+        "own-alignment",
+        "pos-replaces-own-pos-only",
+        "both-replace-alignment",
+        "anchor-in-pixels",
+        "anchor-pixels-and-fraction",
+        "offset-applies-to-given-pos",
+        "offset-applies-to-own-pos",
+        "pos-is-pixels-even-when-a-float",
+    ],
+)
+def test_add_lays_out_with_what_is_given_and_the_displayables_own(
+    default_style: None, properties: dict, pos: tuple | None, anchor: tuple | None, expected: tuple
+):
+    """
+    A displayable 20 by 10 added to a canvas 100 by 100 is laid out as Ren'Py lays out any displayable in
+    an area that size, with a `pos` that is given replacing its position, and an `anchor` that is given
+    replacing its anchor. What is not given comes from the displayable's own properties, and its offsets
+    always apply. A given `pos` is a point on the canvas, never a fraction of its size.
+    """
+
+    d = block(**properties)
+    c = Canvas((100, 100)).add(d, pos, anchor)
+
+    [(displayable, recorded_pos, recorded_anchor, _rotate, _below)] = placed(c)
+    placement = placed_placement(d.get_placement(), recorded_pos, recorded_anchor)
+
+    assert displayable is d
+    assert renpy.display.displayable.place(100, 100, 20, 10, placement) == pytest.approx(expected)
+
+
+def test_text_adds_a_text_displayable(default_style: None, label_text: None):
+    """
+    The text method adds the displayable it makes from the string and the properties, placed, turned, and ordered by
+    the other arguments as add does. Position properties reach that displayable, so they place it when no `pos`
+    or `anchor` is given.
+    """
+
+    c = Canvas((100, 100)).translate(10, 10)
+    c.text("Sales", (5, 5), anchor=(0.5, 0.0), rotate=30, below=True, size=18)
+    c.text("Title", xalign=0.5)
+
+    (first, pos, anchor, rotate, below), (second, own_pos, own_anchor, own_rotate, own_below) = placed(c)
+
+    assert isinstance(first, Label) and first.text == "Sales" and first.properties == {"size": 18}
+    assert (pos, anchor, rotate, below) == (pytest.approx((15, 15)), (0.5, 0.0), 30.0, True)
+
+    assert isinstance(second, Label) and second.text == "Title"
+    assert (own_pos, own_anchor, own_rotate, own_below) == (None, None, 0.0, False)
+    assert second.get_placement()[0] == second.get_placement()[2] == 0.5
+
+
+def test_added_displayables_keep_their_order():
+    """
+    Displayables are kept in the order they were added, whether they go over or under the shapes, and all
+    of them are reported to Ren'Py as children of the canvas, along with its textures.
+    """
+
+    first, second, third = block(), block(), block()
+    c = Canvas((100, 100)).texture("#fff").add(first, (1, 1)).add(second, (2, 2), below=True).add(third)
+
+    assert [(entry[0], entry[4]) for entry in placed(c)] == [(first, False), (second, True), (third, False)]
+    assert c.visit()[1:] == [first, second, third]
+    assert c.visit()[0] is c.textures[0].displayable
+
+
+def test_adding_draws_no_shapes(label_text: None):
+    """Adding a displayable leaves the mesh of the canvas, and the current transform, as they were."""
+
+    c = zigzag(Canvas((100, 100)).translate(10, 10))
+    before = tessellate(c)
+
+    c.add(block(), (5, 5)).text("Label", (5, 5))
+
+    assert tessellate(c) == before
+    assert tessellate(c.triangles([(0, 0), (1, 0), (0, 1)]))[0][-3:] == [(10, 10), (11, 10), (10, 11)]
+
+
+def test_add_on_a_displayed_canvas():
+    """
+    A canvas that has been displayed can't be added to, and says so whatever the other arguments are. A
+    copy of it has the displayables that were added, and can be added to without changing the original.
+    """
+
+    d = block()
+    c = Canvas((100, 100)).add(d, (5, 5))
+    build(c)
+
+    with pytest.raises(Exception, match="can no longer be changed"):
+        c.add(None, "nowhere")
+
+    with pytest.raises(Exception, match="can no longer be changed"):
+        c.text(None, "nowhere", size="large")
+
+    copied = c.copy().add(block(), (6, 6))
+
+    assert [entry[0] for entry in placed(c)] == [d]
+    assert [entry[1] for entry in placed(copied)] == [(5, 5), (6, 6)]
+    assert placed(copied)[0][0] is d
+
+
+def test_added_displayables_survive_pickling(default_style: None):
+    """A pickled canvas comes back with the displayables that were added, placed as they were."""
+
+    c = Canvas((100, 100)).translate(10, 10)
+    c.add(block(xoffset=7), (5, 5), anchor=(0.5, 2), rotate=45, below=True).add(block())
+
+    (solid, pos, anchor, rotate, below), (other, *rest) = placed(loads(dumps(c)))
+
+    assert isinstance(solid, Solid) and solid.get_placement()[4] == 7
+    assert (pos, anchor, rotate, below) == ((15, 15), (0.5, 2), 45.0, True)
+    assert isinstance(anchor[0], float) and isinstance(anchor[1], int)
+    assert isinstance(other, Solid) and rest == [None, None, 0.0, False]
+
+
+def test_added_displayables_follow_the_store():
+    """
+    When an added displayable depends on the store, the canvas is copied for the current store with that
+    displayable replaced and placed as before. A canvas whose displayables don't is returned as it is.
+    """
+
+    c = Canvas((100, 100)).add(block(), (1, 1)).add(DynamicImage("[image]"), (5, 5), anchor=(0.5, 0.5), rotate=90)
+    build(c)
+
+    copied = c._in_current_store()
+
+    assert copied is not c
+    assert placed(copied)[0] == placed(c)[0]
+    assert placed(copied)[1][0] is not placed(c)[1][0]
+    assert placed(copied)[1][1:] == placed(c)[1][1:] == ((5, 5), (0.5, 0.5), 90.0, False)
+
+    static = Canvas((100, 100)).add(block(), (1, 1))
+
+    assert static._in_current_store() is static
+
+
+class Stateful(Solid):
+    """
+    A displayable that asks to be duplicated where it is used, as displayables that keep state while they
+    are shown do, and that records the style prefix it is given and can take the focus.
+    """
+
+    _duplicatable = True
+    focusable = True
+    prefix: str | None = None
+
+    def _duplicate(self, args: object) -> Stateful:
+        return self._copy(args)
+
+    def set_style_prefix(self, prefix: str, root: bool) -> None:
+        self.prefix = prefix
+
+
+def test_displaying_duplicates_added_displayables_that_keep_state():
+    """
+    A displayable that asks to be duplicated is copied when the canvas it was added to is displayed, so
+    that two canvases it is added to, and the caller, each have their own, placed as the original was.
+    One that does not ask is kept as it is.
+    """
+
+    d = Stateful("#fff")
+    plain = block()
+
+    canvases = [Canvas((100, 100)).add(d, (1, 1), anchor=(0.5, 0.5)).add(plain) for _ in range(2)]
+
+    for c in canvases:
+        build(c)
+
+    (first, *first_placement), (first_plain, *_rest) = placed(canvases[0])
+    second = placed(canvases[1])[0][0]
+
+    assert isinstance(first, Stateful) and isinstance(second, Stateful)
+    assert first is not d and second is not d and first is not second
+    assert first_placement == [(1, 1), (0.5, 0.5), 0.0, False]
+    assert first_plain is plain
+
+
+def test_added_image_is_looked_up_when_displayed(mocker):
+    """
+    An image added by name is looked up when the canvas is displayed, not when it is added, so a canvas
+    can be made before the image is defined, as one made in an init block is.
+    """
+
+    c = Canvas((100, 100)).add("canvas test logo", (1, 1))
+
+    logo = block()
+    mocker.patch.dict(renpy.display.image.images, {("canvas", "test", "logo"): logo})
+
+    build(c)
+
+    assert placed(c)[0][0].target is logo
+
+
+def test_textures_are_predicted_without_outside_shaders(mocker):
+    """
+    A texture of a canvas is drawn without the shaders of what the canvas is in, and an added displayable
+    with them. When both are present, prediction queues the texture with no shaders, and gives the outside
+    shaders to the added displayable.
+    """
+
+    mocker.patch.object(renpy.display.predict, "predicted", set())
+    mocker.patch.object(renpy.display.predict, "predicted_displayables", [])
+    mocker.patch.object(renpy.display.predict, "pending", [])
+
+    added = block()
+    c = Canvas((100, 100)).texture("#fff").add(added, (1, 1))
+    texture = c.textures[0].displayable
+
+    seen = {}
+    mocker.patch.object(type(texture), "predict_shaders", lambda self, shaders: seen.setdefault(self, shaders))
+
+    renpy.display.predict.pending.append((c, ("example.outside",)))
+
+    for _ in renpy.display.predict.predict_pending():
+        pass
+
+    assert seen == {texture: (), added: ("example.outside",)}
+
+
+def test_added_displayables_get_the_style_prefix_but_not_the_focus(default_style: None):
+    """
+    Added displayables are given the style prefix of the canvas, as its textures are, so that they change
+    with it. They get no events, so they are not found when Ren'Py looks for what can be focused, while a
+    focusable displayable used as a texture still is.
+    """
+
+    c = Canvas((100, 100)).texture(Stateful("#fff")).add(Stateful("#fff"), (1, 1))
+    texture, added = c.textures[0].displayable, placed(c)[0][0]
+
+    c.set_style_prefix("hover_", True)
+
+    assert (texture.prefix, added.prefix) == ("hover_", "hover_")
+
+    found = []
+    c.find_focusable(lambda d, name: found.append(d), "name")
+
+    assert found == [texture]
+
+
+INVALID_ADDS = [
+    ((None,), {}, Exception),
+    ((True,), {}, ValueError),
+    ((block(), (1,)), {}, ValueError),
+    ((block(), 5), {}, ValueError),
+    ((block(), ("a", 1)), {}, TypeError),
+    ((block(), (float("nan"), 0)), {}, ValueError),
+    ((block(), (2e9, 0)), {}, ValueError),
+    ((block(), (600, 0)), {}, ValueError),
+    ((block(),), {"anchor": (1,)}, ValueError),
+    ((block(),), {"anchor": 0.5}, ValueError),
+    ((block(),), {"anchor": (True, 0)}, TypeError),
+    ((block(),), {"anchor": ("a", 0)}, TypeError),
+    ((block(),), {"anchor": (float("inf"), 0)}, ValueError),
+    ((block(),), {"anchor": (renpy.display.position.position(float("nan"), 0.5), 0)}, ValueError),
+    ((block(),), {"anchor": (0.5, renpy.text.text.BASELINE)}, ValueError),
+    ((block(),), {"rotate": "x"}, TypeError),
+    ((block(),), {"rotate": float("inf")}, ValueError),
+    ((block(),), {"below": 1}, TypeError),
+]
+
+
+@pytest.mark.parametrize(
+    "args, kwargs, exception",
+    INVALID_ADDS,
+    ids=[
+        "no-displayable",
+        "bool-for-displayable",
+        "pos-too-short",
+        "pos-not-a-pair",
+        "pos-not-numbers",
+        "pos-not-finite",
+        "pos-too-large",
+        "pos-too-large-once-transformed",
+        "anchor-too-short",
+        "anchor-not-a-pair",
+        "anchor-bool",
+        "anchor-not-numbers",
+        "anchor-not-finite",
+        "anchor-position-not-finite",
+        "anchor-baseline",
+        "rotate-not-a-number",
+        "rotate-not-finite",
+        "below-not-a-bool",
+    ],
+)
+def test_invalid_adds_change_nothing(args: tuple, kwargs: dict, exception: type[Exception]):
+    """
+    An add with an argument that can't be used raises, and adds nothing, so that the canvas has only what
+    was added before, and can still be added to. The canvas is scaled so that 600 is past the limit of 1e9.
+    """
+
+    first = block()
+    c = Canvas((100, 100)).add(first, (1, 1)).scale(2e6)
+
+    with pytest.raises(exception):
+        c.add(*args, **kwargs)
+
+    assert placed(c) == [(first, (1, 1), None, 0.0, False)]
+    assert len(placed(c.add(block(), (0, 0)))) == 2
+
+
+def test_stamp_ignores_added_displayables(label_text: None):
+    """
+    Stamping a canvas draws its shapes, and not the displayables added to it: the canvas stamped on has
+    none, and gets the geometry it would from a brush that nothing was added to.
+    """
+
+    brush = draw_calls(Canvas((50, 50)))
+    labelled = draw_calls(Canvas((50, 50))).add(block(), (5, 5)).text("Label", (0, 0), below=True)
+
+    c = Canvas((100, 100)).stamp(labelled, [(20, 20), (60, 60)])
+
+    assert placed(c) == []
+    assert tessellate(c) == tessellate(Canvas((100, 100)).stamp(brush, [(20, 20), (60, 60)]))

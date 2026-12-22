@@ -2599,6 +2599,20 @@ cdef class Tessellator:
 
         return 0
 
+    cdef object transform_point(self, double x, double y):
+        """
+        Returns the point (`x`, `y`) as the current transform places it on the canvas, raising ValueError if
+        that is not a place something can be put.
+        """
+
+        cdef double tx = self.m[0] * x + self.m[1] * y + self.m[2]
+        cdef double ty = self.m[3] * x + self.m[4] * y + self.m[5]
+
+        if not (isfinite(tx) and isfinite(ty) and fabs(tx) <= LIMIT and fabs(ty) <= LIMIT):
+            raise ValueError("The position is too far from the canvas.")
+
+        return tx, ty
+
     cdef int set_matrix(self, double a, double b, double c, double d, double e, double f) except -1:
         """
         Makes the current transform the one with the given entries, after checking that they are usable.
@@ -2814,6 +2828,37 @@ def convert_point(value, what):
         raise ValueError("{} must be an (x, y) pair, not {!r}.".format(what, value))
 
     return convert_number(x, what), convert_number(y, what)
+
+
+def convert_anchor(value):
+    """
+    Returns the anchor `value` as an (xanchor, yanchor) tuple, each an int, a float, an absolute, or a
+    position as it was given, since which it is decides whether it is a number of pixels or a fraction of
+    a size.
+    """
+
+    try:
+        xanchor, yanchor = value
+    except (TypeError, ValueError):
+        raise ValueError("anchor must be an (xanchor, yanchor) pair, not {!r}.".format(value))
+
+    for i in (xanchor, yanchor):
+        if isinstance(i, renpy.display.position.position):
+            check_number(convert_number(i.absolute, "anchor"), "anchor")
+            check_number(convert_number(i.relative, "anchor"), "anchor")
+            continue
+
+        if isinstance(i, bool) or not isinstance(i, (int, float)):
+            raise TypeError("anchor must be made of numbers, not {!r}.".format(i))
+
+        check_number(convert_number(i, "anchor"), "anchor")
+
+    # Text works out where its baseline is only when the anchor is its own, so given here it would be taken
+    # as a number of pixels.
+    if type(yanchor) is int and yanchor == renpy.text.text.BASELINE:
+        raise ValueError("anchor can't be renpy.BASELINE. Give the text the yanchor property instead.")
+
+    return xanchor, yanchor
 
 
 def convert_points(points, explicit):
@@ -3051,6 +3096,47 @@ def tessellate(canvas, replay=False, scale=1.0):
     return tess.lists() + (offsets,)
 
 
+def placed(canvas):
+    """
+    :undocumented:
+
+    Returns a list with a (displayable, pos, anchor, rotate, below) tuple for each displayable that has
+    been added to `canvas`, in the order they were added. `pos` is None or the (x, y) point on the canvas
+    the displayable was added at, after the transform that was current. `anchor` is None or the anchor
+    that was given. This is for tests.
+    """
+
+    return list(canvas._placed)
+
+
+def placed_placement(placement, pos, anchor):
+    """
+    :undocumented:
+
+    Returns the placement a displayable added to a canvas is laid out with.
+
+    `placement`
+        What the get_placement method of the displayable returned.
+
+    `pos`
+        None, or the (x, y) point on the canvas that replaces the position of the displayable.
+
+    `anchor`
+        None, or the (xanchor, yanchor) that replaces the anchor of the displayable.
+    """
+
+    xpos, ypos, xanchor, yanchor, xoffset, yoffset, subpixel = placement
+
+    if pos is not None:
+        xpos = renpy.display.core.absolute(pos[0])
+        ypos = renpy.display.core.absolute(pos[1])
+
+    if anchor is not None:
+        xanchor, yanchor = anchor
+
+    return xpos, ypos, xanchor, yanchor, xoffset, yoffset, subpixel
+
+
 def build(canvas, scale=1.0):
     """
     :undocumented:
@@ -3143,6 +3229,11 @@ class Canvas(renpy.display.displayable.Displayable):
     # The scale _mesh was built for, or None if it has not been built.
     _mesh_scale = None
 
+    # A tuple with a (displayable, pos, anchor, rotate, below) tuple for each displayable added to the
+    # canvas, as renpy.gl2.canvas.placed describes. The tuple is replaced when one is added, and never
+    # changed, so that a save being pickled on another thread, and a copy, see all of an entry or none of it.
+    _placed = ()
+
     # Every canvas also has these fields, which have no class-level default as they are changed in place:
     #
     # _ops
@@ -3186,6 +3277,7 @@ class Canvas(renpy.display.displayable.Displayable):
         self._attributes = tuple(attributes.values())
 
         self._ops = []
+        self._placed = ()
         self._frozen = False
         self._tess = None
         self._mesh = None
@@ -3661,6 +3753,85 @@ class Canvas(renpy.display.displayable.Displayable):
 
         return self._record(("stamp", 1, ops, points, rotations, self._convert_attrs(attrs)))
 
+    def add(self, displayable, pos=None, anchor=None, rotate=0.0, below=False):
+        """
+        :doc: canvas method
+
+        Adds a displayable to the canvas, drawn over or under everything the drawing methods draw. This
+        is how text and images are put on a canvas, such as the labels of a graph.
+
+        `displayable`
+            The displayable to add. It is not interactive, and is offered the size of the canvas.
+            Shaders and uniforms given to the canvas are not used to draw it, but those of a Transform
+            the canvas is in are.
+
+        `pos`
+            If not None, the (x, y) point to place the displayable at. As with the drawing methods, the
+            current transform applies to the point. It does not apply to the displayable, which is not
+            scaled or rotated by it, and transforms made later do not move it. This replaces the
+            :propref:`xpos` and :propref:`ypos` of the displayable.
+
+            If None, the displayable is placed inside the canvas using its own position, as it would be
+            in a fixed the size of the canvas. The current transform has no effect on that.
+
+        `anchor`
+            If not None, an (xanchor, yanchor) tuple giving the point of the displayable that is placed
+            at its position, replacing its :propref:`xanchor` and :propref:`yanchor`. As usual, a float
+            is a fraction of the size of the displayable, and an integer is a number of pixels. If None,
+            the anchor of the displayable is used. To place text by its baseline, give the text a
+            :propref:`yanchor` of renpy.BASELINE, and leave this as None.
+
+        `rotate`
+            The number of degrees the displayable is rotated clockwise, around its anchor.
+
+        `below`
+            If true, the displayable is drawn under what the drawing methods draw. If false, the
+            default, it is drawn over it. In both cases, a displayable is drawn over those added before
+            it.
+
+        The :propref:`xoffset`, :propref:`yoffset`, and :propref:`subpixel` properties of the displayable
+        always apply. Displayables that have been added to a canvas are not drawn when :meth:`stamp` is
+        given that canvas.
+        """
+
+        cdef Tessellator tess
+
+        self._check_mutable()
+
+        displayable = renpy.easy.displayable(displayable)
+
+        if not isinstance(displayable, renpy.display.displayable.Displayable):
+            raise ValueError("add must be given a displayable, not {!r}.".format(displayable))
+
+        if anchor is not None:
+            anchor = convert_anchor(anchor)
+
+        rotate = check_number(convert_number(rotate, "rotate"), "rotate")
+        below = bool(check_bool(below, "below"))
+
+        if pos is not None:
+            x, y = convert_point(pos, "pos")
+            tess = self._ensure_tess()
+            pos = tess.transform_point(check_number(x, "pos"), check_number(y, "pos"))
+
+        self._placed = self._placed + ((displayable, pos, anchor, rotate, below),)
+
+        return self
+
+    def text(self, text, pos=None, anchor=None, rotate=0.0, below=False, **properties):
+        """
+        :doc: canvas method
+
+        Adds text to the canvas. This creates a :func:`Text` displayable from `text` and `properties`,
+        and gives it to :meth:`add` with the other arguments, which are described there. ::
+
+            canvas.text("Sales", (200, 10), anchor=(0.5, 0.0), size=18, color="#000")
+        """
+
+        self._check_mutable()
+
+        return self.add(renpy.text.text.Text(text, **properties), pos, anchor, rotate, below)
+
     def copy(self):
         """
         :doc: canvas method
@@ -3800,10 +3971,35 @@ class Canvas(renpy.display.displayable.Displayable):
 
         mesh = tess.make_mesh(self._layout())
 
+        if not self._frozen:
+            self._placed = self._duplicate_placed()
+
         self._mesh = mesh
         self._mesh_scale = scale
         self._frozen = True
         self._tess = None
+
+    def _duplicate_placed(self):
+        """
+        Returns what _placed should be once the canvas is displayed. A displayable that keeps state as it is
+        shown, such as text that is displayed slowly, is replaced by a copy, so that the state is not shared
+        with the other places the displayable is used. This waits until the canvas is displayed, as
+        duplicating a reference to an image looks the image up, and a canvas can be made before the image
+        is defined.
+        """
+
+        rv = []
+
+        for entry in self._placed:
+            d = entry[0]
+
+            if d._duplicatable:
+                d = d._duplicate(None)
+                d._unique()
+
+            rv.append((d,) + entry[1:])
+
+        return tuple(rv)
 
     def _shaders(self):
         """
@@ -3839,7 +4035,29 @@ class Canvas(renpy.display.displayable.Displayable):
     def predict_shaders(self, shaders):
         renpy.gl2.gl2shadercache.predict_shader(shaders + self._shaders())
 
-        return ()
+        if not self._placed:
+            return ()
+
+        # Textures are drawn with no shaders from outside the canvas, and added displayables with all of
+        # them. The textures are queued here, with no shaders, so that what is returned only reaches the
+        # added displayables.
+        for i in self.textures:
+            renpy.display.predict.displayable(i.displayable)
+
+        return shaders
+
+    def find_focusable(self, callback, focus_name):
+        # Added displayables get no events, so they must not be found, and so given the focus. This is
+        # Displayable.find_focusable, without them.
+        focus_name = self.focus_name or focus_name
+
+        if self.focusable:
+            callback(self, focus_name)
+        elif self.focusable is not None:
+            callback(None, focus_name)
+
+        for i in self.textures:
+            i.displayable.find_focusable(callback, focus_name)
 
     def _handles_event(self, event):
         for i in self.textures:
@@ -3854,6 +4072,9 @@ class Canvas(renpy.display.displayable.Displayable):
         for i in self.textures:
             i.displayable.set_style_prefix(prefix, False)
 
+        for entry in self._placed:
+            entry[0].set_style_prefix(prefix, False)
+
     def _in_current_store(self):
         textures = []
 
@@ -3864,11 +4085,19 @@ class Canvas(renpy.display.displayable.Displayable):
             changed |= old is not new
             textures.append(new)
 
+        placed = []
+
+        for entry in self._placed:
+            new = entry[0]._in_current_store()
+            changed |= entry[0] is not new
+            placed.append((new,) + entry[1:])
+
         if not changed:
             return self
 
         rv = self._copy()
         rv.textures = textures
+        rv._placed = tuple(placed)
 
         # Copying drops the mesh, which never changes and so can be shared.
         rv._mesh = self._mesh
@@ -3877,9 +4106,80 @@ class Canvas(renpy.display.displayable.Displayable):
         return rv
 
     def visit(self):
-        return [i.displayable for i in self.textures]
+        return [i.displayable for i in self.textures] + [entry[0] for entry in self._placed]
 
     def render(self, width, height, st, at):
+        model = self._render_model(st, at)
+
+        # A render with a mesh draws its children as the textures of that mesh, so displayables that are
+        # drawn over or under the mesh have to be children of another render.
+        if not self._placed:
+            return model
+
+        width, height = self._size
+        rv = renpy.display.render.Render(width, height)
+
+        for entry in self._placed:
+            if entry[4]:
+                self._blit_placed(rv, entry, st, at)
+
+        rv.blit(model, (0, 0))
+
+        for entry in self._placed:
+            if not entry[4]:
+                self._blit_placed(rv, entry, st, at)
+
+        return rv
+
+    def _blit_placed(self, rv, entry, st, at):
+        """
+        Renders the displayable of `entry`, an entry of _placed, and draws it to the Render `rv`, which is
+        the size of the canvas.
+        """
+
+        d, pos, anchor, rotate, _below = entry
+
+        width, height = self._size
+        cr = renpy.display.render.render(d, width, height, st, at)
+
+        placement = placed_placement(d.get_placement(), pos, anchor)
+        x, y = renpy.display.displayable.place(width, height, cr.width, cr.height, placement)
+
+        subpixel = placement[6]
+
+        if not rotate:
+            if subpixel:
+                rv.subpixel_blit(cr, (x, y), focus=False, main=False)
+            else:
+                rv.blit(cr, (x, y), focus=False, main=False)
+
+            return
+
+        # The displayable is laid out as it would be without the rotation, including being moved to whole
+        # pixels, and then turned around the point of it that its anchor gives.
+        if not subpixel:
+            x = int(x)
+            y = int(y)
+
+        compute_raw = renpy.display.core.absolute.compute_raw
+
+        ax = compute_raw(placement[2] or 0, cr.width)
+        ay = compute_raw(placement[3] or 0, cr.height)
+
+        Matrix = renpy.display.matrix.Matrix
+
+        turned = renpy.display.render.Render(width, height)
+        turned.reverse = Matrix.offset(x + ax, y + ay, 0) * Matrix.rotate(0, 0, rotate) * Matrix.offset(-ax, -ay, 0)
+        turned.forward = turned.reverse.inverse()
+        turned.subpixel_blit(cr, (0, 0), focus=False, main=False)
+
+        rv.blit(turned, (0, 0), focus=False, main=False)
+
+    def _render_model(self, st, at):
+        """
+        Returns the Render that draws the mesh of this canvas.
+        """
+
         if not renpy.display.render.models:
             raise Exception("The Canvas displayable may only be used when model-based rendering is active.")
 

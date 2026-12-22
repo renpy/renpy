@@ -130,9 +130,9 @@ The canvas that is stamped should be drawn around its origin, (0, 0), which
 is placed at each point. Only what has been drawn on it is used. Its size,
 `antialias`, `tolerance`, textures, and shaders are ignored, and those of the
 canvas it's stamped on apply, though its shapes keep the texture coordinate
-mode they were drawn with. The two canvases must declare the same
-attributes, with the same defaults, and a canvas that has itself been stamped
-on can't be stamped.
+mode they were drawn with. Text and displayables that were added to it are
+not stamped. The two canvases must declare the same attributes, with the same
+defaults, and a canvas that has itself been stamped on can't be stamped.
 
 A stamp looks the same as its shapes would if they had been drawn in place,
 though a curve may be made of slightly more or fewer lines. When the canvas
@@ -140,6 +140,65 @@ that's stamped on has been scaled by different amounts horizontally and
 vertically, the shapes have to be worked out again each time the rotation
 changes from one stamp to the next, so stamps with the same rotation should
 be next to each other in the list.
+
+Text and Displayables
+---------------------
+
+A canvas draws shapes, not text. To label what's been drawn,
+:meth:`Canvas.text` adds text to the canvas, and :meth:`Canvas.add` adds any
+other displayable, such as an image. Both take the point to place it at, which
+the current transform applies to, like the points of a shape. This makes it
+possible to use the same coordinates for the shapes and for their labels::
+
+    init python:
+
+        def chart(values):
+            c = Canvas((440, 260))
+
+            c.text("Sales", xalign=0.5, size=18)
+            c.text("Units", (12, 130), anchor=(0.5, 0.5), rotate=-90, size=14)
+
+            # From here on, (0, 0) is the bottom left of the chart, and y
+            # increases upwards.
+            c.translate(40, 230)
+            c.scale(1, -1)
+
+            c.polyline([ (0, 200), (0, 0), (380, 0) ], width=2)
+
+            for i in range(0, 201, 50):
+                c.line((-5, i), (0, i), width=2)
+                c.text(str(i), (-8, i), anchor=(1.0, 0.5), size=14)
+
+            for i, value in enumerate(values):
+                c.rect(20 + 60 * i, 0, 40, value, a_color="#0c8")
+                c.text(str(value), (40 + 60 * i, value + 4), anchor=(0.5, 1.0), size=14)
+
+            return c
+
+The transform only moves the point. What is added is never scaled, flipped, or
+rotated by it, so text stays upright and at its own size, as it does in the
+example even though the canvas has been flipped. The `rotate` argument turns
+what is added around its anchor.
+
+The `anchor` argument gives the point of the text or displayable that goes at
+the position, as the :propref:`anchor` style property does. When `anchor` or
+the position is not given, the displayable's own position properties are used
+in its place, with the displayable placed inside the canvas as it would be in a
+:ref:`fixed <sl-fixed>` of the same size. The title in the example is placed
+by its :propref:`xalign`. Text is placed by its baseline by giving it a
+:propref:`yanchor` of renpy.BASELINE, and no `anchor`.
+
+Everything added to a canvas is drawn either over or under all of the shapes,
+which the `below` argument chooses, and can't be drawn between two shapes.
+What is added is not interactive, so a button added to a canvas can't be
+clicked. Text wraps at the width of the canvas.
+
+The shaders, uniforms, and textures given to a canvas only draw its shapes.
+Those of a :func:`Transform` that the canvas is shown in apply to what was
+added as well, as they would to the children of any displayable. A shader that
+uses ``a_canvas_coverage``, or an attribute the canvas declares, can't draw
+text or images, so it must be given with :meth:`Canvas.shader` when anything
+has been added to the canvas.
 
 Shaders and Antialiasing
 ------------------------
