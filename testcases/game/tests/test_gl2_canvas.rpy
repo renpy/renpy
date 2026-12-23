@@ -1,7 +1,8 @@
 ## This file tests the Canvas displayable of renpy/gl2/canvas.pyx in the running game: that what is drawn on a
 ## canvas reaches the screen with the default shaders, a texture, a custom shader, and as stamps of another
-## canvas, that displayables and text added to a canvas are drawn where they were placed, and that all of it
-## is still drawn after a load and a rollback.
+## canvas, that displayables and text added to a canvas are drawn where they were placed, that all of it is
+## still drawn after a load and a rollback, and that the antialiasing fringe is as many pixels wide as the
+## canvas asks for however the canvas is zoomed.
 
 # ==============
 # == Fixtures ==
@@ -15,11 +16,11 @@ init python:
 
     # Draws each shape in the color given by an attribute that the canvas declares.
     renpy.register_shader("test_canvas.tint", variables="""
-        in float a_canvas_coverage;
+        out float v_canvas_coverage;
         in vec4 a_test_canvas_tint;
         out vec4 v_test_canvas_tint;
     """, vertex_300="""
-        v_test_canvas_tint = a_test_canvas_tint * a_canvas_coverage;
+        v_test_canvas_tint = a_test_canvas_tint * v_canvas_coverage;
     """, fragment_300="""
         fragment_color = v_test_canvas_tint;
     """)
@@ -190,9 +191,100 @@ init python:
 
         return all(canvas__is(name, x, y, (0, 0, 0)) for name, x, y, _color in canvas__places)
 
+    def canvas__edged(antialias=4):
+        """
+        Returns a canvas 100 wide and 30 high, with a white rectangle whose left edge is at 30. The fringe is
+        wide enough to count the pixels across it.
+        """
+
+        c = Canvas((100, 30), antialias=antialias)
+        c.rect(30, 5, 40, 20)
+
+        return c
+
+    # For each way the canvas with an edge is shown, where its top left corner is, how much it is zoomed, the
+    # displayable that is shown, and how many pixels wide its fringe is. All of them are above the dialogue
+    # window, which would darken them.
+    canvas__edges = {
+        "unzoomed" : (20, 20, 1.0, canvas__edged(), 4),
+        "zoomed_out" : (140, 20, 0.5, Transform(canvas__edged(), zoom=0.5), 4),
+        "zoomed_in" : (0, 60, 4.0, Transform(canvas__edged(), zoom=4.0), 4),
+        "flattened" : (0, 190, 4.0, Transform(Flatten(canvas__edged()), zoom=4.0), 4),
+        "aliased" : (400, 60, 4.0, Transform(canvas__edged(antialias=0), zoom=4.0), 0),
+        "cropped" : (400, 190, 4.0, Transform(canvas__edged(), crop=(0, 0, 100, 20), zoom=4.0), 4),
+    }
+
+    def canvas__fringe(name):
+        """
+        Returns how many pixels of the last frame drawn are neither black nor white along a row that crosses
+        the left edge of the rectangle of the canvas shown as `name`, from the left of the canvas to the
+        middle of the rectangle. Returns -1 if the middle of the rectangle is not white, as when nothing was
+        drawn.
+        """
+
+        left, top, zoom, _displayable, _width = canvas__edges[name]
+
+        surf = renpy.display.draw.screenshot(renpy.game.interface.surftree)
+        w, h = surf.get_size()
+
+        y = int((top + 15 * zoom) * h / config.screen_height)
+        start = int(left * w / config.screen_width)
+        end = int((left + 50 * zoom) * w / config.screen_width)
+
+        if surf.get_at((end - 1, y))[0] < 247:
+            return -1
+
+        return sum(1 for x in range(start, end) if 8 < surf.get_at((x, y))[0] < 247)
+
+    def canvas__fringe_is_right(name):
+        """
+        Returns true if the fringe of the canvas shown as `name` is as many pixels wide as it should be. One
+        pixel more or less is allowed for a fringe, as a pixel at its end can round to black or white.
+        """
+
+        width = canvas__edges[name][4]
+        found = canvas__fringe(name)
+
+        if not width:
+            return found == 0
+
+        return abs(found - width) <= 1
+
+    def canvas__clip_is_kept():
+        """
+        Returns true if the canvas shown as "cropped", whose crop cuts through its rectangle 20 units down,
+        is white just above where the crop ends and black just below it, in the last frame drawn. The points
+        that clipping adds are moved with the fringe, by a pixel at most here.
+        """
+
+        left, top, zoom, _displayable, _width = canvas__edges["cropped"]
+
+        surf = renpy.display.draw.screenshot(renpy.game.interface.surftree)
+        w, h = surf.get_size()
+
+        x = int((left + 50 * zoom) * w / config.screen_width)
+        edge = (top + 20 * zoom) * h / config.screen_height
+
+        return surf.get_at((x, int(edge) - 3))[0] >= 247 and surf.get_at((x, int(edge) + 2))[0] <= 8
+
 transform canvas__at(name):
     anchor (0, 0)
     pos canvas__positions[name]
+
+transform canvas__edge_at(name):
+    anchor (0, 0)
+    pos canvas__edges[name][:2]
+
+label canvas__edges_start:
+    scene expression Solid("#000")
+
+    python:
+        for name in canvas__edges:
+            renpy.show("canvas__edge_" + name, what=canvas__edges[name][3], at_list=[ canvas__edge_at(name) ])
+
+    "Edges"
+
+    return
 
 label canvas__start:
     scene expression Solid("#000")
@@ -239,6 +331,21 @@ testsuite canvas:
         assert eval canvas__none_drawn() timeout 1.0
         advance until "Shown"
         assert eval canvas__drawn(name) timeout 1.0
+
+    testcase fringe_width:
+        description "The fringe that smooths the edge of a shape is as many pixels wide as the canvas's antialias, whether the canvas is shown as it is, zoomed in or out, zoomed after being drawn to a texture, or cropped, and a canvas with no antialiasing has none."
+        parameter name = [ "unzoomed", "zoomed_out", "zoomed_in", "flattened", "aliased", "cropped" ]
+
+        run Start("canvas__edges_start")
+        advance until "Edges"
+        assert eval canvas__fringe_is_right(name) timeout 1.0
+
+    testcase clip_holds:
+        description "A canvas that is zoomed in and cropped through a shape is drawn up to where it is cropped, and not past it."
+
+        run Start("canvas__edges_start")
+        advance until "Edges"
+        assert eval canvas__clip_is_kept() timeout 1.0
 
     testcase survives_load:
         description "Canvases that were displayed when the game was saved are drawn again when it is loaded."

@@ -62,14 +62,49 @@ init python:
         fragment_color = texture(tex0, v_tex_coord, u_lod_bias);
     """)
 
-    # The default shader of the Canvas displayable. The colors a Canvas supplies are premultiplied by alpha, and
-    # a_canvas_coverage fades from 1.0 to 0.0 across the antialiasing fringe.
+    # Used by every Canvas displayable, to draw its antialiasing fringe u_canvas_antialias pixels wide however
+    # the canvas is scaled. a_canvas_fringe is (dx, dy, room, full), as the Tessellator in renpy/gl2/canvas.pyx
+    # describes: a vertex is stored where it is with no fringe, and moves along (dx, dy) by half the fringe's
+    # width, one of the body of a shape only until that is room. v_canvas_coverage, which fades from 1.0 to
+    # 0.0 across the fringe, is full, less when the shape is thinner than the fringe.
+    renpy.register_shader("renpy.canvas_fringe", glsl=300, variables="""
+        uniform mat4 u_transform;
+        uniform vec4 u_viewport;
+        uniform float u_canvas_antialias;
+        in vec4 a_canvas_fringe;
+        out float v_canvas_coverage;
+    """, vertex_10="""
+        vec2 l__direction = a_canvas_fringe.xy;
+        float l__length = length(l__direction);
+        vec2 l__unit = (l__length > 0.0) ? (l__direction / l__length) : vec2(0.70710678, 0.70710678);
+
+        float l__nominal = 0.5 * u_canvas_antialias;
+        float l__half = l__nominal;
+
+        // How many pixels a unit of the canvas is, in the direction the vertex moves.
+        vec4 l__here = u_transform * gl_Position;
+        vec4 l__there = u_transform * (gl_Position + vec4(l__unit, 0.0, 0.0));
+
+        if (l__here.w > 0.0 && l__there.w > 0.0) {
+            vec2 l__pixels = (l__there.xy / l__there.w - l__here.xy / l__here.w) * u_viewport.pq * 0.5;
+            l__half = l__nominal / max(length(l__pixels), 1e-6);
+        }
+
+        float l__room = a_canvas_fringe.z;
+
+        float l__outside = 1.0 - a_canvas_fringe.w;
+
+        gl_Position.xy += l__direction * (min(l__half, l__room) + l__outside * max(l__half - l__room, 0.0));
+        v_canvas_coverage = a_canvas_fringe.w * ((l__half > l__room) ? (l__room / l__half) : 1.0);
+    """)
+
+    # The default shader of the Canvas displayable. The colors a Canvas supplies are premultiplied by alpha.
     renpy.register_shader("renpy.canvas", glsl=300, variables="""
         in vec4 a_color;
-        in float a_canvas_coverage;
+        out float v_canvas_coverage;
         out vec4 v_canvas_color;
     """, vertex_200="""
-        v_canvas_color = a_color * a_canvas_coverage;
+        v_canvas_color = a_color * v_canvas_coverage;
     """, fragment_200="""
         fragment_color = v_canvas_color;
     """)

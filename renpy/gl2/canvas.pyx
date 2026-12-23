@@ -24,8 +24,9 @@ The Canvas displayable, which turns 2D vector drawing calls into a single triang
 renderer draws with caller-chosen textures, shaders, and per-vertex attributes.
 
 A Canvas records each drawing call as an operation tuple, and a Tessellator turns the operations into
-points and triangles. Operations are what is saved; the mesh is rebuilt from them after a load, and when the
-scale of the window changes the width of the antialiasing fringe.
+points and triangles. Operations are what is saved; the mesh is rebuilt from them after a load. The mesh does
+not depend on how large the canvas is drawn: each vertex says how it moves as the antialiasing fringe widens,
+and the renpy.canvas_fringe shader part moves it so that the fringe is a fixed number of pixels wide.
 """
 
 from libc.stdlib cimport realloc, free
@@ -34,7 +35,7 @@ from libc.math cimport hypot, sqrt, cos, sin, acos, atan2, ceil, fabs, isfinite,
 
 from renpy.gl2.gl2mesh cimport AttributeLayout
 from renpy.gl2.gl2mesh2 cimport Mesh2
-from renpy.gl2.gl2polygon cimport Point2
+from renpy.gl2.gl2polygon cimport Point2, Polygon
 
 import array
 import math
@@ -57,8 +58,9 @@ cdef double LIMIT = 1e9
 # size, finite as 32-bit floats.
 cdef double MIN_SIZE = 1e-9
 
-# The narrowest the fringe may be, in virtual pixels, when there is one.
-cdef double MIN_FRINGE = 1e-12
+# The room of a vertex of a body that never fades, and of the fringe outside it. It is stored as a 32-bit
+# float.
+cdef double BIG = 1e30
 
 # The most declared attributes, not counting a_color.
 cdef int MAX_ATTRIBUTES = 12
@@ -87,6 +89,9 @@ cdef double NEARNESS = 1e-18
 
 # The number of times the search for how far a thin shape can be shrunk halves its range.
 cdef int INSET_STEPS = 24
+
+# How closely the distance at which a convex outline's body disappears is found, as a fraction of it.
+cdef double ROOM_PRECISION = 1e-4
 
 # How far the columns of a transform may be from perpendicular and equally long, as a fraction of their squared
 # length, for a stamp to treat it as a transform that only rotates, scales evenly, and reflects.
@@ -126,10 +131,10 @@ cdef dict TRANSFORM_OPS = {"translate": 4, "scale": 4, "rotate": 3, "push": 2, "
 cdef dict KIND_LENGTH = {"bool": 1, "float": 1, "vec2": 2, "vec3": 3, "vec4": 4}
 
 # The names of attributes that a Canvas supplies itself.
-cdef frozenset RESERVED_ATTRIBUTES = frozenset(["a_position", "a_tex_coord", "a_canvas_coverage"])
+cdef frozenset RESERVED_ATTRIBUTES = frozenset(["a_position", "a_tex_coord", "a_canvas_fringe", "a_canvas_coverage"])
 
-# The floats before the declared attributes in each vertex: a_tex_coord, a_color, and a_canvas_coverage.
-cdef int BUILTIN_STRIDE = 7
+# The floats before the declared attributes in each vertex: a_tex_coord, a_color, and a_canvas_fringe.
+cdef int BUILTIN_STRIDE = 10
 
 
 ################################################################################
@@ -461,19 +466,18 @@ cdef class Path:
 
 
 cdef struct Stroke:
-    # The offsets of the rails, the lines of vertices that run along a stroke, from its centre line, and
-    # the coverage of each. Rails before the middle are on the negative side.
+    # The nominal offsets of the rails, the lines of vertices that run along a stroke, from its centre line.
+    # Rails before the middle are on the negative side.
     double offset[4]
-    double coverage[4]
 
     # The number of rails: 4 when antialiasing, otherwise 2.
     int rails
 
-    # The half-width of the fully covered body, the half-width including the fringe, and the coverage of
-    # the body.
+    # Half the width of the stroke, and the nominal half-widths of the fully covered body and of the stroke
+    # with its fringe.
+    double half
     double body
     double outer
-    double body_coverage
 
     # The parameters the stroke was requested with.
     double width
@@ -520,11 +524,38 @@ cdef int arc_segments(double radius, double angle, double tolerance) noexcept:
 # Tessellator
 ################################################################################
 
+cdef inline double fringe_motion(double half, double room, double full) noexcept nogil:
+    """
+    Returns how far along its direction a vertex with this `room` and `full` is from where it is with no
+    fringe, when half the width of the fringe is `half`, as the Tessellator describes.
+    """
+
+    return min(half, room) + (1.0 - full) * max(half - room, 0.0)
+
+
 cdef class Tessellator:
     """
-    Turns the operations of a Canvas into points and triangles, for one scale of the window. The number and
-    order of the points and triangles an operation produces never depends on the scale, only their positions
-    and coverage do, so a canvas that is within the limits at one scale is within them at every scale.
+    Turns the operations of a Canvas into points and triangles.
+
+    Each point is stored where it is when the fringe has no width, on the edge of its shape, along with an
+    a_canvas_fringe of (dx, dy, room, full), which the renpy.canvas_fringe shader part uses to draw the
+    antialiasing fringe the same number of pixels wide however the canvas is scaled. With `h` half the width
+    of the fringe in units of the canvas, the point is drawn at
+    stored + (dx, dy) * (min(h, room) + (1 - full) * max(h - room, 0)), with a coverage of
+    full * min(1, room / h). So (dx, dy) is how the point moves as the fringe widens, and full is 1.0 for a
+    point of the body of a shape and 0.0 for one on the outside of the fringe. room is how far the shape lets
+    its body move in, after which the body fades instead: a point of the body stops there, while one outside
+    the fringe, which has the room of the body it is outside, keeps moving.
+
+    The points of the body and of the fringe at an edge are so stored at the same place, and the triangles
+    between them have no area until the shader moves them. This is so that clipping the mesh, which is done
+    before the shader runs and gives a new point attributes in proportion to those of the two it is between,
+    puts no point more than half the width of the fringe from where it belongs, and gives it the right
+    coverage.
+
+    The nominal position of a point is where it is drawn when a unit of the canvas is one pixel, `h0` being
+    half of `antialias`. Texture coordinates are those of the nominal position, and a few choices, such as
+    how a join is mitered and how a shape thinner than the fringe is drawn, are made for it.
     """
 
     # The positions of the points, two floats each, and the number of points there is room for.
@@ -556,11 +587,8 @@ cdef class Tessellator:
     # The transforms saved by push, as tuples of six floats.
     cdef list stack
 
-    # The number of drawable pixels in each virtual pixel that this was created for.
-    cdef readonly double scale
-
-    # The width of the antialiasing fringe, the curve tolerance, and the size of the canvas, all in virtual
-    # pixels.
+    # The nominal width of the antialiasing fringe, the curve tolerance, and the size of the canvas, all in
+    # units of the canvas.
     cdef double aa
     cdef double tolerance
     cdef double width
@@ -581,7 +609,7 @@ cdef class Tessellator:
     cdef unsigned char *canvas_uv
     cdef size_t canvas_uv_capacity
 
-    def __init__(self, canvas, double scale):
+    def __init__(self, canvas):
         cdef int offset = 0
         cdef object limit
         cdef double antialias
@@ -602,6 +630,10 @@ cdef class Tessellator:
             length = KIND_LENGTH.get(kind, None) if isinstance(kind, str) else None
 
             if not isinstance(name, str) or length is None or type(default) is not tuple or len(default) != length:
+                raise ValueError("The attributes of this Canvas are not valid.")
+
+            # A canvas that was saved can have attributes that declare_attribute did not check.
+            if name in RESERVED_ATTRIBUTES:
                 raise ValueError("The attributes of this Canvas are not valid.")
 
             for value in default:
@@ -625,20 +657,14 @@ cdef class Tessellator:
 
         self.width, self.height = canvas._size
         self.tolerance = canvas._tolerance
-        self.scale = scale
         antialias = canvas._antialias
 
         # The comparisons are written so that they are false for a NaN.
-        if not (scale > 0 and isfinite(scale) and 0 <= antialias <= LIMIT and 0 < self.tolerance <= LIMIT
+        if not (0 <= antialias <= LIMIT and 0 < self.tolerance <= LIMIT
                 and MIN_SIZE <= self.width <= LIMIT and MIN_SIZE <= self.height <= LIMIT):
             raise ValueError("The settings of this Canvas are not valid.")
 
-        # Whether there is a fringe decides how many vertices are produced, so it depends only on the setting,
-        # and the width is kept in a range where no scale makes it zero, or too large to store.
-        if antialias > 0:
-            self.aa = min(max(antialias / scale, MIN_FRINGE), LIMIT)
-        else:
-            self.aa = 0.0
+        self.aa = antialias
 
         self.m = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
         self.stack = []
@@ -723,9 +749,11 @@ cdef class Tessellator:
     ############################################################################
     # Output
 
-    cdef int add_point(self, double x, double y, double coverage, double u, double v, double *vals) except -1:
+    cdef int add_point(self, double x, double y, double dx, double dy, double room, double full,
+            double u, double v, double *vals) except -1:
         """
-        Adds a point, and returns its index. `vals` points to the `nvals` caller-supplied attribute values.
+        Adds a point at (`x`, `y`), where it is with no fringe, and returns its index. (`dx`, `dy`, `room`, `full`)
+        is its a_canvas_fringe, and `vals` points to the `nvals` caller-supplied attribute values.
         """
 
         cdef float *a
@@ -752,10 +780,13 @@ cdef class Tessellator:
         a[3] = vals[1]
         a[4] = vals[2]
         a[5] = vals[3]
-        a[6] = coverage
+        a[6] = dx
+        a[7] = dy
+        a[8] = min(room, BIG)
+        a[9] = full
 
         for i in range(4, self.nvals):
-            a[i + 3] = vals[i]
+            a[i + 6] = vals[i]
 
         self.points = rv + 1
 
@@ -794,14 +825,23 @@ cdef class Tessellator:
 
         return 0
 
-    cdef int emit(self, Path p, Py_ssize_t i, double x, double y, double coverage, double su, double sv) except -1:
+    cdef int emit(self, Path p, Py_ssize_t i, double bx, double by, double dx, double dy, double room, double full,
+            double su, double sv) except -1:
         """
-        Adds a vertex generated for point `i` of `p`, at (`x`, `y`), and returns its index. `su` and `sv` are
+        Adds a vertex generated for point `i` of `p`, and returns its index. The vertex is at (`bx`, `by`)
+        when the fringe has no width, and moves by (`dx`, `dy`) times half the width of the fringe, which
+        stops at `room` if `full` is 1.0. `full` is 1.0 if it is part of the body of a shape, and 0.0 if it
+        is on the outside of the fringe, when `room` is that of the body it is outside. `su` and `sv` are
         the texture coordinates used in the STROKE mode.
         """
 
         cdef double u, v
+        cdef double moved = fringe_motion(self.aa / 2, room, full)
+        cdef double x = bx + dx * moved
+        cdef double y = by + dy * moved
         cdef int rv
+
+        # The texture coordinates are those of the place the vertex is drawn at with the nominal fringe.
 
         if p.tex_mode == TEX_CANVAS:
             u = x / self.width
@@ -813,7 +853,7 @@ cdef class Tessellator:
             u = p.uv[2 * i]
             v = p.uv[2 * i + 1]
 
-        rv = self.add_point(x, y, coverage, u, v, &p.vals[i * p.nvals])
+        rv = self.add_point(bx, by, dx, dy, room, full, u, v, &p.vals[i * p.nvals])
 
         if self.is_brush:
             if <size_t> rv >= self.canvas_uv_capacity:
@@ -965,19 +1005,17 @@ cdef class Tessellator:
         st.join = join
         st.miter_limit = miter_limit
 
+        st.half = width / 2
+
         if self.aa > 0:
             st.rails = 4
             st.body = max((width - self.aa) / 2, 0.0)
             st.outer = (width + self.aa) / 2
-            st.body_coverage = 1.0 if width >= self.aa else width / self.aa
             st.offset = [-st.outer, -st.body, st.body, st.outer]
-            st.coverage = [0.0, st.body_coverage, st.body_coverage, 0.0]
         else:
             st.rails = 2
             st.body = st.outer = width / 2
-            st.body_coverage = 1.0
             st.offset = [-st.body, st.body, 0.0, 0.0]
-            st.coverage = [1.0, 1.0, 0.0, 0.0]
 
         # A width so small that half of it is 0 can't be drawn.
         if not st.outer > 0:
@@ -1026,6 +1064,26 @@ cdef class Tessellator:
 
         return 0
 
+    cdef int stroke_point(self, Path p, Stroke *st, Py_ssize_t j, double vx, double vy, double side, bint outer,
+            double su, double sv) except -1:
+        """
+        Adds a vertex of a stroke for point `j`, and returns its index. The vertex is on the edge of the
+        stroke, half the width of the stroke from the point along (`vx`, `vy`) times `side`, which is 1.0 or
+        -1.0. If `outer` is true it is the outside of the fringe there, and otherwise it is the edge of the
+        body, which moves in until it reaches the middle of the stroke.
+        """
+
+        cdef double bx = p.pos[2 * j] + side * st.half * vx
+        cdef double by = p.pos[2 * j + 1] + side * st.half * vy
+
+        if st.rails != 4:
+            return self.emit(p, j, bx, by, 0.0, 0.0, BIG, 1.0, su, sv)
+
+        if outer:
+            return self.emit(p, j, bx, by, side * vx, side * vy, st.half, 0.0, su, sv)
+
+        return self.emit(p, j, bx, by, -side * vx, -side * vy, st.half, 1.0, su, sv)
+
     cdef int cap(self, Path p, Stroke *st, Py_ssize_t j, double dx, double dy, double length, bint single,
             double along, double u, int cap, int *row) except -1:
         """
@@ -1053,8 +1111,9 @@ cdef class Tessellator:
         cdef double oy = along * dy
         cdef double aa = self.aa
         cdef double extent = st.width / 2 if cap == CAP_SQUARE else 0.0
-        cdef double shift, bx, by, ex, ey, a, rx, ry, along_r, across_r
-        cdef double inset = 0.0, factor = 1.0
+        cdef double shift, bx, by, a, rx, ry, along_r, across_r, side
+        cdef double room = 0.0, reach = 0.0, slow = 1.0, moved = 0.0, along_body = 0.0, across_body = 0.0
+        cdef double inset = 0.0
         cdef int rails = st.rails
         cdef int first_body = rails // 2 - 1
         cdef int last_body = rails // 2
@@ -1062,37 +1121,71 @@ cdef class Tessellator:
         cdef int prev_body, prev_outer = 0, cur_body, cur_outer = 0
 
         # With a fringe, a flat end is drawn by ending the body half a fringe early, and fading out over the
-        # fringe's width. The body never ends past the middle of the segment, where the body from the other
-        # end of the segment may end. When the segment is the whole stroke and, with its caps, is shorter than
-        # the fringe, the body has no length left, and its coverage is the fraction of the fringe the stroke
-        # is long, as it is for a stroke narrower than the fringe.
+        # fringe's width. With the nominal fringe, the body never ends past the middle of the segment, where
+        # the body from the other end of the segment may end, and never passes the middle of the stroke. The
+        # body stops moving in, and starts to fade, when the fringe is as wide as the stroke. When the segment
+        # is the whole stroke, it does so sooner if the stroke, with its caps, is shorter than the nominal
+        # fringe, so that a stroke that is small both ways is faint both ways. How far the end and the sides
+        # of the body move for each unit of the fringe's width is chosen to put them, with the nominal
+        # fringe, where these rules say.
         if cap == CAP_ROUND:
             shift = 0.0
         elif rails == 4:
-            inset = min(aa / 2, length / 2 + extent)
+            reach = length / 2 + extent
+            inset = min(aa / 2, reach)
             shift = extent - inset
+            slow = 2 * inset / aa
+            room = st.half
 
             if single:
-                factor = 2 * inset / aa
+                room = min(st.half, reach) * min(1.0, 2 * max(st.half, reach) / aa)
+
+            moved = min(aa / 2, room)
+
+            # The end of the body never moves faster than the fringe widens, which keeps a point that
+            # clipping adds along the stroke within the fringe of where it belongs. So the body of a stroke
+            # thinner than the nominal fringe ends less than half that fringe early.
+            if moved > 0:
+                along_body = min(1.0, inset / moved)
+                across_body = min(aa / 2, st.half) / moved
         else:
             shift = extent
 
-        bx = px + ox * shift
-        by = py + oy * shift
+        if cap == CAP_ROUND:
+            for k in range(rails):
+                row[k] = self.stroke_point(
+                    p, st, j, nx, ny, -1.0 if k < rails // 2 else 1.0, k == 0 or k == rails - 1,
+                    u, 0.5 + st.offset[k] / (2 * st.outer))
 
-        for k in range(rails):
-            row[k] = self.emit(
-                p, j, bx + st.offset[k] * nx, by + st.offset[k] * ny, st.coverage[k] * factor,
-                u + along * shift, 0.5 + st.offset[k] / (2 * st.outer))
+        else:
+            bx = px + ox * extent
+            by = py + oy * extent
 
-        if cap != CAP_ROUND:
+            for k in range(rails):
+                side = -1.0 if k < rails // 2 else 1.0
+                rx = bx + side * st.half * nx
+                ry = by + side * st.half * ny
+
+                if rails != 4:
+                    row[k] = self.emit(
+                        p, j, rx, ry, 0.0, 0.0, BIG, 1.0, u + along * shift, 0.5 + st.offset[k] / (2 * st.outer))
+                elif k == 0 or k == 3:
+                    row[k] = self.emit(
+                        p, j, rx, ry, -slow * ox + side * nx, -slow * oy + side * ny, room, 0.0,
+                        u + along * shift, 0.5 + st.offset[k] / (2 * st.outer))
+                else:
+                    row[k] = self.emit(
+                        p, j, rx, ry, -along_body * ox - side * across_body * nx,
+                        -along_body * oy - side * across_body * ny, room, 1.0,
+                        u + along * (extent - along_body * moved), 0.5 + st.offset[k] / (2 * st.outer))
 
             if rails == 4:
-                ex = px + ox * (extent + aa / 2)
-                ey = py + oy * (extent + aa / 2)
-
-                left = self.emit(p, j, ex - st.outer * nx, ey - st.outer * ny, 0.0, u + along * (extent + aa / 2), 0.0)
-                right = self.emit(p, j, ex + st.outer * nx, ey + st.outer * ny, 0.0, u + along * (extent + aa / 2), 1.0)
+                left = self.emit(
+                    p, j, bx - st.half * nx, by - st.half * ny, ox - nx, oy - ny, room, 0.0,
+                    u + along * (extent + aa / 2), 0.0)
+                right = self.emit(
+                    p, j, bx + st.half * nx, by + st.half * ny, ox + nx, oy + ny, room, 0.0,
+                    u + along * (extent + aa / 2), 1.0)
 
                 self.add_quad(row[1], row[2], right, left)
                 self.add_triangle(row[1], row[0], left)
@@ -1124,13 +1217,13 @@ cdef class Tessellator:
                 along_r = rx * dx + ry * dy
                 across_r = rx * nx + ry * ny
 
-                cur_body = self.emit(
-                    p, j, px + st.body * rx, py + st.body * ry, st.body_coverage,
+                cur_body = self.stroke_point(
+                    p, st, j, rx, ry, 1.0, False,
                     u + st.body * along_r, 0.5 + st.body * across_r / (2 * st.outer))
 
                 if rails == 4:
-                    cur_outer = self.emit(
-                        p, j, px + st.outer * rx, py + st.outer * ry, 0.0,
+                    cur_outer = self.stroke_point(
+                        p, st, j, rx, ry, 1.0, True,
                         u + st.outer * along_r, 0.5 + across_r / 2)
 
             if k >= 2:
@@ -1180,11 +1273,11 @@ cdef class Tessellator:
         # The side of the stroke that is on the outside of the turn.
         cdef double s = -1.0 if cross >= 0 else 1.0
 
-        cdef double mx = 0, my = 0, o, v, x, y, angle = 0, a, rx, ry
+        cdef double mx = 0, my = 0, o, v, side, angle = 0, a, rx, ry
         cdef int rails = st.rails
         cdef int k, segments, pivot, body_rail, outer_rail
         cdef int prev_body, prev_outer = 0, cur_body, cur_outer = 0
-        cdef bint mitered
+        cdef bint mitered, outer
 
         # On the inside of the turn, the edges of the two segments meet at the miter point, so a translucent
         # stroke does not overlap itself. When that point would be past the end of a segment, or the path
@@ -1199,24 +1292,24 @@ cdef class Tessellator:
             o = st.offset[k]
             v = 0.5 + o / (2 * st.outer)
 
-            if mitered and (-1.0 if k < rails // 2 else 1.0) != s:
-                x = px + o * mx
-                y = py + o * my
+            side = -1.0 if k < rails // 2 else 1.0
+            outer = rails == 4 and (k == 0 or k == 3)
 
-                end[k] = self.emit(p, j, x, y, st.coverage[k], u_end, v)
-                start[k] = self.emit(p, j, x, y, st.coverage[k], u_start, v)
+            if mitered and side != s:
+                end[k] = self.stroke_point(p, st, j, mx, my, side, outer, u_end, v)
+                start[k] = self.stroke_point(p, st, j, mx, my, side, outer, u_start, v)
             else:
-                end[k] = self.emit(p, j, px + o * n0x, py + o * n0y, st.coverage[k], u_end, v)
-                start[k] = self.emit(p, j, px + o * n1x, py + o * n1y, st.coverage[k], u_start, v)
+                end[k] = self.stroke_point(p, st, j, n0x, n0y, side, outer, u_end, v)
+                start[k] = self.stroke_point(p, st, j, n1x, n1y, side, outer, u_start, v)
 
         # The outside of the turn is a fan around a pivot: the inner edge of the body, or the point itself
         # when the segments overlap.
         if mitered:
-            pivot = self.emit(
-                p, j, px - s * st.body * mx, py - s * st.body * my, st.body_coverage,
-                u_start, 0.5 - s * st.body / (2 * st.outer))
+            pivot = self.stroke_point(p, st, j, mx, my, -s, False, u_start, 0.5 - s * st.body / (2 * st.outer))
+        elif rails == 4:
+            pivot = self.emit(p, j, px, py, 0.0, 0.0, st.half, 1.0, u_start, 0.5)
         else:
-            pivot = self.emit(p, j, px, py, st.body_coverage, u_start, 0.5)
+            pivot = self.emit(p, j, px, py, 0.0, 0.0, BIG, 1.0, u_start, 0.5)
 
         if s > 0:
             body_rail = rails // 2
@@ -1242,13 +1335,10 @@ cdef class Tessellator:
         # fan is on the starting side, so it gets its own copies of the vertices it begins at, rather than
         # stretching the whole range of distances across its first triangle.
         if u_end != u_start:
-            prev_body = self.emit(
-                p, j, px + st.offset[body_rail] * n0x, py + st.offset[body_rail] * n0y, st.body_coverage,
-                u_start, 0.5 + s * st.body / (2 * st.outer))
+            prev_body = self.stroke_point(p, st, j, n0x, n0y, s, False, u_start, 0.5 + s * st.body / (2 * st.outer))
 
             if rails == 4:
-                prev_outer = self.emit(
-                    p, j, px + st.offset[outer_rail] * n0x, py + st.offset[outer_rail] * n0y, 0.0, u_start, 0.5 + s * 0.5)
+                prev_outer = self.stroke_point(p, st, j, n0x, n0y, s, True, u_start, 0.5 + s * 0.5)
 
         for k in range(1, segments + 1):
 
@@ -1274,12 +1364,10 @@ cdef class Tessellator:
                     rx = s * (n0x + n1x) / 2
                     ry = s * (n0y + n1y) / 2
 
-                cur_body = self.emit(
-                    p, j, px + st.body * rx, py + st.body * ry, st.body_coverage,
-                    u_start, 0.5 + s * st.body / (2 * st.outer))
+                cur_body = self.stroke_point(p, st, j, rx, ry, 1.0, False, u_start, 0.5 + s * st.body / (2 * st.outer))
 
                 if rails == 4:
-                    cur_outer = self.emit(p, j, px + st.outer * rx, py + st.outer * ry, 0.0, u_start, 0.5 + s * 0.5)
+                    cur_outer = self.stroke_point(p, st, j, rx, ry, 1.0, True, u_start, 0.5 + s * 0.5)
 
             self.add_triangle(pivot, prev_body, cur_body)
 
@@ -1351,12 +1439,13 @@ cdef class Tessellator:
 
     cdef void fringe_offset(self, double nax, double nay, double nbx, double nby, double *ox, double *oy) noexcept:
         """
-        Stores the offset from a corner of an outline to the outside of the fringe, half the fringe's width
-        out from both edges that meet at the corner, which have the outward normals (`nax`, `nay`) and
-        (`nbx`, `nby`). The offset is limited in length, as it would be unbounded at a sharp corner.
+        Stores how far the outside of the fringe is from a corner of an outline, for each unit of half the
+        fringe's width, so that it is half the fringe's width out from both edges that meet at the corner,
+        which have the outward normals (`nax`, `nay`) and (`nbx`, `nby`). The offset is limited in length, as
+        it would be unbounded at a sharp corner.
         """
 
-        cdef double half = self.aa / 2
+        cdef double half = 1.0
         cdef double scale = 1.0 + nax * nbx + nay * nby
         cdef double x, y, length
 
@@ -1532,6 +1621,13 @@ cdef class Tessellator:
         far as they can be, and the body's coverage is that distance as a fraction of half the fringe's
         width, so a shape fades as it becomes thinner than the fringe.
 
+        That gives the nominal positions. Each point of the body moves in a straight line from its point of
+        the outline, where it is when the fringe has no width, through its nominal position, which is exact
+        while the corner of the outline it came from is still a corner of the body. Past that it is within the
+        outline, and less than a pixel from where it should be unless the fringe is drawn much wider than the
+        nominal one. The body stops moving, and starts to fade, when the edges have been moved in so far that
+        nothing is left of the outline.
+
         `shared`
             Which of the two edges at the last point of the outline are shared with another outline, that
             is drawn on the other side of them: SHARED_IN for the edge that ends at the last point,
@@ -1547,6 +1643,7 @@ cdef class Tessellator:
         cdef double nax, nay, nbx, nby, ox, oy
         cdef double coverage = 1.0
         cdef double extent = 0.0
+        cdef double room, vx, vy, length_moved, moved
         cdef double first[2]
         cdef double last[2]
         cdef bint left[2]
@@ -1579,10 +1676,10 @@ cdef class Tessellator:
         cy = p.pos[2 * n + 1]
 
         if not self.aa > 0:
-            centre = self.emit(p, n, cx, cy, 1.0, 0.0, 0.0)
+            centre = self.emit(p, n, cx, cy, 0.0, 0.0, BIG, 1.0, 0.0, 0.0)
 
             for i in range(n):
-                index = self.emit(p, i, p.pos[2 * i], p.pos[2 * i + 1], 1.0, 0.0, 0.0)
+                index = self.emit(p, i, p.pos[2 * i], p.pos[2 * i + 1], 0.0, 0.0, BIG, 1.0, 0.0, 0.0)
 
                 if i == 0:
                     body = index
@@ -1621,8 +1718,48 @@ cdef class Tessellator:
                 m = 1
                 coverage = 0.0
 
+        # How far the edges can be moved in before nothing is left of the outline, which is how wide half the
+        # fringe is when the body starts to fade. For an outline that is not thinner than the nominal fringe
+        # it is searched for, below twice the outline's area over the length of the edges that move, which it
+        # can't be more than.
+        if coverage < 1.0:
+            room = coverage * half
+        else:
+            length_moved = 0.0
+
+            for i in range(n):
+                if not is_shared(i, n, shared):
+                    j = (i + 1) % n
+                    length_moved += hypot(p.pos[2 * j] - p.pos[2 * i], p.pos[2 * j + 1] - p.pos[2 * i + 1])
+
+            if length_moved > 0:
+                low = half
+                high = max(fabs(self.outline_area(p)) / length_moved, half)
+
+                # The most it can be is what it is for a circle, or any outline whose edges all touch one.
+                middle = high * (1 - ROOM_PRECISION)
+
+                if middle > low and self.inset(p, sign, middle, shared, corners, work):
+                    low = middle
+
+                for step in range(INSET_STEPS):
+                    if high - low <= ROOM_PRECISION * high:
+                        break
+
+                    middle = (low + high) / 2
+
+                    if self.inset(p, sign, middle, shared, corners, work):
+                        low = middle
+                    else:
+                        high = middle
+
+                room = low
+                m = self.inset(p, sign, half, shared, corners, work)
+            else:
+                room = BIG
+
         self.nearest(corners, m, sign, cx, cy, &x, &y)
-        centre = self.emit(p, n, x, y, coverage, 0.0, 0.0)
+        centre = self.emit(p, n, x, y, 0.0, 0.0, room, 1.0, 0.0, 0.0)
 
         # The part of each shared edge that the body reaches. The edge that ends at the last point is the
         # first of the two, and the edge that starts there the second.
@@ -1650,7 +1787,16 @@ cdef class Tessellator:
                 x = p.pos[2 * edge] + length * (p.pos[2 * end] - p.pos[2 * edge])
                 y = p.pos[2 * edge + 1] + length * (p.pos[2 * end + 1] - p.pos[2 * edge + 1])
 
-            index = self.emit(p, i, x, y, coverage, 0.0, 0.0)
+            # The point moves from its point of the outline to here as the fringe widens to the nominal one,
+            # or to the widest one that leaves any of the outline, if that is narrower.
+            moved = min(half, room)
+
+            if moved > 0:
+                vx = (x - p.pos[2 * i]) / moved
+                vy = (y - p.pos[2 * i + 1]) / moved
+                index = self.emit(p, i, p.pos[2 * i], p.pos[2 * i + 1], vx, vy, room, 1.0, 0.0, 0.0)
+            else:
+                index = self.emit(p, i, x, y, 0.0, 0.0, room, 1.0, 0.0, 0.0)
 
             if i == 0:
                 body = index
@@ -1682,7 +1828,7 @@ cdef class Tessellator:
 
                 self.fringe_offset(nax, nay, nbx, nby, &ox, &oy)
 
-            index = self.emit(p, i, p.pos[2 * i] + ox, p.pos[2 * i + 1] + oy, 0.0, 0.0, 0.0)
+            index = self.emit(p, i, p.pos[2 * i], p.pos[2 * i + 1], ox, oy, room, 0.0, 0.0, 0.0)
 
             if i == 0:
                 fringe = index
@@ -1728,7 +1874,7 @@ cdef class Tessellator:
         sign = 1.0 if self.outline_area(p) >= 0 else -1.0
 
         for i in range(n):
-            index = self.emit(p, i, p.pos[2 * i], p.pos[2 * i + 1], 1.0, 0.0, 0.0)
+            index = self.emit(p, i, p.pos[2 * i], p.pos[2 * i + 1], 0.0, 0.0, BIG, 1.0, 0.0, 0.0)
 
             if i == 0:
                 body = index
@@ -1739,7 +1885,7 @@ cdef class Tessellator:
                 edge_normal(p, i, (i + 1) % n, sign, &nbx, &nby)
                 self.fringe_offset(nax, nay, nbx, nby, &ox, &oy)
 
-                index = self.emit(p, i, p.pos[2 * i] + ox, p.pos[2 * i + 1] + oy, 0.0, 0.0, 0.0)
+                index = self.emit(p, i, p.pos[2 * i], p.pos[2 * i + 1], ox, oy, BIG, 0.0, 0.0, 0.0)
 
                 if i == 0:
                     fringe = index
@@ -1922,9 +2068,9 @@ cdef class Tessellator:
 
         for i in range(n):
             if i == 0:
-                base = self.emit(p, i, p.pos[0], p.pos[1], 1.0, 0.0, 0.0)
+                base = self.emit(p, i, p.pos[0], p.pos[1], 0.0, 0.0, BIG, 1.0, 0.0, 0.0)
             else:
-                self.emit(p, i, p.pos[2 * i], p.pos[2 * i + 1], 1.0, 0.0, 0.0)
+                self.emit(p, i, p.pos[2 * i], p.pos[2 * i + 1], 0.0, 0.0, BIG, 1.0, 0.0, 0.0)
 
         for i in range(0, count, 3):
             if indices is None:
@@ -2179,9 +2325,10 @@ cdef class Tessellator:
 
     cdef void split_fringe(self, Path p, double sign, Py_ssize_t line, double t, Py_ssize_t segments, double *ox, double *oy) noexcept:
         """
-        Stores the offset to the outside of the fringe from the point the fraction `t` of the way along the
-        line that starts at the point `line` of the arc of the pie `p`, which has `segments` lines. A point
-        at an end of the line is a corner of the arc, between that line and the one it meets there.
+        Stores the offset to the outside of the fringe, for each unit of half its width, from the point the
+        fraction `t` of the way along the line that starts at the point `line` of the arc of the pie `p`, which
+        has `segments` lines. A point at an end of the line is a corner of the arc, between that line and the
+        one it meets there.
         """
 
         cdef Py_ssize_t a = line
@@ -2456,7 +2603,6 @@ cdef class Tessellator:
         rv.width = self.width
         rv.height = self.height
         rv.tolerance = self.tolerance
-        rv.scale = self.scale
         rv.aa = self.aa
 
         rv.is_brush = True
@@ -2476,7 +2622,7 @@ cdef class Tessellator:
         cdef int nvals = self.nvals
         cdef int stride = self.stride
         cdef double *m = self.m
-        cdef double turn, c, s, la, lb, lc, ld, tx, ty, x, y, bx, by
+        cdef double turn, c, s, la, lb, lc, ld, tx, ty, x, y, bx, by, dx, dy, moved
         cdef double last_turn = 0.0
         cdef bint conformal, reflected
         cdef Tessellator brush = None
@@ -2580,14 +2726,23 @@ cdef class Tessellator:
                 target = self.attribute + (base + j) * stride
                 memcpy(target, brush.attribute + j * stride, stride * sizeof(float))
 
-                # The coverage is between the fourth and fifth caller-supplied values, as add_point stores it.
+                # The way a point moves as the fringe widens turns with the stamp.
+                if conformal:
+                    dx = target[6]
+                    dy = target[7]
+                    target[6] = c * dx - s * dy
+                    target[7] = s * dx + c * dy
+
+                # a_canvas_fringe is between the fourth and fifth caller-supplied values, as add_point stores it.
                 for k in range(nvals):
                     if given[k]:
-                        target[k + 2 if k < 4 else k + 3] = values[i * nvals + k]
+                        target[k + 2 if k < 4 else k + 6] = values[i * nvals + k]
 
+                # As in emit, from where the point is drawn with the nominal fringe.
                 if brush.canvas_uv[j]:
-                    target[0] = x / self.width
-                    target[1] = y / self.height
+                    moved = fringe_motion(self.aa / 2, target[8], target[9])
+                    target[0] = (x + target[6] * moved) / self.width
+                    target[1] = (y + target[7] * moved) / self.height
 
             count = 3 * brush.triangles
 
@@ -3017,31 +3172,12 @@ def declare_attribute(name, value):
 # Canvas
 ################################################################################
 
-def current_scale():
+def replay(canvas):
     """
-    :undocumented:
-
-    Returns the number of drawable pixels in each virtual pixel, which a Canvas uses to make its
-    antialiasing fringe a fixed number of drawable pixels wide. This is 1.0 before the window exists.
+    Returns a new Tessellator that all the operations of `canvas` have been applied to.
     """
 
-    try:
-        rv = float(renpy.display.draw.draw_per_virt)
-    except Exception:
-        return 1.0
-
-    if math.isfinite(rv) and rv > 0:
-        return rv
-
-    return 1.0
-
-
-def replay(canvas, scale):
-    """
-    Returns a new Tessellator, for `scale`, that all the operations of `canvas` have been applied to.
-    """
-
-    cdef Tessellator rv = Tessellator(canvas, scale)
+    cdef Tessellator rv = Tessellator(canvas)
 
     ops = canvas._ops
 
@@ -3054,7 +3190,7 @@ def replay(canvas, scale):
     return rv
 
 
-def tessellate(canvas, replay=False, scale=1.0):
+def tessellate(canvas, replay=False, crop=None):
     """
     :undocumented:
 
@@ -3066,34 +3202,46 @@ def tessellate(canvas, replay=False, scale=1.0):
     `replay`
         If false, the result is the geometry the canvas has now: that of its mesh if one has been built,
         otherwise what its drawing calls have produced so far. If true, the operations of the canvas are
-        applied again, for `scale`, and the canvas is not changed.
+        applied again, and the canvas is not changed.
+
+    `crop`
+        If not None, a (left, top, right, bottom) rectangle, and the result is the geometry of the mesh of
+        the canvas after the renderer has clipped it to that rectangle.
     """
 
-    cdef Tessellator tess
+    cdef Tessellator tess = None
     cdef Mesh2 mesh
     cdef int i, j
 
     offsets = canvas._layout().offset
 
     if replay:
-        tess = globals()["replay"](canvas, scale)
+        tess = globals()["replay"](canvas)
     elif not canvas._frozen:
         tess = canvas._ensure_tess()
-    elif canvas._mesh_scale is None:
-        tess = globals()["replay"](canvas, current_scale())
-    elif canvas._mesh is None:
-        return [], [], [], offsets
-    else:
+    elif not canvas._built:
+        tess = globals()["replay"](canvas)
+
+    if tess is None:
         mesh = canvas._mesh
-        stride = mesh.layout.stride
+    elif crop is None:
+        return tess.lists() + (offsets,)
+    else:
+        mesh = tess.make_mesh(canvas._layout())
 
-        points = [(mesh.point[i].x, mesh.point[i].y) for i in range(mesh.points)]
-        attributes = [tuple([mesh.attribute[i * stride + j] for j in range(stride)]) for i in range(mesh.points)]
-        triangles = [(mesh.triangle[3 * i], mesh.triangle[3 * i + 1], mesh.triangle[3 * i + 2]) for i in range(mesh.triangles)]
+    if mesh is not None and crop is not None:
+        mesh = mesh.crop(Polygon.rectangle(crop[0], crop[1], crop[2], crop[3]))
 
-        return points, attributes, triangles, offsets
+    if mesh is None:
+        return [], [], [], offsets
 
-    return tess.lists() + (offsets,)
+    stride = mesh.layout.stride
+
+    points = [(mesh.point[i].x, mesh.point[i].y) for i in range(mesh.points)]
+    attributes = [tuple([mesh.attribute[i * stride + j] for j in range(stride)]) for i in range(mesh.points)]
+    triangles = [(mesh.triangle[3 * i], mesh.triangle[3 * i + 1], mesh.triangle[3 * i + 2]) for i in range(mesh.triangles)]
+
+    return points, attributes, triangles, offsets
 
 
 def placed(canvas):
@@ -3137,14 +3285,50 @@ def placed_placement(placement, pos, anchor):
     return xpos, ypos, xanchor, yanchor, xoffset, yoffset, subpixel
 
 
-def build(canvas, scale=1.0):
+def build(canvas):
     """
     :undocumented:
 
-    Builds the mesh of `canvas` for `scale`, as rendering it would, which freezes it. This is for tests.
+    Builds the mesh of `canvas`, as rendering it would, which freezes it. This is for tests.
     """
 
-    canvas._build(scale)
+    canvas._build()
+
+
+def tessellate_convex(canvas, points, shared=0):
+    """
+    :undocumented:
+
+    Returns what filling a convex outline adds to an empty canvas with the settings of `canvas`, as
+    tessellate returns the geometry of a canvas. This is for tests, as no drawing call fills an arbitrary
+    convex outline this way.
+
+    `points`
+        The (x, y) points of the outline, in order, followed by a point inside it.
+
+    `shared`
+        Which of the edges at the last point of the outline are shared with another outline: 1 for the edge
+        that ends there, 2 for the edge that starts there, or 3 for both.
+    """
+
+    cdef Tessellator tess = Tessellator(canvas)
+    cdef Path p
+    cdef Py_ssize_t i
+
+    points = [convert_point(point, "points") for point in points]
+
+    if len(points) < 4:
+        raise ValueError("points must have at least three points and a centre.")
+
+    p = Path(len(points) - 1, 1, TEX_CANVAS, tess.nvals, tess.resolve_attrs((), len(points), True))
+
+    for i in range(len(points)):
+        p.pos[2 * i] = points[i][0]
+        p.pos[2 * i + 1] = points[i][1]
+
+    tess.fill_convex(p, shared)
+
+    return tess.lists() + (canvas._layout().offset,)
 
 
 class Canvas(renpy.display.displayable.Displayable):
@@ -3165,7 +3349,7 @@ class Canvas(renpy.display.displayable.Displayable):
         Canvas.STROKE, or Canvas.EXPLICIT. Each method that draws a shape can override this.
 
     `antialias`
-        The width of the fringe drawn around the edges of shapes to smooth them, in drawable pixels. 0
+        The width of the fringe drawn around the edges of shapes to smooth them, in pixels of the window. 0
         disables antialiasing.
 
     `tolerance`
@@ -3197,7 +3381,7 @@ class Canvas(renpy.display.displayable.Displayable):
     CHORD = "chord"
 
     # The mesh and what it was built from are rebuilt from the operations after a load.
-    nosave = ["_tess", "_mesh", "_mesh_scale"]
+    nosave = ["_tess", "_mesh", "_built"]
 
     # Class-level defaults, so that fields added later have a value in a Canvas loaded from an older save.
 
@@ -3207,10 +3391,10 @@ class Canvas(renpy.display.displayable.Displayable):
     # The default texture coordinate mode.
     _tex_coords = "canvas"
 
-    # The width of the fringe, in drawable pixels.
+    # The width of the fringe, in pixels of what the canvas is drawn to.
     _antialias = 1.0
 
-    # The curve tolerance, in virtual pixels.
+    # The curve tolerance, in units of the canvas.
     _tolerance = 0.25
 
     # A tuple of (name, kind, default) for a_color and then each declared attribute, where default is a
@@ -3226,8 +3410,8 @@ class Canvas(renpy.display.displayable.Displayable):
     # The mesh, or None if it has not been built or there is nothing to draw.
     _mesh = None
 
-    # The scale _mesh was built for, or None if it has not been built.
-    _mesh_scale = None
+    # True once _mesh has been built from the operations, even if there was nothing to draw.
+    _built = False
 
     # A tuple with a (displayable, pos, anchor, rotate, below) tuple for each displayable added to the
     # canvas, as renpy.gl2.canvas.placed describes. The tuple is replaced when one is added, and never
@@ -3281,7 +3465,7 @@ class Canvas(renpy.display.displayable.Displayable):
         self._frozen = False
         self._tess = None
         self._mesh = None
-        self._mesh_scale = None
+        self._built = False
 
         self.textures = []
         self.shaders = []
@@ -3309,7 +3493,7 @@ class Canvas(renpy.display.displayable.Displayable):
     @property
     def antialias(self):
         """
-        The width of the antialiasing fringe, in drawable pixels.
+        The width of the antialiasing fringe, in pixels of the window.
         """
 
         return self._antialias
@@ -3361,6 +3545,10 @@ class Canvas(renpy.display.displayable.Displayable):
         """
 
         self._check_mutable()
+
+        if shader == "-renpy.canvas_fringe":
+            raise ValueError("The renpy.canvas_fringe shader can't be removed from a Canvas.")
+
         self.shaders.append(shader)
         return self
 
@@ -3378,6 +3566,10 @@ class Canvas(renpy.display.displayable.Displayable):
         """
 
         self._check_mutable()
+
+        if name == "u_canvas_antialias":
+            raise ValueError("u_canvas_antialias is supplied by Canvas, and can't be set.")
+
         self.uniforms[name] = value
         return self
 
@@ -3913,7 +4105,7 @@ class Canvas(renpy.display.displayable.Displayable):
         """
 
         if self._tess is None:
-            self._tess = replay(self, current_scale())
+            self._tess = replay(self)
 
         return self._tess
 
@@ -3950,24 +4142,24 @@ class Canvas(renpy.display.displayable.Displayable):
             rv.add_attribute(name, KIND_LENGTH[kind])
 
             if not i:
-                rv.add_attribute("a_canvas_coverage", 1)
+                rv.add_attribute("a_canvas_fringe", 4)
 
         return rv
 
-    def _build(self, scale):
+    def _build(self):
         """
-        Makes the mesh one built for `scale`, and freezes the canvas. If this fails, nothing is changed.
+        Builds the mesh, if it has not been built, and freezes the canvas. If this fails, nothing is changed.
         """
 
         cdef Tessellator tess
 
-        if self._mesh_scale == scale:
+        if self._built:
             return
 
         tess = self._tess
 
-        if tess is None or tess.scale != scale:
-            tess = replay(self, scale)
+        if tess is None:
+            tess = replay(self)
 
         mesh = tess.make_mesh(self._layout())
 
@@ -3975,7 +4167,7 @@ class Canvas(renpy.display.displayable.Displayable):
             self._placed = self._duplicate_placed()
 
         self._mesh = mesh
-        self._mesh_scale = scale
+        self._built = True
         self._frozen = True
         self._tess = None
 
@@ -4007,12 +4199,14 @@ class Canvas(renpy.display.displayable.Displayable):
         """
 
         if self.shaders:
-            return tuple(dict.fromkeys(self.shaders))
+            # A canvas that was saved can have a shader that the shader method did not check.
+            return tuple(dict.fromkeys(
+                ["renpy.canvas_fringe"] + [i for i in self.shaders if i != "-renpy.canvas_fringe"]))
 
         if self.textures:
-            return ("renpy.canvas", "renpy.canvas_texture")
+            return ("renpy.canvas_fringe", "renpy.canvas", "renpy.canvas_texture")
 
-        return ("renpy.canvas",)
+        return ("renpy.canvas_fringe", "renpy.canvas")
 
     def __getstate__(self):
         rv = super(Canvas, self).__getstate__()
@@ -4030,7 +4224,7 @@ class Canvas(renpy.display.displayable.Displayable):
     def after_setstate(self):
         self._tess = None
         self._mesh = None
-        self._mesh_scale = None
+        self._built = False
 
     def predict_shaders(self, shaders):
         renpy.gl2.gl2shadercache.predict_shader(shaders + self._shaders())
@@ -4101,7 +4295,7 @@ class Canvas(renpy.display.displayable.Displayable):
 
         # Copying drops the mesh, which never changes and so can be shared.
         rv._mesh = self._mesh
-        rv._mesh_scale = self._mesh_scale
+        rv._built = self._built
 
         return rv
 
@@ -4183,7 +4377,7 @@ class Canvas(renpy.display.displayable.Displayable):
         if not renpy.display.render.models:
             raise Exception("The Canvas displayable may only be used when model-based rendering is active.")
 
-        self._build(current_scale())
+        self._build()
 
         width, height = self._size
         rv = renpy.display.render.Render(width, height)
@@ -4206,6 +4400,9 @@ class Canvas(renpy.display.displayable.Displayable):
 
         for k, v in self.uniforms.items():
             rv.add_uniform(k, v)
+
+        # The width of the fringe the mesh was built with, which the shader needs to move its points.
+        rv.add_uniform("u_canvas_antialias", self._antialias)
 
         for k, v in self.properties.items():
             rv.add_property(k, v)

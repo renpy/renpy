@@ -6,9 +6,9 @@ Canvas Displayable
 The Canvas displayable draws lines and shapes, such as rectangles, circles,
 arcs, polygons, and bezier curves. Everything drawn on a canvas becomes part of
 a single mesh, which Ren'Py draws in one operation, so a canvas with thousands
-of shapes is drawn quickly, and stays sharp when the window is resized. A canvas
-can be drawn with flat or blended colors, with a texture, or with your own
-shaders. For example::
+of shapes is drawn quickly, and stays sharp when the window is resized or the
+canvas is zoomed. A canvas can be drawn with flat or blended colors, with a
+texture, or with your own shaders. For example::
 
     init python:
 
@@ -196,7 +196,7 @@ clicked. Text wraps at the width of the canvas.
 The shaders, uniforms, and textures given to a canvas only draw its shapes.
 Those of a :func:`Transform` that the canvas is shown in apply to what was
 added as well, as they would to the children of any displayable. A shader that
-uses ``a_canvas_coverage``, or an attribute the canvas declares, can't draw
+uses ``v_canvas_coverage``, or an attribute the canvas declares, can't draw
 text or images, so it must be given with :meth:`Canvas.shader` when anything
 has been added to the canvas.
 
@@ -210,31 +210,33 @@ multiplies the color by ``tex0``. Calling :meth:`Canvas.shader` replaces both,
 though either can be given to it by name.
 
 The edges of what's drawn are smoothed by surrounding them with a narrow
-fringe, across which the ``a_canvas_coverage`` attribute, a ``float``, goes
-from 1.0 to 0.0. It's also less than 1.0 for a line that is thinner than the
-fringe, and for a rectangle, circle, ellipse, or filled arc that is, so that
-these fade as they become too small to see. A filled polygon or bezier curve
-doesn't fade this way. The ``renpy.canvas`` shader part multiplies the color
-by it. A shader that replaces ``renpy.canvas`` should do the same to its
-own premultiplied color, or the fringe will make everything a little
-larger::
+fringe. Every canvas is also drawn with the ``renpy.canvas_fringe`` shader
+part, whatever other shaders it has been given. This part moves the vertices
+of the fringe so that it's the same number of pixels wide however large the
+canvas is drawn, and sets ``v_canvas_coverage``, a ``float`` that goes from
+1.0 to 0.0 across the fringe. It's also less than 1.0 for a line that is
+thinner than the fringe, and for a rectangle, circle, ellipse, or filled arc
+that is, so that these fade as they become too small to see. A filled polygon
+or bezier curve doesn't fade this way. The ``renpy.canvas`` shader part
+multiplies the color by it. A shader that replaces ``renpy.canvas`` should do
+the same to its own premultiplied color, in its fragment shader or in a
+vertex shader with a priority of more than 10, or the fringe will make
+everything a little larger::
 
     init python:
 
         renpy.register_shader("example.stripes", variables="""
-            in float a_canvas_coverage;
+            out float v_canvas_coverage;
             in float a_stripes;
             in vec2 a_tex_coord;
-            out float v_coverage;
             out float v_stripes;
             out vec2 v_tex_coord;
         """, vertex_300="""
-            v_coverage = a_canvas_coverage;
             v_stripes = a_stripes;
             v_tex_coord = a_tex_coord;
         """, fragment_300="""
             float stripe = step(0.5, fract(v_tex_coord.x * v_stripes));
-            fragment_color = vec4(stripe, stripe, stripe, 1.0) * v_coverage;
+            fragment_color = vec4(stripe, stripe, stripe, 1.0) * v_canvas_coverage;
         """)
 
         def striped():
@@ -245,20 +247,37 @@ larger::
             return c
 
 The `antialias` argument is the width of the fringe, in pixels of the window
-the game is drawn in. The mesh is built again when that window changes size,
-so the fringe stays that wide. The width doesn't take into account a Transform
-that zooms the canvas, or a canvas that is drawn into a texture of a different
-size, so a canvas that is zoomed in by a large amount will have soft edges. To
-avoid this, make the canvas larger, or draw at a larger size using
-:meth:`Canvas.scale`.
+the game is drawn in, or of the texture when the canvas is drawn into one. The
+fringe stays that wide when the window changes size, and when a
+:func:`Transform` zooms the canvas, so a canvas that is zoomed in keeps sharp
+edges. There are a few limits to this:
+
+* When a canvas is stretched by different amounts horizontally and vertically,
+  or is shown in perspective, the fringe is only about that wide, and is wider
+  along some edges than others.
+* A line with flat or square ends that is shorter than `antialias` units of
+  the canvas has softer edges than it should when it's zoomed in, and is
+  faint if it's also thinner than that. Draw longer lines, or use round
+  ends, for what will be zoomed.
+* Where a :tpref:`crop` or a viewport cuts through a shape, the cut can be up
+  to the width of the fringe to either side of where it should be. It can be
+  several pixels past it where it cuts through a corner sharper than about 30
+  degrees, such as the point of a narrow pie slice or the inside of a line
+  that turns back on itself.
+* When a canvas is drawn much smaller than its size, rounded corners smaller
+  than a pixel may be drawn a little too dark in colors that aren't opaque.
+
+The ``renpy.canvas_fringe`` shader part can't be removed from a canvas, and
+the ``u_canvas_antialias`` uniform it uses can't be set with
+:meth:`Canvas.uniform`. A Transform that removes the part from a canvas it
+contains makes the edges of the canvas the wrong width.
 
 Limits
 ------
 
-* A canvas that declares no attributes can have up to 8,000,000 triangles and
-  16,000,000 vertices. Declaring attributes with more than one component
-  in total, such as a ``vec2`` or two ``float`` attributes, lowers both
-  limits, to about 1,200,000 triangles and 2,400,000 vertices for a canvas
+* A canvas that declares no attributes can have about 6,700,000 triangles and
+  13,400,000 vertices. Each component of a declared attribute lowers both
+  limits, to about 1,150,000 triangles and 2,300,000 vertices for a canvas
   that declares twelve ``vec4`` attributes. A call that would go over
   either limit raises an exception, and draws nothing.
 * Coordinates, sizes, and attribute values must be finite, and no more than

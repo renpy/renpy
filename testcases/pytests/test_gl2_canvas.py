@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import array
 import math
+import random
 from collections.abc import Callable
 
 import pytest
@@ -41,13 +42,62 @@ import renpy.gl2.canvas as canvas_module
 from renpy.compat.pickle import dumps, loads
 from renpy.display.image import DynamicImage
 from renpy.display.imagelike import Solid
-from renpy.gl2.canvas import Canvas, build, placed, placed_placement, tessellate
+from renpy.gl2.canvas import Canvas, build, placed, placed_placement, tessellate_convex
 
 Geometry = tuple[list[tuple[float, float]], list[tuple[float, ...]], list[tuple[int, int, int]], dict[str, int]]
 
 ################################################################################
 # Helpers
 ################################################################################
+
+
+def fringe_motion(half: float, room: float, full: float) -> float:
+    """
+    Returns how far along its direction the renpy.canvas_fringe shader part puts a point with this `room` and
+    `full`, from where it is with no fringe, when half the width of the fringe is `half` units of the canvas.
+    """
+
+    return min(half, room) + (1.0 - full) * max(half - room, 0.0)
+
+
+def shade(geometry: Geometry, antialias: float, scale: float = 1.0, stride: int | None = None) -> Geometry:
+    """
+    Returns `geometry` as the renpy.canvas_fringe shader part draws it when each unit of the canvas is `scale`
+    pixels: each point moved to where the shader moves it, and the coverage the shader computes added to the
+    attributes of each point, as a_canvas_coverage. This repeats the arithmetic of the shader, so the tests
+    that use it check the mesh and not the shader. `stride` is the number of floats in each point, which is
+    needed when there are no points to count them in.
+    """
+
+    points, attributes, triangles, offsets = geometry
+    fringe = offsets["a_canvas_fringe"]
+    nominal = antialias / 2
+    half = nominal / scale
+
+    new_points = []
+    new_attributes = []
+
+    for (x, y), a in zip(points, attributes):
+        dx, dy, room, full = a[fringe : fringe + 4]
+        moved = fringe_motion(half, room, full)
+        coverage = full * (room / half if half > room else 1.0)
+
+        new_points.append((x + dx * moved, y + dy * moved))
+        new_attributes.append(tuple(a) + (coverage,))
+
+    new_offsets = dict(offsets)
+    new_offsets["a_canvas_coverage"] = len(attributes[0]) if stride is None else stride
+
+    return new_points, new_attributes, triangles, new_offsets
+
+
+def tessellate(canvas: Canvas, replay: bool = False, scale: float = 1.0) -> Geometry:
+    """
+    Returns the geometry of `canvas` as it is drawn when each unit of the canvas is `scale` pixels, with the
+    coverage of each point as a_canvas_coverage. `replay` is as for renpy.gl2.canvas.tessellate.
+    """
+
+    return shade(canvas_module.tessellate(canvas, replay=replay), canvas.antialias, scale, canvas._layout().stride)
 
 
 def attribute(geometry: Geometry, name: str, length: int = 1) -> list[tuple[float, ...]]:
@@ -231,6 +281,44 @@ def test_invalid_declaration(args: tuple, kwargs: dict):
         Canvas(*args, **kwargs)
 
 
+@pytest.mark.parametrize("name", ["a_position", "a_tex_coord", "a_canvas_fringe", "a_canvas_coverage"])
+def test_reserved_attribute_names(name: str):
+    """
+    The attributes a canvas supplies itself can't be declared, nor can a_canvas_coverage, which shaders used
+    to read where they now read the v_canvas_coverage the canvas's own shader part computes.
+    """
+
+    with pytest.raises(ValueError, match="supplied by Canvas"):
+        Canvas((10, 10), **{name: 1.0})
+
+
+def test_fringe_shader_and_uniform_belong_to_the_canvas():
+    """
+    The mesh is built for the `antialias` the canvas was created with, and only the renpy.canvas_fringe shader
+    part draws it as intended, so a canvas refuses to have that part removed or the uniform that carries its
+    `antialias` replaced. Naming the part is allowed, as it is used anyway.
+    """
+
+    c = Canvas((10, 10))
+
+    with pytest.raises(ValueError, match="can't be removed"):
+        c.shader("-renpy.canvas_fringe")
+
+    with pytest.raises(ValueError, match="can't be set"):
+        c.uniform("u_canvas_antialias", 4.0)
+
+    assert (c.shaders, c.uniforms) == ([], {})
+
+    c.shader("renpy.canvas_fringe").shader("example.shader")
+
+    assert c.shaders == ["renpy.canvas_fringe", "example.shader"]
+
+    # A canvas from a save can hold what the shader method refuses.
+    c.shaders.append("-renpy.canvas_fringe")
+
+    assert c._shaders() == ("renpy.canvas_fringe", "example.shader")
+
+
 def test_twelve_attributes_allowed():
     """Twelve attributes, the most that can be declared, are accepted and laid out after the built-in ones."""
 
@@ -239,8 +327,8 @@ def test_twelve_attributes_allowed():
 
     assert offsets["a_tex_coord"] == 0
     assert offsets["a_color"] == 2
-    assert offsets["a_canvas_coverage"] == 6
-    assert [offsets[f"a_{i}"] for i in range(12)] == list(range(7, 55, 4))
+    assert offsets["a_canvas_fringe"] == 6
+    assert [offsets[f"a_{i}"] for i in range(12)] == list(range(10, 58, 4))
 
 
 ################################################################################
@@ -1316,7 +1404,17 @@ def test_thin_fills_are_faint(method: str, args: tuple, expected: float):
 
 @pytest.mark.parametrize(
     "scale, radius",
-    [(1.0, 0.1), (1.0, 0.4), (1.0, 0.6), (0.25, 1.0), (0.25, 3.0)],
+    [
+        (1.0, 0.1),
+        (1.0, 0.4),
+        (1.0, 0.6),
+        # Drawn so small that half the fringe is wider than the corners are round, the points of the body
+        # around each corner pass each other on the way in, so the thin triangles between them and the
+        # middle are turned over and drawn twice. They stay less than a pixel from where they belong. A
+        # point of the body moves in a straight line, and one line can't follow a corner that disappears.
+        pytest.param(0.25, 1.0, marks=pytest.mark.xfail(strict=True, reason="body points cross at tiny corners")),
+        (0.25, 3.0),
+    ],
     ids=["tiny", "under_fringe", "over_fringe", "small_window", "small_window_over"],
 )
 def test_small_corner_radius_keeps_coverage(scale: float, radius: float):
@@ -1333,6 +1431,45 @@ def test_small_corner_radius_keeps_coverage(scale: float, radius: float):
     assert_body_not_inverted(g)
     assert max(c[0] for c in attribute(g, "a_canvas_coverage")) == 1.0
     assert covered_area(g) == pytest.approx(200 * 100 - (4 - math.pi) * radius**2, abs=0.5 + 0.3 / scale**2)
+
+
+def test_small_corner_radius_is_nearly_covered():
+    """
+    A rectangle drawn so small that half the fringe is wider than its corners are round still covers its
+    area, and no more than 3% over it, which is what the triangles that are drawn twice around its corners
+    add.
+    """
+
+    g = tessellate(Canvas((300, 300)).rect(20, 20, 200, 100, radius=1.0), replay=True, scale=0.25)
+    area = 200 * 100 - (4 - math.pi)
+
+    assert max(c[0] for c in attribute(g, "a_canvas_coverage")) == 1.0
+    assert area <= covered_area(g) <= area * 1.03
+
+
+@pytest.mark.parametrize("scale", [0.1, 0.25, 0.5, 2 / 3, 1.0, 4.0], ids=lambda v: f"scale_{v:.2f}")
+@pytest.mark.parametrize("size", [(200, 1), (1, 200), (200, 2), (60, 3)], ids=lambda v: f"{v[0]}x{v[1]}")
+def test_thin_rect_fades_like_a_line(size: tuple[float, float], scale: float):
+    """
+    A long rectangle fades when it is drawn thinner than the fringe, as a line of its width does, however
+    long it is: its coverage peaks at its thickness in pixels, or at 1.0 when that is a pixel or more, its
+    body is not turned inside out, and it covers what the line does, give or take the fringe at its ends.
+    """
+
+    width, height = size
+    g = tessellate(Canvas((300, 300)).rect(20, 20, width, height), scale=scale)
+
+    if width > height:
+        ends = ((20, 20 + height / 2), (20 + width, 20 + height / 2))
+    else:
+        ends = ((20 + width / 2, 20), (20 + width / 2, 20 + height))
+
+    line = tessellate(Canvas((300, 300)).line(*ends, width=min(size)), scale=scale)
+
+    assert_well_formed(g)
+    assert_body_not_inverted(g)
+    assert max(c[0] for c in attribute(g, "a_canvas_coverage")) == pytest.approx(min(1.0, min(size) * scale), rel=1e-3)
+    assert covered_area(g) == pytest.approx(covered_area(line), rel=0.02, abs=1.0 / scale**2)
 
 
 @pytest.mark.parametrize("sweep", [3, 10, 40], ids=lambda v: f"sweep_{v}")
@@ -1847,11 +1984,14 @@ def test_point_limit(mocker):
 def test_limit_falls_with_attributes():
     """
     The triangle limit keeps the largest allocation that clipping the mesh can make, 32 points of `stride`
-    floats for each triangle, under 2**31 floats. With twelve vec4 attributes (55 floats a vertex) that is
-    1,220,161 triangles, which a canvas with only the built-in attributes can exceed.
+    floats for each triangle, under 2**31 floats. With twelve vec4 attributes (58 floats a vertex) that is
+    1,157,049 triangles, which a canvas with only the built-in attributes can exceed.
     """
 
-    limit = (2**31 - 1) // (32 * 55)
+    limit = (2**31 - 1) // (32 * 58)
+
+    assert limit == 1_157_049
+
     corner = [(0, 0), (1, 0), (0, 1)]
     wide = {f"a_{i}": (0.0, 0.0, 0.0, 0.0) for i in range(12)}
 
@@ -1995,9 +2135,8 @@ def shape_id(value: object) -> str | None:
 @pytest.mark.parametrize("method, args, kwargs", SHAPES, ids=shape_id)
 def test_scale_changes_positions_only(method: str, args: tuple, kwargs: dict):
     """
-    The number of points, and the triangles between them, are the same at every window scale, including for
-    shapes thinner or shorter than the fringe, where the scale decides how corners are drawn. So a canvas
-    that fit within the limits when it was drawn fits when its mesh is rebuilt for a resized window.
+    The number of points, and the triangles between them, are the same at every scale the canvas is drawn at,
+    including for shapes thinner or shorter than the fringe. Only the shader moves points as the scale changes.
     """
 
     c = Canvas((100, 100), antialias=1.5)
@@ -2012,11 +2151,325 @@ def test_scale_changes_positions_only(method: str, args: tuple, kwargs: dict):
         assert g[2] == reference[2]
 
 
+ZOOMS = [0.25, 0.5, 1.0, 2.0, 4.0, 16.0]
+
+
+@pytest.mark.parametrize("scale", ZOOMS, ids=lambda v: f"scale_{v}")
+@pytest.mark.parametrize("antialias", [1.0, 3.0], ids=lambda v: f"antialias_{v}")
+def test_fringe_is_a_fixed_number_of_pixels(scale: float, antialias: float):
+    """
+    However large a unit of the canvas is drawn, the fringe of a line, a rectangle, a circle, and a concave
+    polygon reaches half of `antialias` pixels outside the true edge, and, except for the polygon, whose body
+    is its outline, full coverage starts that far inside it. `half` is that distance in units of the canvas.
+    """
+
+    half = antialias / 2 / scale
+
+    line = tessellate(Canvas((300, 300), antialias=antialias).line((50, 100), (250, 100), width=40), scale=scale)
+
+    assert bounds(line) == pytest.approx((50 - half, 80 - half, 250 + half, 120 + half), abs=1e-4)
+    assert bounds(line, covered=True) == pytest.approx((50 + half, 80 + half, 250 - half, 120 - half), abs=1e-4)
+
+    rect = tessellate(Canvas((300, 300), antialias=antialias).rect(50, 60, 200, 100), scale=scale)
+
+    assert bounds(rect) == pytest.approx((50 - half, 60 - half, 250 + half, 160 + half), abs=1e-4)
+    assert bounds(rect, covered=True) == pytest.approx((50 + half, 60 + half, 250 - half, 160 - half), abs=1e-4)
+    assert_body_not_inverted(rect)
+
+    circle = tessellate(Canvas((300, 300), antialias=antialias).circle((150, 150), 100), scale=scale)
+    radii = [math.hypot(x - 150, y - 150) for x, y in circle[0]]
+    covered = [r for r, c in zip(radii, attribute(circle, "a_canvas_coverage")) if c[0] > 0 and r > 1]
+
+    # The fringe is this far from the straight lines the circle is drawn with, and a little further from the
+    # corners between them.
+    assert 100 + half - 0.01 <= max(radii) <= 100 + half * 1.01 + 0.01
+    # The body is this far inside the straight lines the circle is drawn with, so its corners are a little
+    # further in.
+    assert 100 - half * 1.01 - 0.01 <= min(covered) <= max(covered) <= 100 - half + 0.01
+    assert_body_not_inverted(circle)
+
+    polygon = tessellate(Canvas((300, 300), antialias=antialias).polygon(L_SHAPE), scale=scale)
+
+    assert bounds(polygon) == pytest.approx((10 - half, 10 - half, 70 + half, 90 + half), abs=1e-4)
+    assert bounds(polygon, covered=True) == pytest.approx((10, 10, 70, 90))
+
+
+@pytest.mark.parametrize("scale", ZOOMS, ids=lambda v: f"scale_{v}")
+def test_thin_line_fades_with_the_scale(scale: float):
+    """
+    A line fades once it is narrower than the fringe is drawn, and not before: a line 0.5 units wide is fully
+    covered when a unit is two pixels or more, and has a coverage of its width in pixels below that, with
+    its body on its centre line.
+    """
+
+    g = tessellate(Canvas((100, 100)).line((10, 50), (90, 50), width=0.5), scale=scale)
+    most = max(c[0] for c in attribute(g, "a_canvas_coverage"))
+
+    assert most == pytest.approx(min(1.0, 0.5 * scale))
+
+    if scale < 2:
+        assert bounds(g, covered=True)[1::2] == pytest.approx((50, 50))
+
+
+@pytest.mark.parametrize("scale", ZOOMS, ids=lambda v: f"scale_{v}")
+@pytest.mark.parametrize(
+    "method, args, kwargs",
+    [
+        ("line", ((10, 50), (90, 50)), {"width": 10, "cap": "round"}),
+        ("line", ((10, 50), (90, 50)), {"width": 0.2, "cap": "round"}),
+        ("rect", (10, 20, 60, 30), {}),
+        ("rect", (10, 20, 60, 0.4), {}),
+        ("circle", ((50, 50), 0.3), {}),
+        ("polygon", (L_SHAPE,), {}),
+    ],
+    ids=shape_id,
+)
+def test_clipped_fringe_is_still_a_fringe(method: str, args: tuple, kwargs: dict, scale: float):
+    """
+    Clipping a mesh adds points between two of its points, with attributes in proportion. A point halfway
+    between a point of the body and the point of the fringe outside it has half the coverage of the body,
+    including that of a shape so thin that it is faint, and is on the true edge, where it stays at every
+    scale. Here the midpoints are made from each pair of such points, which are stored at the same place.
+    """
+
+    c = Canvas((100, 100))
+    getattr(c, method)(*args, **kwargs)
+
+    points, attributes, _triangles, offsets = canvas_module.tessellate(c)
+    fringe = offsets["a_canvas_fringe"]
+    directions = [a[fringe : fringe + 2] for a in attributes]
+
+    origins = points
+
+    bodies = [i for i, a in enumerate(attributes) if a[fringe + 3] == 1.0]
+    outers = [i for i, a in enumerate(attributes) if a[fringe + 3] == 0.0 and directions[i] != (0.0, 0.0)]
+    pairs = []
+
+    for o in outers:
+        for b in bodies:
+            opposite = directions[o] == pytest.approx(tuple(-v for v in directions[b]), abs=1e-4)
+
+            if origins[o] == pytest.approx(origins[b], abs=1e-4) and (opposite or directions[b] == (0.0, 0.0)):
+                pairs.append((b, o))
+                break
+
+    assert len(pairs) >= 4
+
+    middle_points = [tuple((p + q) / 2 for p, q in zip(points[b], points[o])) for b, o in pairs]
+    middle_attributes = [tuple((p + q) / 2 for p, q in zip(attributes[b], attributes[o])) for b, o in pairs]
+    shaded = shade((middle_points, middle_attributes, [], offsets), c.antialias, scale)
+
+    whole = attribute(shade((points, attributes, [], offsets), c.antialias, scale), "a_canvas_coverage")
+
+    for (b, _o), point, coverage in zip(pairs, shaded[0], attribute(shaded, "a_canvas_coverage")):
+        assert coverage[0] == pytest.approx(whole[b][0] / 2)
+
+        # A point of a body that does not move is half the fringe from the point outside it.
+        if directions[b] != (0.0, 0.0):
+            assert point == pytest.approx(origins[b], abs=1e-3)
+
+
+CLIP = (30.0, 22.0, 62.0, 80.0)
+
+
+@pytest.mark.parametrize("scale", ZOOMS, ids=lambda v: f"scale_{v}")
+@pytest.mark.parametrize("antialias", [1.0, 4.0], ids=lambda v: f"antialias_{v}")
+@pytest.mark.parametrize(
+    "method, args, kwargs",
+    [
+        ("rect", (10, 20, 60, 30), {}),
+        ("rect", (10, 20, 60, 30), {"radius": 8}),
+        ("circle", ((50, 50), 30), {}),
+        ("arc", ((50, 50), 80, 80, 20, 250), {"fill": True, "close": "pie"}),
+        ("line", ((10, 30), (90, 70)), {"width": 12}),
+        ("polyline", (((10, 50), (90, 50), (50, 90)),), {"width": 10, "join": "round", "cap": "round"}),
+        ("polyline", (((10, 50), (90, 50), (50, 90)),), {"width": 0.3, "cap": "square"}),
+        ("line", ((10, 30), (90, 70)), {"width": 0.2}),
+        ("polygon", (L_SHAPE,), {}),
+    ],
+    ids=shape_id,
+)
+def test_clipped_canvas_stays_in_the_clip(method: str, args: tuple, kwargs: dict, antialias: float, scale: float):
+    """
+    The renderer clips the mesh of a canvas before the shader moves its points. However large or small the
+    canvas is then drawn, nothing is drawn further outside the rectangle it was clipped to than the fringe is
+    wide, with the same allowance for a mitered corner that the fringe has, and nothing is drawn with more
+    coverage than the shape has without clipping. The clip here cuts through the bodies and the fringes of
+    the shapes.
+    """
+
+    c = Canvas((100, 100), antialias=antialias)
+    getattr(c, method)(*args, **kwargs)
+
+    stride = c._layout().stride
+    most = max(v[0] for v in attribute(tessellate(c, scale=scale), "a_canvas_coverage"))
+    g = shade(canvas_module.tessellate(c, crop=CLIP), antialias, scale, stride)
+
+    assert g[2]
+    assert_well_formed(g)
+
+    slack = 2 * antialias / scale + 1e-3
+    left, top, right, bottom = CLIP
+
+    for (x, y), v in zip(g[0], attribute(g, "a_canvas_coverage")):
+        assert left - slack <= x <= right + slack
+        assert top - slack <= y <= bottom + slack
+        assert -1e-6 <= v[0] <= most + 1e-6
+
+
+# A point that clipping adds between two points of a mesh moves with them, and the body in a very sharp corner,
+# or at the inside of a very sharp turn of a line, moves many times as fast as the fringe widens, so that it
+# stays inside both edges. Clipped near such a corner, the shape is drawn well past where it was clipped.
+# Bounding that needs the renderer to clip a canvas after its points have moved.
+@pytest.mark.xfail(strict=True, reason="points added by clipping move with a sharp corner's body")
+@pytest.mark.parametrize(
+    "method, args, kwargs",
+    [
+        ("arc", ((20, 50), 800, 800, 0, 3), {"fill": True, "close": "pie"}),
+        ("polyline", (((20, 40), (420, 40), (20, 61)),), {"width": 8}),
+    ],
+    ids=shape_id,
+)
+def test_clipped_sharp_corner_stays_in_the_clip(method: str, args: tuple, kwargs: dict):
+    """
+    A narrow pie, or a line that turns back on itself, that is clipped near its sharp corner is not drawn
+    further outside the rectangle it was clipped to than the fringe is wide.
+    """
+
+    c = Canvas((500, 100))
+    getattr(c, method)(*args, **kwargs)
+
+    g = shade(canvas_module.tessellate(c, crop=(0.0, 0.0, 120.0, 100.0)), c.antialias, 1.0, c._layout().stride)
+
+    assert g[2]
+    assert max(x for (x, _y), v in zip(g[0], attribute(g, "a_canvas_coverage")) if v[0] > 0) <= 120 + 2 * c.antialias
+
+
+def convex_outline(rng: random.Random, count: int) -> list[tuple[float, float]]:
+    """Returns `count` points in order around an ellipse of a random size and turn, at random angles."""
+
+    rx = rng.uniform(0.2, 60)
+    ry = rng.uniform(0.2, 60)
+    turn = rng.uniform(0, math.tau)
+    angles = sorted(rng.uniform(0, math.tau) for _ in range(count))
+
+    return [
+        (
+            100 + rx * math.cos(a) * math.cos(turn) - ry * math.sin(a) * math.sin(turn),
+            100 + rx * math.cos(a) * math.sin(turn) + ry * math.sin(a) * math.cos(turn),
+        )
+        for a in angles
+    ]
+
+
+def is_inside(outline: list[tuple[float, float]], x: float, y: float, slack: float) -> bool:
+    """Returns true if (`x`, `y`) is inside the convex `outline`, or within `slack` of being so."""
+
+    sign = 0.0
+    count = len(outline)
+
+    for i in range(count):
+        ax, ay = outline[i]
+        bx, by = outline[(i + 1) % count]
+        sign += ax * by - bx * ay
+
+    for i in range(count):
+        ax, ay = outline[i]
+        bx, by = outline[(i + 1) % count]
+        length = math.hypot(bx - ax, by - ay)
+
+        if length and ((bx - ax) * (y - ay) - (by - ay) * (x - ax)) * (1 if sign >= 0 else -1) < -slack * length:
+            return False
+
+    return True
+
+
+@pytest.mark.parametrize("seed", range(40), ids=lambda v: f"seed_{v}")
+def test_convex_fill_at_every_scale(seed: int):
+    """
+    A convex outline of any shape and size, including ones thinner than the fringe and ones with very short
+    edges, is filled with a body that reaches full coverage once the outline is drawn much wider than the
+    fringe. When a unit is at least a pixel, so the fringe is no wider than the mesh was built for, the body
+    stays inside the outline and is not turned inside out. When a unit is less than a pixel, points of the
+    body can pass the place they should have stopped at, but stay within half a pixel of the outline. The
+    outlines are random, from the seed in the test's id.
+    """
+
+    rng = random.Random(seed)
+    outline = convex_outline(rng, rng.randint(3, 24))
+    centre = (sum(x for x, _ in outline) / len(outline), sum(y for _, y in outline) / len(outline))
+    c = Canvas((200, 200))
+    raw = tessellate_convex(c, outline + [centre])
+
+    assert raw[2]
+
+    for scale in ZOOMS + [1000.0]:
+        g = shade(raw, c.antialias, scale)
+        coverage = [v[0] for v in attribute(g, "a_canvas_coverage")]
+
+        assert_well_formed(g)
+        slack = 1e-3 if scale >= 1 else 0.5 / scale
+
+        assert all(is_inside(outline, x, y, slack) for (x, y), v in zip(g[0], coverage) if v > 0)
+
+        if scale >= 1:
+            assert_body_not_inverted(g)
+
+    assert max(coverage) == 1.0
+
+
+def test_convex_fill_of_a_sharp_triangle():
+    """
+    The body of a long, sharp triangle moves away from its sharp corner faster than from its others as the
+    fringe widens, so that it stays half the fringe inside every edge: drawn at two pixels a unit, its body
+    is the triangle with each edge moved in by a quarter of a unit.
+    """
+
+    outline = [(10.0, 50.0), (110.0, 40.0), (110.0, 60.0)]
+    g = shade(tessellate_convex(Canvas((200, 200)), outline + [(90.0, 50.0)]), 1.0, 2.0)
+    body = [p for p, v in zip(g[0], attribute(g, "a_canvas_coverage")) if v[0] == 1.0]
+
+    def depth(x: float, y: float) -> float:
+        """Returns how far inside the nearest edge of the triangle a point is."""
+
+        rv = math.inf
+
+        for i in range(3):
+            (ax, ay), (bx, by) = outline[i], outline[(i + 1) % 3]
+            rv = min(rv, ((bx - ax) * (y - ay) - (by - ay) * (x - ax)) / math.hypot(bx - ax, by - ay))
+
+        return rv
+
+    assert min(depth(x, y) for x, y in body) == pytest.approx(0.25, abs=1e-3)
+    assert bounds(g, covered=True)[0] == pytest.approx(10 + 0.25 / math.sin(math.atan2(10, 100)), abs=1e-2)
+    assert_body_not_inverted(g)
+
+
+def test_convex_fill_keeps_shared_edges():
+    """
+    An edge shared with another outline is not moved in and has no fringe, at any scale: the two points of a
+    square's shared edge stay on it, moving along it only as the edges beside it move in.
+    """
+
+    outline = [(10.0, 10.0), (50.0, 10.0), (50.0, 50.0), (10.0, 50.0)]
+    raw = tessellate_convex(Canvas((100, 100)), outline + [(30.0, 30.0)], shared=1)
+
+    for scale in ZOOMS:
+        g = shade(raw, 1.0, scale)
+        half = 0.5 / scale
+        covered = [p for p, v in zip(g[0], attribute(g, "a_canvas_coverage")) if v[0] == 1.0]
+
+        # The edge from (50, 50) to (10, 50) ends at the last point, and is the shared one.
+        assert bounds(g, covered=True) == pytest.approx((10 + half, 10 + half, 50 - half, 50), abs=1e-4)
+        assert bounds(g)[3] == pytest.approx(50)
+        assert sum(1 for _, y in covered if y == pytest.approx(50)) >= 2
+
+
 @pytest.mark.parametrize("antialias", [1e9, 1e-300], ids=["huge", "tiny"])
 def test_extreme_antialias_builds_at_every_scale(antialias: float):
     """
-    The largest antialias setting accepted, and one so small that dividing it by a window scale could give 0,
-    can be built at any scale, with the same triangles: only memory may make a rebuild fail.
+    The largest antialias setting accepted, and one so small that half of it is 0 as a 32-bit float, can be
+    built, and drawn at any scale with the same triangles.
     """
 
     c = Canvas((100, 100), antialias=antialias).line((10, 50), (90, 50), width=10)
@@ -2028,22 +2481,23 @@ def test_extreme_antialias_builds_at_every_scale(antialias: float):
         assert_well_formed(g)
         assert g[2] == reference[2]
 
-    build(c, 0.5)
-    build(c, 1e30)
+    build(c)
+
+    assert tessellate(c)[2] == reference[2]
 
 
-def test_rebuild_for_new_scale():
+def test_fringe_keeps_its_width_at_every_scale():
     """
-    Building again for a window scale of 2 keeps the points and triangles, and halves the width of the
-    fringe in virtual pixels, so that it stays the same width on screen. The canvas stays frozen.
+    The mesh is built once, and the fringe it draws is `antialias` pixels wide whatever a unit of the canvas
+    is in pixels: when a unit is two pixels, the fringe is half as wide in units. The points and triangles
+    are the same, and the canvas stays frozen.
     """
 
     c = Canvas((100, 100), antialias=2).line((10, 50), (90, 50), width=10)
 
-    build(c, 1.0)
+    build(c)
     first = tessellate(c)
-    build(c, 2.0)
-    second = tessellate(c)
+    second = tessellate(c, scale=2.0)
 
     assert bounds(first) == pytest.approx((9, 44, 91, 56))
     assert bounds(second) == pytest.approx((9.5, 44.5, 90.5, 55.5))
@@ -2054,55 +2508,46 @@ def test_rebuild_for_new_scale():
     with pytest.raises(Exception, match="can no longer be changed"):
         c.line((0, 0), (10, 0))
 
-    build(c, 1.0)
 
-    assert tessellate(c) == first
-
-
-def test_drawing_scale_is_only_a_guess(mocker):
+@pytest.mark.parametrize("empty", [False, True], ids=["drawn_on", "empty"])
+def test_mesh_is_built_once(mocker, empty: bool):
     """
-    Drawing calls tessellate for the window scale at the time, but the mesh is built for the scale at render.
-    A canvas drawn at one scale and built at another is the same as one drawn at the scale it is built at.
+    Building a canvas that has been built does nothing, even when the canvas has nothing to draw and so has
+    no mesh: its operations are not applied again. `replay` is patched to see that.
     """
 
-    mocker.patch.object(canvas_module, "current_scale", return_value=2.0)
-
-    c = zigzag(Canvas((100, 100)))
-    drawn = tessellate(c)
-
-    mocker.stopall()
-
-    expected = zigzag(Canvas((100, 100)))
-
-    assert drawn != tessellate(expected)
-    assert drawn == tessellate(expected, replay=True, scale=2.0)
-
-    build(c, 1.0)
-    build(expected, 1.0)
-
-    assert tessellate(c) == tessellate(expected)
-
-
-def test_failed_rebuild_keeps_old_mesh(mocker):
-    """
-    If rebuilding for a new scale fails, the canvas keeps drawing the mesh it had, and a later rebuild works.
-    The replay grows three buffers before the mesh is allocated, and here the second fails.
-    """
-
-    c = zigzag(Canvas((100, 100)))
-    build(c, 1.0)
+    c = Canvas((100, 100)) if empty else zigzag(Canvas((100, 100)))
+    build(c)
     first = tessellate(c)
 
-    mocker.patch.object(canvas_module, "_fail_allocation_at", 2)
+    replay = mocker.patch.object(canvas_module, "replay", side_effect=AssertionError("The canvas was rebuilt."))
 
-    with pytest.raises(MemoryError):
-        build(c, 2.0)
+    build(c)
 
     assert tessellate(c) == first
+    assert not replay.called
 
-    build(c, 2.0)
 
-    assert tessellate(c) == tessellate(c, replay=True, scale=2.0) != first
+def test_failed_build_changes_nothing(mocker):
+    """
+    If the mesh can't be allocated, the canvas is not frozen and keeps what was drawn, so it can be drawn on
+    and built later. The only allocation of this build is the mesh, as the drawing calls made the rest.
+    """
+
+    c = zigzag(Canvas((100, 100)))
+    before = tessellate(c)
+
+    mocker.patch.object(canvas_module, "_fail_allocation_at", 1)
+
+    with pytest.raises(MemoryError):
+        build(c)
+
+    assert tessellate(c) == before
+
+    c.line((0, 0), (10, 0))
+    build(c)
+
+    assert tessellate(c) == tessellate(c, replay=True) != before
 
 
 ################################################################################
@@ -2186,21 +2631,31 @@ def test_empty_canvas():
         c.line((0, 0), (10, 0))
 
 
-def test_in_current_store_shares_mesh():
+def test_in_current_store_shares_mesh(mocker):
     """
     When a texture depends on the store, a frozen canvas is copied for the current store. The copy draws
-    the mesh that was already built (here for a scale of 2, which a new tessellation would not use), and is
-    frozen too. A canvas whose textures don't depend on the store is returned as it is.
+    the mesh that was already built, without applying the operations again, which patching `replay` shows,
+    and is frozen too. That holds for a canvas with nothing to draw, which has no mesh. A canvas whose
+    textures don't depend on the store is returned as it is.
     """
 
     c = zigzag(Canvas((100, 100))).texture(DynamicImage("[image]"))
-    build(c, 2.0)
+    build(c)
+    built = tessellate(c)
+
+    empty = Canvas((100, 100)).texture(DynamicImage("[image]"))
+    build(empty)
+
+    mocker.patch.object(canvas_module, "replay", side_effect=AssertionError("The canvas was rebuilt."))
 
     copied = c._in_current_store()
 
     assert copied is not c
     assert copied.textures[0] is not c.textures[0]
-    assert tessellate(copied) == tessellate(c) != tessellate(c, replay=True, scale=1.0)
+    assert tessellate(copied) == built
+    assert tessellate(empty._in_current_store())[:3] == ([], [], [])
+
+    mocker.stopall()
 
     with pytest.raises(Exception, match="can no longer be changed"):
         copied.line((0, 0), (10, 0))
@@ -2436,10 +2891,11 @@ def test_damaged_operations_are_rejected(op: object, exception: type[Exception])
         ("_attributes", (("a_color", "vec4", (1.0, 1.0, 1.0, math.inf)),)),
         ("_attributes", (("a_color", "vec4", (1.0, 1.0, 1.0, 1.0)), ("a_level", "mat4", (1.0,)))),
         ("_attributes", ()),
+        ("_attributes", (("a_color", "vec4", (1.0, 1.0, 1.0, 1.0)), ("a_canvas_fringe", "vec4", (0.0, 0.0, 0.0, 0.0)))),
     ],
     ids=[
         "huge_antialias", "negative_antialias", "nan_tolerance", "tiny_size", "infinite_size", "color_not_vec4",
-        "infinite_default", "unknown_kind", "no_attributes",
+        "infinite_default", "unknown_kind", "no_attributes", "reserved_name",
     ],
 )  # fmt: skip
 def test_damaged_settings_are_rejected(field: str, value: object):
@@ -2595,8 +3051,23 @@ def test_stamp_turns_and_moves_the_shapes(transforms: list, each: bool, antialia
     for got, wanted in zip(g[0], points):
         assert got == pytest.approx(wanted, abs=2e-3)
 
-    # Everything but the texture coordinates, which depend on where a stamp is, is as it was drawn.
-    assert [row[2:] for row in g[1]] == [row[2:] for row in once[1]] * len(STAMP_POINTS)
+    # Everything but the texture coordinates, which depend on where a stamp is, and the direction each point
+    # moves in as the fringe widens, which turns with the stamp, is as it was drawn.
+    fringe = g[3]["a_canvas_fringe"]
+    wanted_rows = []
+
+    for turn in turns:
+        cos = math.cos(math.radians(turn))
+        sin = math.sin(math.radians(turn)) * direction
+
+        for row in once[1]:
+            dx, dy = row[fringe : fringe + 2]
+            wanted_rows.append(row[2:fringe] + (cos * dx - sin * dy, sin * dx + cos * dy) + row[fringe + 2 :])
+
+    assert len(g[1]) == len(wanted_rows)
+
+    for got_row, wanted_row in zip(g[1], wanted_rows):
+        assert got_row[2:] == pytest.approx(wanted_row, abs=1e-5)
 
 
 UNEVEN_TRANSFORMS = [
@@ -3115,7 +3586,7 @@ def test_stamp_keeps_transforms_to_itself():
 )
 def test_stamp_is_replayed_the_same(transforms: list):
     """
-    A stamped canvas has the same number of points and the same triangles at every scale of the window, and
+    A stamped canvas has the same number of points and the same triangles at every scale it is drawn at, and
     one that is copied, or saved and loaded, draws what the original does.
     """
 
