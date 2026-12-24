@@ -107,51 +107,48 @@ screen bottom_info:
             style "l_default"
 
             left_margin (10 + INDENT)
-            right_margin (10 + INDENT)
+            right_margin (10 - INDENT)
             xfill True
             ypos 536
             yanchor 0.0
 
-            has vbox:
-                spacing 20
+            vbox:
 
-            hbox:
-                xfill True
+                spacing 10
 
                 hbox:
+                    xfill True
                     spacing INDENT
                     textbutton _("Documentation") style "l_link" action interface.OpenDocumentation()
 
                     if not interface.NO_LAUNCHER_LINKS:
                         textbutton _("Ren'Py Website") style "l_link" action OpenURL(interface.RENPY_URL)
 
-                    textbutton _("[interface.version]") style "l_link" action Jump("about")
 
-                hbox:
-                    spacing INDENT
-                    xalign 1.0
 
                     if ability.can_update:
-                        textbutton _("update") action Jump("update") style "l_link":
+                        textbutton _("Update") action Jump("update") style "l_link":
                             if persistent.has_update:
                                 text_color "#F96854"
                                 text_hover_color Color("#F96854").tint(.8)
 
-                    textbutton _("preferences") id "pref_btn" style "l_link" action Jump("preferences")
-                    textbutton _("quit") id "quit_btn" style "l_link" action Quit(confirm=False)
+                    textbutton _("Preferences") id "pref_btn" style "l_link" action Jump("preferences")
+                    textbutton _("Quit") id "quit_btn" style "l_link" action Quit(confirm=False)
 
-            if persistent.sponsor_message and not interface.NO_LAUNCHER_LINKS:
 
-                textbutton _("Ren'Py Sponsor Information"):
-                    style "l_link"
-                    text_color "#F96854"
-                    text_hover_color Color("#F96854").tint(.8)
+                hbox:
 
-                    xalign 0.0
-                    yalign 1.0
-                    yoffset -10
+                    spacing INDENT
+                    textbutton _("[interface.version]") style "l_link" action Jump("about")
 
-                    action OpenURL(interface.get_sponsor_url())
+                    if persistent.sponsor_message and not interface.NO_LAUNCHER_LINKS:
+
+                        textbutton _("Ren'Py Sponsor Information"):
+                            style "l_link"
+                            text_color "#F96854"
+                            text_hover_color Color("#F96854").tint(.8)
+
+                            action OpenURL(interface.get_sponsor_url())
 
 
 
