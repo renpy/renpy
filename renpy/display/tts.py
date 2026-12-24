@@ -363,10 +363,14 @@ def periodic():
 
 
 def is_active():
+    # A custom command runs independently of the platform backend.
+    if process is not None and process.poll() is None:
+        return True
+
     if platform_tts is not None:
         return platform_tts.is_speaking()
 
-    return process is not None
+    return False
 
 
 class LinuxTTS(object):
@@ -1183,8 +1187,7 @@ def default_tts_function(s):
     Default function which speaks messages using the platform-specific TTS object.
     """
 
-    if platform_tts is not None:
-        platform_tts.stop()
+    stop_tts()
 
     s = s.strip()
 

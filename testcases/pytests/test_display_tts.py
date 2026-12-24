@@ -451,6 +451,44 @@ def test_failed_retry_ends_pending_speech(fallback_tts, mocker, backend):
     assert not tts_module.is_active()
 
 
+def test_tts_command_activity(fallback_tts, mocker, monkeypatch):
+    """Auto-forward must wait for a custom command even when the platform backend is idle."""
+    tts, popen = fallback_tts("WindowsTTS")
+    renpy.game.preferences.self_voicing = True
+    mocker.patch.object(tts_module, "platform_tts", tts)
+    monkeypatch.setenv("RENPY_TTS_COMMAND", "speak-it")
+
+    tts_module.default_tts_function("First line")
+    popen.return_value.poll.return_value = None
+    assert tts_module.is_active()
+
+    popen.return_value.poll.return_value = 0
+    assert not tts_module.is_active()
+
+
+def test_tts_command_interrupted(mocker, monkeypatch, tmp_path):
+    """Use a silent command to check that replacing a line stops the previous one before it can overlap."""
+    mocker.patch.object(renpy.game, "preferences", SimpleNamespace(self_voicing=True))
+    mocker.patch.object(tts_module, "platform_tts", tts_module.WindowsTTS())
+    mocker.patch.object(tts_module, "process", None)
+    monkeypatch.setenv("RENPY_TTS_COMMAND", sys.executable)
+    script = tmp_path / "silent.py"
+    script.write_text("import time; time.sleep(10)")
+
+    tts_module.default_tts_function(str(script))
+    first = tts_module.process
+    try:
+        assert first.poll() is None
+        tts_module.default_tts_function(str(script))
+        assert first.poll() is not None
+        assert tts_module.is_active()
+    finally:
+        tts_module.stop_tts()
+        if first.poll() is None:
+            first.terminate()
+            first.wait()
+
+
 def test_tts_command_ends_options_before_the_text(fallback_tts, mocker, monkeypatch):
     """
     The command named by RENPY_TTS_COMMAND gets the text after "--", so a line starting with a dash isn't read as
