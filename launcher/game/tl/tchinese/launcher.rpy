@@ -588,16 +588,8 @@
     new "Ren'Py 遊戲列表"
 
     # interface.rpy:117
-    old "update"
+    old "Update"
     new "更新"
-
-    # interface.rpy:119
-    old "preferences"
-    new "設定"
-
-    # interface.rpy:120
-    old "quit"
-    new "離開"
 
     # interface.rpy:232
     old "Due to package format limitations, non-ASCII file and directory names are not allowed."

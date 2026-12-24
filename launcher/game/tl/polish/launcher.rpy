@@ -937,16 +937,8 @@
     new "Ren'Py lista gier"
 
     # game/interface.rpy:129
-    old "update"
+    old "Update"
     new "Aktualizacje"
-
-    # game/interface.rpy:131
-    old "preferences"
-    new "Preferencje"
-
-    # game/interface.rpy:132
-    old "quit"
-    new "Zamknij"
 
     # game/interface.rpy:136
     old "Ren'Py Sponsor Information"

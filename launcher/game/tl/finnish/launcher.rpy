@@ -590,16 +590,8 @@
     new "Lista Ren'Py-peleistä"
 
     # interface.rpy:117
-    old "update"
-    new "päivitä"
-
-    # interface.rpy:119
-    old "preferences"
-    new "asetukset"
-
-    # interface.rpy:120
-    old "quit"
-    new "poistu"
+    old "Update"
+    new "Päivitä"
 
     # interface.rpy:232
     old "Due to package format limitations, non-ASCII file and directory names are not allowed."

@@ -657,16 +657,8 @@
     new "Lista de juegos Ren'Py"
 
     # interface.rpy:129
-    old "update"
-    new "actualizar"
-
-    # interface.rpy:131
-    old "preferences"
-    new "ajustes"
-
-    # interface.rpy:132
-    old "quit"
-    new "salir"
+    old "Update"
+    new "Actualizar"
 
     # interface.rpy:136
     old "Ren'Py Sponsor Information"

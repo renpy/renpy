@@ -928,16 +928,8 @@
     new "Список игр Ren'Py"
 
     # interface.rpy:129
-    old "update"
-    new "обновить"
-
-    # interface.rpy:131
-    old "preferences"
-    new "настройки"
-
-    # interface.rpy:132
-    old "quit"
-    new "выйти"
+    old "Update"
+    new "Обновить"
 
     # interface.rpy:136
     old "Ren'Py Sponsor Information"

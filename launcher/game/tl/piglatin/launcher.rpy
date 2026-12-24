@@ -1086,16 +1086,8 @@ translate piglatin strings:
     new "[interface.version]"
 
     # game/interface.rpy:135
-    old "update"
-    new "updateay"
-
-    # game/interface.rpy:140
-    old "preferences"
-    new "referencespay"
-
-    # game/interface.rpy:141
-    old "quit"
-    new "uitqay"
+    old "Update"
+    new "Updateay"
 
     # game/interface.rpy:145
     old "Ren'Py Sponsor Information"

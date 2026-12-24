@@ -154,7 +154,6 @@ translate portuguese strings:
 
     # gui/game/screens.rpy:310
     old "Preferences"
-    # Automatic translation.
     new "Preferências"
 
     # gui/game/screens.rpy:314

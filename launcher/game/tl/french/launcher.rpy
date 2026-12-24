@@ -589,16 +589,8 @@
     new "Liste des jeux Ren’Py"
 
     # interface.rpy:117
-    old "update"
-    new "mise à jour"
-
-    # interface.rpy:119
-    old "preferences"
-    new "préférences"
-
-    # interface.rpy:120
-    old "quit"
-    new "quitter"
+    old "Update"
+    new "Mise à jour"
 
     # interface.rpy:232
     old "Due to package format limitations, non-ASCII file and directory names are not allowed."

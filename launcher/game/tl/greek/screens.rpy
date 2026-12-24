@@ -109,8 +109,7 @@ translate greek strings:
 
     # screens.rpy:268
     old "Prefs"
-    # Automatic translation.
-    new "Προτιμήσεις"
+    new "Επιλογές"
 
     # screens.rpy:271
     old "## This code ensures that the quick_menu screen is displayed in-game, whenever the player has not explicitly hidden the interface."
@@ -139,8 +138,7 @@ translate greek strings:
 
     # screens.rpy:318
     old "Preferences"
-    # Automatic translation.
-    new "Προτιμήσεις"
+    new "Επιλογές"
 
     # screens.rpy:322
     old "End Replay"

@@ -17,16 +17,8 @@
     new "Sobre"
 
     # game/interface.rpy:99
-    old "update"
-    new "atualizar"
-
-    # game/interface.rpy:101
-    old "preferences"
-    new "preferências"
-
-    # game/interface.rpy:102
-    old "quit"
-    new "sair"
+    old "Update"
+    new "Atualizar"
 
     # game/interface.rpy:174
     old "Yes"

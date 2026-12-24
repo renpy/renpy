@@ -1034,16 +1034,8 @@ translate persian strings:
     new "[interface.version]"
 
     # game/interface.rpy:135
-    old "update"
+    old "Update"
     new "به‌روزرسانی"
-
-    # game/interface.rpy:140
-    old "preferences"
-    new "تنظیمات"
-
-    # game/interface.rpy:141
-    old "quit"
-    new "خروج"
 
     # game/interface.rpy:145
     old "Ren'Py Sponsor Information"

@@ -656,16 +656,8 @@
     new "Senarai Permainan Ren'Py"
 
     # interface.rpy:129
-    old "update"
-    new "kemas kini"
-
-    # interface.rpy:131
-    old "preferences"
-    new "keutamaan"
-
-    # interface.rpy:132
-    old "quit"
-    new "keluar"
+    old "Update"
+    new "Kemas kini"
 
     # interface.rpy:136
     old "Ren'Py Sponsor Information"

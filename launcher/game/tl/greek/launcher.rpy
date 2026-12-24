@@ -604,16 +604,8 @@
     new "Λίστα παιχνιδιών Ren'Py"
 
     # interface.rpy:117
-    old "update"
-    new "ενημέρωση"
-
-    # interface.rpy:119
-    old "preferences"
-    new "επιλογές"
-
-    # interface.rpy:120
-    old "quit"
-    new "έξοδος"
+    old "Update"
+    new "Ενημέρωση"
 
     # interface.rpy:232
     old "Due to package format limitations, non-ASCII file and directory names are not allowed."

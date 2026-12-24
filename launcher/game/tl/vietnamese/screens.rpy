@@ -119,7 +119,7 @@ translate vietnamese strings:
 
     # screens.rpy:318
     old "Preferences"
-    new "Preferences"
+    new "Thiết lập"
 
     # screens.rpy:322
     old "End Replay"
@@ -147,7 +147,7 @@ translate vietnamese strings:
 
     # screens.rpy:336
     old "Quit"
-    new "Quit"
+    new "Thoát"
 
     # screens.rpy:350
     old "## Main Menu screen"

@@ -872,16 +872,8 @@
     new "Ren'Py Oyunlar Listesi"
 
     # interface.rpy:129
-    old "update"
-    new "güncelle"
-
-    # interface.rpy:131
-    old "preferences"
-    new "tercihler"
-
-    # interface.rpy:132
-    old "quit"
-    new "çık"
+    old "Update"
+    new "Güncelle"
 
     # interface.rpy:136
     old "Ren'Py Sponsor Information"

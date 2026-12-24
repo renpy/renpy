@@ -1078,16 +1078,8 @@ translate ukrainian strings:
     new "[interface.version]"
 
     # game/interface.rpy:135
-    old "update"
-    new "оновлення"
-
-    # game/interface.rpy:140
-    old "preferences"
-    new "налаштування"
-
-    # game/interface.rpy:141
-    old "quit"
-    new "вийти"
+    old "Update"
+    new "Оновлення"
 
     # game/interface.rpy:145
     old "Ren'Py Sponsor Information"

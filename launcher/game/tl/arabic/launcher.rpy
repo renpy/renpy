@@ -588,16 +588,8 @@
     new "قائمة ألعاب رينباي"
 
     # interface.rpy:117
-    old "update"
+    old "Update"
     new "تحديث"
-
-    # interface.rpy:119
-    old "preferences"
-    new "خيارات"
-
-    # interface.rpy:120
-    old "quit"
-    new "خروج"
 
     # interface.rpy:232
     old "Due to package format limitations, non-ASCII file and directory names are not allowed."

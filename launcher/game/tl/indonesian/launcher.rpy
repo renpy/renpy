@@ -591,16 +591,8 @@
     new "Daftar Game Ren'Py"
 
     # interface.rpy:117
-    old "update"
+    old "Update"
     new "Pembaharuan"
-
-    # interface.rpy:119
-    old "preferences"
-    new "Setting"
-
-    # interface.rpy:120
-    old "quit"
-    new "Keluar"
 
     # interface.rpy:232
     old "Due to package format limitations, non-ASCII file and directory names are not allowed."

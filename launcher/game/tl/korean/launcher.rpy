@@ -912,16 +912,8 @@
     new "렌파이 게임 목록"
 
     # game/interface.rpy:129
-    old "update"
+    old "Update"
     new "업데이트"
-
-    # game/interface.rpy:131
-    old "preferences"
-    new "환경설정"
-
-    # game/interface.rpy:132
-    old "quit"
-    new "종료"
 
     # game/interface.rpy:136
     old "Ren'Py Sponsor Information"

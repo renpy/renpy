@@ -588,16 +588,8 @@
     new "Danh sách trò chơi Ren'Py"
 
     # interface.rpy:117
-    old "update"
-    new "cập nhật"
-
-    # interface.rpy:119
-    old "preferences"
-    new "thiết lập"
-
-    # interface.rpy:120
-    old "quit"
-    new "thoát"
+    old "Update"
+    new "Cập nhật"
 
     # interface.rpy:232
     old "Due to package format limitations, non-ASCII file and directory names are not allowed."

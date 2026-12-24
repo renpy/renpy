@@ -1009,16 +1009,8 @@
     new "[interface.version]"
 
     # game/interface.rpy:131
-    old "update"
+    old "Update"
     new "更新"
-
-    # game/interface.rpy:136
-    old "preferences"
-    new "设置"
-
-    # game/interface.rpy:137
-    old "quit"
-    new "退出"
 
     # game/interface.rpy:141
     old "Ren'Py Sponsor Information"
