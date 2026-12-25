@@ -63,6 +63,13 @@ variable.
 Ren'Py includes an implementation of ML-DSA-65, a public-key signature algorithm designed to resist attacks by
 quantum computers, for use by future versions of features that sign data.
 
+Features
+--------
+
+Viewports and vpgrids with :scpref:`mousewheel` enabled scroll in proportion to
+the movement reported by devices such as trackpads on macOS. The
+:scpref:`smooth_scroll` property controls this behavior.
+
 .. _renpy-8.6.3:
 
 8.6.3
