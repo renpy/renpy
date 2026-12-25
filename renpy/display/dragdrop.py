@@ -973,8 +973,8 @@ class Drag(renpy.display.displayable.Displayable, renpy.revertable.RevertableObj
                         return rv
 
             else:
-                # Call the clicked callback.
-                if self.clicked:
+                # Call the clicked callback, unless the system canceled the touch.
+                if self.clicked and not getattr(ev, "_touch_canceled", False):
                     try:
                         rv = self.clicked(self)
                     except TypeError:

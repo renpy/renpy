@@ -763,7 +763,7 @@ Touch Events
      - As for ``FINGERDOWN``.
    * - | ``FINGERCANCELED``
        | (``SDL_EVENT_FINGER_CANCELED``)
-     - No
+     - Yes
      - As for ``FINGERDOWN``.
      - Not in pygame-ce.
    * - | ``PINCHBEGIN``

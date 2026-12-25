@@ -117,6 +117,7 @@ enabled_events: set[int] = {
     pygame.MOUSEBUTTONDOWN,
     pygame.MOUSEBUTTONUP,
     pygame.MOUSEWHEEL,
+    pygame.FINGERCANCELED,
     pygame.JOYAXISMOTION,
     pygame.JOYHATMOTION,
     pygame.JOYBALLMOTION,
@@ -3518,6 +3519,24 @@ class Interface:
                 if self.ignore_touch and ev.type == pygame.MOUSEBUTTONUP and ev.button == 1:
                     self.ignore_touch = False
                     continue
+
+                # When the system cancels a touch, such as when a web browser takes over a pinch to zoom the page,
+                # SDL releases the emulated mouse button, then queues FINGERCANCELED. Drop that release, so it
+                # doesn't click what the finger was over. A displayable that grabbed the touch still gets the
+                # release, marked as canceled, which ends the drag where the finger was. A queued press means the
+                # cancel may belong to a later touch, so the release is then treated as a lifted finger.
+                if (
+                    ev.type == pygame.MOUSEBUTTONUP
+                    and ev.button == 1
+                    and getattr(ev, "touch", False)
+                    and pygame.event.peek(pygame.FINGERCANCELED)
+                    and not pygame.event.peek(pygame.MOUSEBUTTONDOWN)
+                ):
+                    if renpy.display.focus.get_grab() is None:
+                        renpy.display.focus.mouse_handler(None, -1, -1, default=False)
+                        continue
+
+                    ev._touch_canceled = True
 
                 # During tests, ignore the user's pointer entering or leaving the window. Otherwise,
                 # the test's simulated mouse events would be treated as if the mouse were elsewhere.
