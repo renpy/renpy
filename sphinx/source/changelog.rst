@@ -42,6 +42,11 @@ Studio Code support.
 Fixes
 -----
 
+The save and load screens of new games show a save name that contains square brackets as it was written, instead of
+interpolating it, which raised an error when the brackets did not name a variable. For an existing game, add
+``substitute False`` to the ``text FileSaveName(slot)`` statement in the ``file_slots`` screen. This also stops the
+save name from being translated when it is shown.
+
 Movies whose resolution changes partway through, as some VP8 and VP9 files do, play correctly, instead of showing
 corrupted frames or crashing. This affected movies shown with a mask, and movies not stored with 4:2:0 chroma
 subsampling.

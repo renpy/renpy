@@ -1,4 +1,4 @@
-# Tests for action and bar value tooltips and mouse cursors.
+# Tests for action and bar value tooltips and mouse cursors, and for file actions.
 
 # ==============
 # == Fixtures ==
@@ -381,3 +381,22 @@ testsuite actions:
             move id "test_actions__action_button"
             run Hide("test_actions__screen")
             assert eval renpy.get_mouse_name() == "default"
+
+    testsuite file:
+        # The slot is on a page far beyond those in use, so that the test does not replace a real save.
+        before testcase:
+            $ test_actions__file_page = persistent._file_page
+
+        after testcase:
+            run Function(renpy.unlink_save, "987654-10")
+            run FilePage(test_actions__file_page)
+            run ShowMenu("main_menu")
+
+        testcase save_name_not_interpolated:
+            description "The load screen shows a save name containing square brackets as it was written."
+            run Function(renpy.save, "987654-10", extra_info="Route [test_actions__missing]")
+            run FilePage(987654)
+            run ShowMenu("load")
+            pause 0.1
+            assert screen "load"
+            assert "Route [test_actions__missing]"
