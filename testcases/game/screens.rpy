@@ -296,7 +296,7 @@ screen file_picker:
                         text "% 2s. %s" % (FileSlotName(i, columns * rows), FileTime(i, empty=_("Empty Slot.")))
 
                         # Add the save name, without interpolating it.
-                        text FileSaveName(i) substitute False
+                        text FileSaveName(i, brackets=True) substitute False
 
                     key "save_delete" action FileDelete(i)
 
