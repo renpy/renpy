@@ -636,7 +636,7 @@ screen file_slots(title):
                         text FileTime(slot, format=_("{#file_time}%A, %B %d %Y, %H:%M"), empty=_("empty slot")):
                             style "slot_time_text"
 
-                        text FileSaveName(slot):
+                        text FileSaveName(slot, brackets=True):
                             style "slot_name_text"
                             substitute False
 

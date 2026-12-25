@@ -321,17 +321,19 @@ init -1500 python:
         return json.get(key, missing)
 
 
-    def FileSaveName(name, empty="", page=None, slot=False):
+    def FileSaveName(name, empty="", page=None, slot=False, brackets=False):
         """
         :doc: file_action_function
 
         Return the save_name that was in effect when the file was saved,
         or `empty` if the file does not exist.
 
-        Square-bracket interpolations are removed from the save name, so
-        that it can be shown as text. Use
-        ``FileJson(name, "_save_name", empty="", missing="")`` to get the
-        save name as it was saved.
+        `brackets`
+            If False, the default, square-bracket interpolations are
+            removed from the save name, so that it can be shown as text.
+            If True, the save name is returned as it was saved, and
+            should be shown by a text displayable that is given the
+            ``substitute False`` property.
         """
 
         rv = FileJson(name, "_save_name", empty=None, missing=None, page=page, slot=slot)
@@ -339,7 +341,7 @@ init -1500 python:
         if rv is None:
             return empty
 
-        if isinstance(rv, str):
+        if (not brackets) and isinstance(rv, str):
             rv = renpy.substitutions.remove_interpolations(rv)
 
         return rv

@@ -522,7 +522,7 @@ game.
 
                             # The save name is shown without interpolating
                             # square brackets or translating it.
-                            text FileSaveName(i) style "large_button_text" substitute False
+                            text FileSaveName(i, brackets=True) style "large_button_text" substitute False
 
 .. _load-screen:
 
@@ -581,7 +581,7 @@ game.
 
                             # The save name is shown without interpolating
                             # square brackets or translating it.
-                            text FileSaveName(i) style "large_button_text" substitute False
+                            text FileSaveName(i, brackets=True) style "large_button_text" substitute False
 
 .. _preferences-screen:
 

@@ -102,9 +102,10 @@ Fixes
 -----
 
 :func:`FileSaveName` returns the save name with square-bracket interpolations removed, so the save and load screens
-show a save name that contains square brackets without the bracketed text, instead of interpolating it, which raised
-an error when the brackets did not name a variable. The save and load screens of new games also show the save name
-with ``substitute False``, so it is not translated there. See :ref:`incompatible-8.6.3`.
+of existing games show a save name that contains square brackets without the bracketed text, instead of interpolating
+it, which raised an error when the brackets did not name a variable. The save and load screens of new games call it with
+``brackets=True`` and show the result with ``substitute False``, so the whole save name is shown, and it is not
+translated there. See :ref:`incompatible-8.6.3`.
 
 Movies whose resolution changes partway through, as some VP8 and VP9 files do, play correctly, instead of showing
 corrupted frames or crashing. This affected movies shown with a mask, and movies not stored with 4:2:0 chroma

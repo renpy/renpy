@@ -2327,7 +2327,7 @@ to the result of assigning the arguments to those parameters. ::
             add FileScreenshot(slot)
             vbox:
                 text FileTime(slot, empty="Empty Slot.")
-                text FileSaveName(slot) substitute False
+                text FileSaveName(slot, brackets=True) substitute False
 
 
      screen save():

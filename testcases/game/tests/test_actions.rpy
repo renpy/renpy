@@ -393,9 +393,10 @@ testsuite actions:
             run ShowMenu("main_menu")
 
         testcase save_name_not_interpolated:
-            description "FileSaveName removes interpolations from a save name, and the load screen shows the result."
+            description "FileSaveName removes interpolations unless brackets is True, and the load screen shows the whole name."
             run Function(renpy.save, "987654-10", extra_info="Route[test_actions__missing] end")
             assert eval FileSaveName(10, page=987654) == "Route end"
+            assert eval FileSaveName(10, page=987654, brackets=True) == "Route[test_actions__missing] end"
             assert eval FileJson(10, "_save_name", page=987654) == "Route[test_actions__missing] end"
 
             # The text given for an empty slot comes from the game, and is returned as it is.
@@ -405,4 +406,4 @@ testsuite actions:
             run ShowMenu("load")
             pause 0.1
             assert screen "load"
-            assert "Route end"
+            assert "Route[test_actions__missing] end"
