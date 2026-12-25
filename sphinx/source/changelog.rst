@@ -152,6 +152,14 @@ current contents of the layer, instead of raising an AttributeError.
 On the web, games with many script files load faster. While loading, Ren'Py yields to the browser at most about once
 every 15 milliseconds, instead of up to twice for every script file.
 
+On the web, pinching a touchscreen zooms the page containing the game, and dragging with two fingers pans it,
+instead of the browser ignoring the gesture.
+
+A touch that the system cancels, such as one a web browser takes over to zoom the page, is not treated as a click,
+instead of activating the button under the finger or advancing dialogue. To detect this, the ``FINGERCANCELED``
+event is enabled by default, so the event methods of creator-defined displayables receive it. See
+:doc:`pygame_events`.
+
 :func:`renpy.invoke_in_new_context` restores dynamic variables when the function returns, instead of leaking them
 into the calling context, which could leave history recording off or overlays hidden after a yes/no prompt.
 

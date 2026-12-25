@@ -662,7 +662,6 @@ Input, Focus, and Events
                 pygame.FINGERDOWN,
                 pygame.FINGERMOTION,
                 pygame.FINGERUP,
-                pygame.FINGERCANCELED,
             ]
 
     The event types, and the fields each event has, are listed in
