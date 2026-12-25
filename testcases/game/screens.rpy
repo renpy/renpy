@@ -290,13 +290,13 @@ screen file_picker:
                     # Add the screenshot.
                     add FileScreenshot(i)
 
-                    # Format the description, and add it as text.
-                    $ description = "% 2s. %s\n%s" % (
-                        FileSlotName(i, columns * rows),
-                        FileTime(i, empty=_("Empty Slot.")),
-                        FileSaveName(i))
+                    vbox:
 
-                    text description
+                        # Format the slot name and time, and add them as text.
+                        text "% 2s. %s" % (FileSlotName(i, columns * rows), FileTime(i, empty=_("Empty Slot.")))
+
+                        # Add the save name, without interpolating it.
+                        text FileSaveName(i) substitute False
 
                     key "save_delete" action FileDelete(i)
 

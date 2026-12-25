@@ -650,6 +650,7 @@ screen file_slots(title):
 
                         text FileSaveName(slot):
                             style "slot_name_text"
+                            substitute False
 
                         key "save_delete" action FileDelete(slot)
 

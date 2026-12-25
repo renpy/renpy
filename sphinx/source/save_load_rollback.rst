@@ -233,8 +233,10 @@ Ren'Py save files (e.g., ``1-1.save``) are compressed archives containing:
 The metadata is stored in JSON, and so is limited to values JSON can represent, like strings, numbers, lists, and dicts.
 When using ``_save_name`` (via :var:`save_name` or ``extra_info``), special characters like
 ``[]`` or ``{}``, may cause issues if they're interpreted directly by Ren'Py’s text parser in the save/load UI,
-causing errors or unexpected rendering. Use :var:`config.save_json_callbacks` to store complex metadata safely,
-or use ``substitute False`` when displaying it as :class:`Text`.
+causing errors or unexpected rendering. :func:`FileSaveName` removes square-bracket interpolations from the name it
+returns. When displaying the name returned by :func:`FileJson`, :func:`renpy.slot_json`, or
+:func:`renpy.list_saved_games` as :class:`Text`, use ``substitute False``. Curly braces are interpreted as text tags
+in each case. Use :var:`config.save_json_callbacks` to store complex metadata safely.
 
 Traceback Saves
 ---------------

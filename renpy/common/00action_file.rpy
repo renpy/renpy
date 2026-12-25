@@ -327,9 +327,22 @@ init -1500 python:
 
         Return the save_name that was in effect when the file was saved,
         or `empty` if the file does not exist.
+
+        Square-bracket interpolations are removed from the save name, so
+        that it can be shown as text. Use
+        ``FileJson(name, "_save_name", empty="", missing="")`` to get the
+        save name as it was saved.
         """
 
-        return FileJson(name, "_save_name", empty=empty, missing=empty, page=page, slot=slot)
+        rv = FileJson(name, "_save_name", empty=None, missing=None, page=page, slot=slot)
+
+        if rv is None:
+            return empty
+
+        if isinstance(rv, str):
+            rv = renpy.substitutions.remove_interpolations(rv)
+
+        return rv
 
     def FileNewest(name, page=None, slot=False):
         """

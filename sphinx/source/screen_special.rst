@@ -515,10 +515,14 @@ game.
                         # Add the screenshot and the description to the
                         # button.
                         add FileScreenshot(i)
-                        text ( " %2d. " % i
-                               + FileTime(i, empty=_("Empty Slot."))
-                               + "\n"
-                               + FileSaveName(i)) style "large_button_text"
+
+                        vbox:
+                            text ( " %2d. " % i
+                                   + FileTime(i, empty=_("Empty Slot."))) style "large_button_text"
+
+                            # The save name is shown without interpolating
+                            # square brackets or translating it.
+                            text FileSaveName(i) style "large_button_text" substitute False
 
 .. _load-screen:
 
@@ -570,10 +574,14 @@ game.
                         # Add the screenshot and the description to the
                         # button.
                         add FileScreenshot(i)
-                        text ( " %2d. " % i
-                               + FileTime(i, empty=_("Empty Slot."))
-                               + "\n"
-                               + FileSaveName(i)) style "large_button_text"
+
+                        vbox:
+                            text ( " %2d. " % i
+                                   + FileTime(i, empty=_("Empty Slot."))) style "large_button_text"
+
+                            # The save name is shown without interpolating
+                            # square brackets or translating it.
+                            text FileSaveName(i) style "large_button_text" substitute False
 
 .. _preferences-screen:
 
