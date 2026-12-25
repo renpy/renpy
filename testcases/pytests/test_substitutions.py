@@ -200,3 +200,46 @@ def test_substitute_sees_language_changes(mocker):
 
     preferences.language = None
     assert renpy.substitutions.substitute("Item [item]", {"item": 2})[0] == "Item 2"
+
+
+################################################################################
+# remove_interpolations
+################################################################################
+
+REMOVE_INTERPOLATIONS_CASES = [
+    pytest.param("Chapter 1", "Chapter 1", id="no_brackets"),
+    pytest.param("Route [route] 100%", "Route  100%", id="one"),
+    pytest.param("[a] and [b].", " and .", id="several"),
+    pytest.param("x [a[0]] y", "x  y", id="index"),
+    pytest.param('x [d["]"]] y', "x  y", id="quoted_bracket"),
+    pytest.param("x [n!u:>5] y", "x  y", id="conversion_and_format"),
+    pytest.param("x [] y", "x  y", id="empty"),
+    pytest.param("Part [[1]", "Part [[1]", id="escaped_kept"),
+    pytest.param("[[a] [b] [[c]", "[[a]  [[c]", id="escaped_beside_interpolation"),
+    pytest.param("Route [oops", "Route oops", id="unclosed"),
+    pytest.param("A [x] B [oops", "A x] B oops", id="closed_then_unclosed"),
+    pytest.param("x [n!z] y", "x n!z] y", id="invalid_conversion"),
+]
+
+
+@pytest.mark.parametrize("text, expected", REMOVE_INTERPOLATIONS_CASES)
+def test_remove_interpolations(text, expected):
+    """
+    Interpolations are removed as the parser delimits them, and doubled brackets are kept. A string the parser
+    rejects (an unclosed bracket, or a conversion flag that does not exist) loses its left brackets instead.
+    """
+
+    assert substitutions.remove_interpolations(text) == expected
+
+
+@pytest.mark.usefixtures("substitution_config")
+@pytest.mark.parametrize("text, expected", REMOVE_INTERPOLATIONS_CASES)
+def test_remove_interpolations_result_substitutes(text, expected):
+    """
+    The result can be substituted with no variables defined, which is what a text displayable does with it:
+    nothing is looked up, and only the doubled brackets change.
+    """
+
+    rv, _ = substitutions.substitute(substitutions.remove_interpolations(text), translate=False)
+
+    assert rv == expected.replace("[[", "[")

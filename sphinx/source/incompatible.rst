@@ -50,6 +50,11 @@ as ``build.classify("*.pem", "all")``::
     init python:
         build.classify("update_mldsa.pem", None)
 
+**Save Names** :func:`FileSaveName` removes square-bracket interpolations from the save name it returns, so bracketed
+text in a save name is not shown. A game that relied on a save name like ``"Chapter [chapter]"`` being interpolated
+when it is shown should interpolate the name before saving, or show
+``FileJson(slot, "_save_name", empty="", missing="")``, which returns the save name as it was saved.
+
 
 .. _incompatible-8.6.2:
 

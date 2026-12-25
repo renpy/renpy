@@ -394,6 +394,25 @@ def substitute(s, scope=None, force=False, translate=True):
     return s, (s != old_s)
 
 
+def remove_interpolations(s):
+    """
+    Returns `s` with each square-bracket interpolation removed, so that
+    text which comes from outside the game's script, like the name of a
+    save, can be shown by a displayable that performs substitution.
+
+    A doubled left bracket is kept, so that it's still shown as a single
+    bracket. If `s` can't be parsed, all left brackets are removed from it.
+    """
+
+    if "[" not in s:
+        return s
+
+    try:
+        return "".join(lit.replace("[", "[[") for lit, _expr, _conv, _fmt in parse(s))
+    except Exception:
+        return s.replace("[", "")
+
+
 def ___(s):
     """
     :undocumented: Documented directly in the .rst.
