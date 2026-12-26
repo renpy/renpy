@@ -63,6 +63,9 @@ variable.
 Ren'Py includes an implementation of ML-DSA-65, a public-key signature algorithm designed to resist attacks by
 quantum computers, for use by future versions of features that sign data.
 
+Lint's Orphan Translations heading shows how many files have orphan translations, so it's easier to track the files
+left to fix after each run.
+
 .. _renpy-8.6.3:
 
 8.6.3
