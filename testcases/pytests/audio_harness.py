@@ -142,6 +142,13 @@ class AudioHarness:
         self.bind("SDL_ClearAudioStream", ctypes.c_bool, ctypes.c_void_p)
         self.bind("SDL_GetAudioStreamData", ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int)
         self.bind("SDL_GetError", ctypes.c_char_p)
+        self.bind("SDL_GetAudioStreamDevice", ctypes.c_uint32, ctypes.c_void_p)
+        self.bind("SDL_AudioDevicePaused", ctypes.c_bool, ctypes.c_uint32)
+        self.bind("SDL_GetNumAudioDrivers", ctypes.c_int)
+        self.bind("SDL_GetAudioDriver", ctypes.c_char_p, ctypes.c_int)
+        self.bind(
+            "RPS_pump_step", ctypes.c_int, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64), ctypes.c_int, ctypes.c_int
+        )
         self.bind("media_is_ready", ctypes.c_int, ctypes.c_void_p)
         self.bind("SDL_LockMutex", None, ctypes.c_void_p)
         self.bind("SDL_UnlockMutex", None, ctypes.c_void_p)

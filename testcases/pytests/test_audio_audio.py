@@ -20,7 +20,10 @@
 # WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 
-"""Tests for Channel: parsing partial-playback audio specs such as ``<loop 1.0>music.ogg``, and seeking."""
+"""
+Tests for Channel: parsing partial-playback audio specs such as ``<loop 1.0>music.ogg``, and seeking. Also tests
+suspend_device and resume_device, which close and reopen the audio device around the mobile background.
+"""
 
 import pytest
 
@@ -82,3 +85,39 @@ def test_seek_marks_restarted_channel_playing(mocker, channel, depth):
     channel.seek(0.25)
 
     assert channel.playing == (depth > 0)
+
+
+def test_resume_device_continues_when_device_will_not_reopen(mocker):
+    """
+    When the backend can't reopen the audio device, resume_device records the failure in the log and returns,
+    so the return to the foreground goes on without sound rather than stopping with an exception.
+
+    The backend is patched to fail, as a real device can't be made to refuse here.
+    """
+
+    mocker.patch.object(renpy.audio.audio, "pcm_ok", True)
+    mocker.patch.object(renpy.audio.audio.renpysound, "resume_device", side_effect=Exception("Device busy."))
+    write = mocker.patch.object(renpy.display.log, "write")
+    mocker.patch.object(renpy.display.log, "exception")
+
+    renpy.audio.audio.resume_device()
+
+    assert write.called
+
+
+@pytest.mark.parametrize("pcm_ok", [True, False], ids=["sound", "no-sound"])
+def test_device_functions_need_working_sound(mocker, pcm_ok):
+    """
+    suspend_device and resume_device reach the backend only when sound was initialized, as without it the
+    backend holds no device to close or reopen.
+    """
+
+    mocker.patch.object(renpy.audio.audio, "pcm_ok", pcm_ok)
+    suspend = mocker.patch.object(renpy.audio.audio.renpysound, "suspend_device")
+    resume = mocker.patch.object(renpy.audio.audio.renpysound, "resume_device")
+
+    renpy.audio.audio.suspend_device()
+    renpy.audio.audio.resume_device()
+
+    assert suspend.called == pcm_ok
+    assert resume.called == pcm_ok

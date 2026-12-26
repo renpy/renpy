@@ -274,6 +274,51 @@ def test_stable_window_geometry(steps: list[tuple[float, object]], expected: lis
 ################################################################################
 
 
+@pytest.mark.parametrize(
+    ("on_android", "expected"),
+    [
+        (True, ["pause_all", "suspend_device", "resume_device", "unpause_all"]),
+        (False, ["pause_all", "unpause_all"]),
+    ],
+    ids=["android", "other-mobile"],
+)
+def test_suspend_closes_audio_device_only_on_android(mocker, on_android: bool, expected: list[str]) -> None:
+    """
+    Going to the background on Android closes the audio device once audio is paused, and returning reopens it
+    before audio is unpaused, since Android keeps the phone awake for a device that is open, even when paused.
+    Other mobile platforms only pause and unpause.
+
+    The audio functions are replaced with recorders, as the order the interface calls them in is what is under
+    test. The android module is a mock, so no activity or wakelock is needed, and the wait for the foreground
+    returns at once.
+    """
+    interface = Interface.__new__(Interface)
+    interface.display_reset = False
+    interface.restart_interaction = False
+    interface.mobile_unlink_pending = False
+
+    calls: list[str] = []
+
+    for name in ("pause_all", "suspend_device", "resume_device", "unpause_all"):
+        mocker.patch.object(renpy.audio.audio, name, side_effect=lambda name=name: calls.append(name))
+
+    mocker.patch.object(renpy, "mobile", True)
+    mocker.patch.object(renpy, "android", on_android)
+    mocker.patch.object(core, "android", mocker.MagicMock())
+    mocker.patch.object(renpy.config, "quit_on_mobile_background", False)
+    mocker.patch.object(renpy.exports, "free_memory")
+    mocker.patch.object(core.pygame.time, "set_timer")
+    mocker.patch.object(core.pygame.event, "wait", return_value=SimpleNamespace(type=core.pygame.DIDENTERFOREGROUND))
+    mocker.patch.object(core.pygame.event, "get", return_value=[])
+    mocker.patch.object(Interface, "mobile_save")
+    mocker.patch.object(renpy.loadsave, "unlink_save")
+    mocker.patch("builtins.print")
+
+    assert interface.check_suspend(SimpleNamespace(type=core.pygame.WILLENTERBACKGROUND))
+
+    assert calls == expected
+
+
 @pytest.fixture
 def resumed(mocker) -> SimpleNamespace:
     """

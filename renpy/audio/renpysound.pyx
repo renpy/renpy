@@ -68,6 +68,8 @@ cdef extern from "renpysound_core.h":
     void RPS_pause(int channel, int pause)
     void RPS_unpause_all_at_start()
     void RPS_global_pause(int pause)
+    void RPS_suspend_device() nogil
+    int RPS_resume_device(char *message, size_t size) nogil
     void RPS_seek(int channel, double position)
     int RPS_get_pos(int channel)
     double RPS_get_duration(int channel)
@@ -261,6 +263,38 @@ def global_pause(pause):
     """
 
     RPS_global_pause(pause)
+
+
+def suspend_device():
+    """
+    Closes the audio device, so the system can release it while the game is in the background. Channels keep
+    their state, and nothing plays until :func:`resume_device` is called.
+    """
+
+    # The GIL is released because closing the device waits for its thread, which may itself be waiting for
+    # the GIL in a function set with set_generate_audio_c_function. Without the GIL, the error state that
+    # check_error reads can't be used, so this and resume_device don't call it.
+    with nogil:
+        RPS_suspend_device()
+
+
+def resume_device():
+    """
+    Reopens the audio device closed by :func:`suspend_device`. If the device can't be opened, raises an
+    exception with the reason; the mixer then runs without output and retries from :func:`periodic` and
+    :func:`video_ready` until the device opens.
+    """
+
+    cdef char message[256]
+    cdef int ok
+
+    message[0] = 0
+
+    with nogil:
+        ok = RPS_resume_device(message, sizeof(message))
+
+    if not ok:
+        raise Exception(str(message, "utf-8", "replace"))
 
 
 def seek(channel, position):
