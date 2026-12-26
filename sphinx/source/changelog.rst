@@ -9,6 +9,28 @@ Changelog (Ren'Py 7.x-)
 8.7.0
 =====
 
+Text Input
+----------
+
+The :ref:`input <sl-input>` displayable now edits text like the text boxes of other applications:
+
+* **Mouse and touch**: The mouse can select words by clicking and dragging.
+  On touch screens, dragging will scroll rather than selecting text.
+* **Keyboard**: Shift + arrow keys / Home / End selects text, as does select all (Ctrl+A, or Cmd+A on macOS).
+* The new :propref:`selection` style property determines how selected text is highlighted.
+* An input stops being editable when the player clicks elsewhere (only if the input was made
+  editable by the ``Enable`` or ``Toggle`` action in the input's value).
+* Changes can be undone and redone (Ctrl+Z and Ctrl+Y, or Cmd+Z and Cmd+Shift+Z on macOS).
+* Multiline inputs handle Up, Down, and other line movement commands.
+* The caret steps over accented letters and emojis correctly. Word movement passes over punctuation
+  as native text boxes do, and stops where Japanese text changes between kanji, hiragana, and katakana.
+* The caret is drawn over the text, so moving it no longer causes text jitter or changes how the text is shaped.
+* Caret selection supports RTL text.
+
+The new keys are ``input_select_*``, ``input_cut``, ``input_undo``,
+``input_redo``, ``input_delete_word_right``, ``input_document_start``, ``input_document_end``,
+``input_paragraph_up``, and ``input_paragraph_down``, in :doc:`config.keymap <keymap>`.
+
 Performance
 -----------
 

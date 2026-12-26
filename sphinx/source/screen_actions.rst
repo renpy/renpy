@@ -195,6 +195,25 @@ all values also include Enable(), Disable(), and Toggle() methods that return
 actions that enable, disable, and toggle editing, respectively. See also
 the :func:`DisableAllInputValues` action.
 
+An input value created with ``default=False`` is not editable until one of
+these actions makes it so. This lets the player edit text only when they request it.
+The way to do this is to put the input inside a button whose action toggles it::
+
+    screen rename():
+        default name = "Eileen"
+        default name_value = ScreenVariableInputValue("name", default=False)
+
+        button:
+            action name_value.Toggle()
+            input value name_value
+
+Clicking the button starts editing. While the input is editable, clicking the text
+moves the caret and selects text rather than clicking the button.
+A click on the rest of the button, like its padding, stops editing.
+
+An input made editable by one of these actions also stops being editable when
+the player clicks anywhere other than the input.
+
 .. include:: inc/input_value
 
 
