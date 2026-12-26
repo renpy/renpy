@@ -1043,7 +1043,9 @@ def check_orphan_translations(none_lang_identifiers, translation_identifiers):
             for node in nodes:
                 problems.append((node.filename, node.linenumber, "(id {})".format(id)))
 
-    problem_listing("Orphan Translations:", problems)
+    files = {filename for filename, _line, _message in problems}
+    header = "Orphan Translations ({} file{}):".format(len(files), "" if len(files) == 1 else "s")
+    problem_listing(header, problems)
 
 
 def check_python_warnings():
