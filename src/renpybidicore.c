@@ -1,6 +1,6 @@
 #include <Python.h>
 
-#include <fribidi/fribidi.h>
+#include <fribidi.h>
 
 #include <stdlib.h>
 
