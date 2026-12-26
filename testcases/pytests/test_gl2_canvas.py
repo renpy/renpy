@@ -377,6 +377,48 @@ def test_single_values():
     assert set(attribute(g, "a_level")[first:]) == {(0.0,)}
 
 
+@pytest.mark.parametrize(
+    "method, args, color",
+    [
+        ("line", ((0, 0), (10, 0)), ["#f00", "#00f8"]),
+        ("polyline", ([(0, 0), (10, 0), (10, 10)],), ["#f00", "#0f0", "#00f8"]),
+        ("rect", (10, 20, 60, 30), ["#000", "#f00", "#ff0", "#0f08"]),
+        ("circle", ((50, 50), 20), "#f008"),
+        ("ellipse", ((50, 50), 20, 10), "#f008"),
+        ("arc", ((50, 50), 20, 20, 0, 90), "#f008"),
+        ("polygon", ([(0, 0), (10, 0), (10, 10)],), ["#f00", "#0f0", "#00f8"]),
+        ("bezier", ([(0, 0), (10, 0), (10, 10), (20, 10)],), ["#f00", "#00f8"]),
+        ("triangles", ([(0, 0), (10, 0), (10, 10)],), ["#f00", "#0f0", "#00f8"]),
+    ],
+    ids=["line", "polyline", "rect", "circle", "ellipse", "arc", "polygon", "bezier", "triangles"],
+)
+def test_color_names_a_color(method: str, args: tuple, color: object):
+    """A drawing method given color draws what it draws when given the same value as a_color."""
+
+    named = tessellate(getattr(plain_canvas(), method)(*args, color=color))
+    plain = tessellate(getattr(plain_canvas(), method)(*args, a_color=color))
+
+    assert named == plain
+    assert (1.0, 1.0, 1.0, 1.0) not in set(attribute(named, "a_color", 4))
+
+
+def test_color_names_a_color_in_canvas_and_stamp():
+    """Canvas takes color as the default of a_color, and stamp takes it as the a_color of what it stamps."""
+
+    g = tessellate(plain_canvas(color="#00f").line((0, 0), (1, 0)))
+    assert set(attribute(g, "a_color", 4)) == {(0.0, 0.0, 1.0, 1.0)}
+
+    with pytest.raises(TypeError):
+        plain_canvas(color="#00f", a_color="#00f")
+
+    brush = plain_canvas().circle((0, 0), 12)
+    g = tessellate(plain_canvas().stamp(brush, [(20, 30)], color="#0f0"))
+    assert set(attribute(g, "a_color", 4)) == {(0.0, 1.0, 0.0, 1.0)}
+
+    with pytest.raises(TypeError):
+        plain_canvas().stamp(brush, [(20, 30)], color="#0f0", a_color="#0f0")
+
+
 @pytest.mark.parametrize("antialias", [0, 1], ids=["aliased", "antialiased"])
 @pytest.mark.parametrize("join", ["miter", "bevel", "round"])
 @pytest.mark.parametrize("cap", ["butt", "square", "round"])
@@ -422,11 +464,12 @@ def test_per_point_values_on_stroke(antialias: float, join: str, cap: str):
         ({"a_pair": [(1, 2), (3, 4, 5)]}, ValueError),
         ({"a_missing": 1.0}, ValueError),
         ({"bogus": 1.0}, TypeError),
+        ({"color": "#f00", "a_color": "#f00"}, TypeError),
     ],
     ids=[
         "malformed_color", "color_name", "three_numbers_for_color", "string_for_float", "nan", "too_large", "nan_for_bool", "infinity_for_bool",
         "too_few_per_point", "too_many_per_point", "color_for_vec2", "too_many_vec2", "wrong_vec2_length",
-        "undeclared_attribute", "unknown_keyword",
+        "undeclared_attribute", "unknown_keyword", "color_and_a_color",
     ],
 )  # fmt: skip
 def test_invalid_attribute_values(kwargs: dict, exception: type[Exception]):

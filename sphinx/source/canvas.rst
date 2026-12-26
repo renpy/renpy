@@ -16,9 +16,9 @@ texture, or with your own shaders. For example::
             c = Canvas((200, 200))
 
             # The track, and then the part of it that is filled.
-            c.circle((100, 100), 80, fill=False, width=12, a_color="#444")
+            c.circle((100, 100), 80, fill=False, width=12, color="#444")
             c.arc((100, 100), 80, 80, -90, -90 + 360 * fraction, width=12,
-                cap=Canvas.ROUND, a_color="#0c8")
+                cap=Canvas.ROUND, color="#0c8")
 
             return c
 
@@ -56,6 +56,9 @@ At most 12 attributes can be declared. ``a_color`` can be declared to change
 its default, which is opaque white. A shader that uses an attribute must
 declare it with the type given here.
 
+``color`` is another name for ``a_color``, wherever an attribute can be given,
+so ``color="#f00"`` draws in red. Only one of the two can be given at a time.
+
 Each method that draws takes the attributes as keyword arguments. A method
 that draws a shape uses the default of each attribute it's not given, while
 :meth:`Canvas.stamp` leaves an attribute it's not given as it was drawn. An
@@ -69,7 +72,7 @@ for each point of a line or each corner of a rectangle, which are blended
 between those points::
 
     # A line that fades out along its length.
-    c.line((0, 50), (200, 50), width=4, a_color=["#fff", "#fff0"])
+    c.line((0, 50), (200, 50), width=4, color=["#fff", "#fff0"])
 
 Texture Coordinates
 -------------------
@@ -122,7 +125,7 @@ the one mesh::
                 (0, 20), (-6, 6), (-20, 0), (-6, -6) ])
 
             c = Canvas((1280, 720))
-            c.stamp(star, points, a_color=colors)
+            c.stamp(star, points, color=colors)
 
             return c
 
@@ -170,7 +173,7 @@ possible to use the same coordinates for the shapes and for their labels::
                 c.text(str(i), (-8, i), anchor=(1.0, 0.5), size=14)
 
             for i, value in enumerate(values):
-                c.rect(20 + 60 * i, 0, 40, value, a_color="#0c8")
+                c.rect(20 + 60 * i, 0, 40, value, color="#0c8")
                 c.text(str(value), (40 + 60 * i, value + 4), anchor=(0.5, 1.0), size=14)
 
             return c

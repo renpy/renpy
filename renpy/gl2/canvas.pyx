@@ -3134,6 +3134,20 @@ def is_single_value(kind, value):
     return False
 
 
+def rename_color(kwargs):
+    """
+    Replaces the `color` keyword argument in `kwargs`, which is another name for a_color, with a_color.
+    """
+
+    if "color" not in kwargs:
+        return
+
+    if "a_color" in kwargs:
+        raise TypeError("color is another name for a_color, so only one of them can be given.")
+
+    kwargs["a_color"] = kwargs.pop("color")
+
+
 def declare_attribute(name, value):
     """
     Returns the (name, kind, default) that declares the attribute `name` with the default `value`.
@@ -3358,8 +3372,9 @@ class Canvas(renpy.display.displayable.Displayable):
         tolerance less than 0.01 is treated as 0.01.
 
     Keyword arguments beginning with ``a_`` declare attributes that are supplied to shaders for each vertex.
-    The value is the default value of the attribute, and determines its type. Other keyword arguments
-    are properties, as with other displayables.
+    The value is the default value of the attribute, and determines its type. ``color`` is another name
+    for ``a_color``, here and in the methods that draw. Other keyword arguments are properties, as with
+    other displayables.
 
     All methods except :meth:`copy` return the canvas, making it possible to chain calls.
     """
@@ -3427,6 +3442,7 @@ class Canvas(renpy.display.displayable.Displayable):
     #     The renpy.display.model.Texture objects, shader names, uniforms, and GL properties used to draw.
 
     def __init__(self, size, tex_coords="canvas", antialias=1.0, tolerance=0.25, **kwargs):
+        rename_color(kwargs)
         declared = {k: kwargs.pop(k) for k in list(kwargs) if k.startswith("a_")}
 
         super(Canvas, self).__init__(**kwargs)
@@ -4018,6 +4034,8 @@ class Canvas(renpy.display.displayable.Displayable):
         and gives it to :meth:`add` with the other arguments, which are described there. ::
 
             canvas.text("Sales", (200, 10), anchor=(0.5, 0.0), size=18, color="#000")
+
+        As `properties` are those of the Text, ``color`` here is the color of the text, not ``a_color``.
         """
 
         self._check_mutable()
@@ -4056,6 +4074,8 @@ class Canvas(renpy.display.displayable.Displayable):
 
         kinds = {name: kind for name, kind, _default in self._attributes}
         rv = []
+
+        rename_color(attrs)
 
         for name, value in attrs.items():
             if name not in kinds:
