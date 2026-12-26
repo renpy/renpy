@@ -1475,6 +1475,31 @@ def unpause_all():
         renpysound.global_pause(0)
 
 
+def suspend_device():
+    """
+    Closes the audio device, so the system can release it while the game is in the background.
+    """
+
+    if pcm_ok:
+        renpysound.suspend_device()
+
+
+def resume_device():
+    """
+    Reopens the audio device closed by suspend_device. If it can't be opened, this logs the reason and returns,
+    and the sound system keeps time without output and retries on its own.
+    """
+
+    if not pcm_ok:
+        return
+
+    try:
+        renpysound.resume_device()
+    except Exception:
+        renpy.display.log.write("Could not reopen the audio device. Playing without sound.")
+        renpy.display.log.exception()
+
+
 def sample_surfaces(rgb, rgba):
     if not renpysound:
         return

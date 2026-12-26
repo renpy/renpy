@@ -67,6 +67,9 @@ Fixed a crash that occasionally occured while stopping a movie.
 On the web, an audio file that can't be opened plays nothing, instead of freezing the browser tab. This affected
 browsers that use the wasm decoder (see :var:`config.webaudio_required_types`), such as Safari.
 
+On Android, a game that goes to the background releases the audio device, instead of keeping it open, which prevented
+the phone or tablet from sleeping and drained the battery.
+
 :func:`im.Blur` correctly blurs small images, and images cropped with :func:`im.Crop`, instead of reading and
 writing memory outside the image, which could crash the game or blur the wrong pixels. Very large blur radii are
 capped at 4096.

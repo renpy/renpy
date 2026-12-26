@@ -2162,6 +2162,12 @@ class Interface:
 
         renpy.audio.audio.pause_all()
 
+        if renpy.android:
+            # A paused device stays open, and Android keeps the phone awake for an open device.
+            print("Closing audio device.")
+
+            renpy.audio.audio.suspend_device()
+
         print("Disabling periodic events.")
 
         pygame.time.set_timer(PERIODIC, 0)
@@ -2232,6 +2238,9 @@ class Interface:
         self.mobile_unlink_time = get_time() + MOBILE_UNLINK_DELAY
 
         pygame.time.set_timer(PERIODIC, PERIODIC_INTERVAL)
+
+        if renpy.android:
+            renpy.audio.audio.resume_device()
 
         renpy.audio.audio.unpause_all()
 

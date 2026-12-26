@@ -331,9 +331,44 @@ struct Channel *channels = NULL;
 SDL_AudioSpec audio_spec;
 
 /*
- * The audio stream.
+ * The audio stream the mixer supplies through callback(). It exists from
+ * RPS_init to RPS_quit, and is bound to audio_device while that is open.
  */
 SDL_AudioStream *audio_stream;
+
+/*
+ * Protects the device state below. It may be held while the stream is locked,
+ * but must never be taken while LOCK_AUDIO or LOCK_NAME is held. A device is
+ * never closed while LOCK_AUDIO is held, since closing joins the device
+ * thread, which locks the stream.
+ */
+static SDL_Mutex *device_mutex = NULL;
+
+/* The logical device audio_stream is bound to, or 0 when the device is closed. */
+static SDL_AudioDeviceID audio_device = 0;
+
+/*
+ * 1 from RPS_init or RPS_resume_device until RPS_suspend_device or RPS_quit.
+ * While this is 1 and audio_device is 0, the device could not be opened, and
+ * pump_device stands in for it.
+ */
+static int device_wanted = 0;
+
+/* The pause state last requested through RPS_global_pause. */
+static int global_paused = 0;
+
+/* The time, in SDL_GetTicksNS nanoseconds, up to which pump_device has consumed audio. */
+static Uint64 pump_ns = 0;
+
+/* The time of the next attempt to reopen the device. */
+static Uint64 retry_ns = 0;
+
+/* How long pump_device waits between attempts to reopen the device, in nanoseconds. */
+#define DEVICE_RETRY_NS 1000000000ULL
+Uint64 RPS_device_retry_ns = DEVICE_RETRY_NS;
+
+/* The most frames pump_device requests from the stream at once. */
+#define PUMP_CHUNK_FRAMES 1024
 
 static int ms_to_samples(int ms) {
     return ((long long) ms) * audio_spec.freq / 1000;
@@ -1129,6 +1164,229 @@ void RPS_pause(int channel, int pause) {
 }
 
 
+/*
+ * Opens the default playback device and binds audio_stream to it, applying
+ * global_paused before the bind so the callback can't run early. The caller
+ * must hold device_mutex. Returns 1 on success. On failure, returns 0 with
+ * no device open, and the reason in the `size` bytes at `message`, if that
+ * isn't NULL.
+ */
+static int open_device(char *message, size_t size) {
+    SDL_AudioDeviceID device = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &audio_spec);
+    const char *reason = NULL;
+
+    if (device == 0) {
+        reason = SDL_GetError();
+    } else {
+        SDL_AudioSpec spec;
+        int sample_frames = 0;
+
+        if (global_paused) {
+            SDL_PauseAudioDevice(device);
+        }
+
+        /* SDL reports success when it opens a default device that was
+         * disconnected, but once such a device has been closed, nothing
+         * plays or consumes its audio. A device with no buffer is one. */
+        if (! SDL_GetAudioDeviceFormat(device, &spec, &sample_frames)) {
+            reason = SDL_GetError();
+        } else if (sample_frames <= 0) {
+            reason = "The audio device is disconnected.";
+        } else if (! SDL_BindAudioStream(device, audio_stream)) {
+            reason = SDL_GetError();
+        }
+    }
+
+    if (reason) {
+        /* Copy the message before closing the device, which may replace it. */
+        if (message) {
+            SDL_strlcpy(message, reason, size);
+        }
+
+        if (device != 0) {
+            SDL_CloseAudioDevice(device);
+        }
+
+        return 0;
+    }
+
+    audio_device = device;
+    return 1;
+}
+
+/*
+ * Closes the device, if it is open, which stops the callback and leaves
+ * audio_stream unbound. The caller must hold device_mutex, and must not hold
+ * LOCK_AUDIO.
+ */
+static void close_device(void) {
+    if (audio_device) {
+        SDL_CloseAudioDevice(audio_device);
+        audio_device = 0;
+    }
+}
+
+/*
+ * Closes the audio device, so the system can release it while the game is in
+ * the background. The channels and audio_stream are kept.
+ *
+ * Call this and RPS_resume_device without the GIL, as closing waits for the
+ * device thread. For that reason, unlike the other RPS functions, neither
+ * uses the error state that RPS_get_error reports, which the GIL protects.
+ */
+void RPS_suspend_device(void) {
+    if (! initialized) {
+        return;
+    }
+
+    SDL_LockMutex(device_mutex);
+    device_wanted = 0;
+    close_device();
+    SDL_UnlockMutex(device_mutex);
+}
+
+/*
+ * Reopens the audio device after RPS_suspend_device. Returns 1 on success. If
+ * the device can't be opened, returns 0 with the reason in the `size` bytes
+ * at `message`, and pump_device runs the mixer and retries until it can.
+ *
+ * Succeeds without doing anything if the device is already wanted, so a
+ * repeated call does not retry or report again, or if the mixer isn't
+ * initialized.
+ */
+int RPS_resume_device(char *message, size_t size) {
+    if (! initialized) {
+        return 1;
+    }
+
+    int ok = 1;
+
+    SDL_LockMutex(device_mutex);
+
+    if (! device_wanted) {
+        device_wanted = 1;
+
+        if (! audio_device && ! open_device(message, size)) {
+            Uint64 now = SDL_GetTicksNS();
+            pump_ns = now;
+            retry_ns = now + RPS_device_retry_ns;
+            ok = 0;
+        }
+    }
+
+    SDL_UnlockMutex(device_mutex);
+
+    return ok;
+}
+
+/*
+ * Decides how many frames pump_device should consume at time `now`, given
+ * that it has consumed audio up to `*consumed_ns`, which this updates. Times
+ * are in nanoseconds, and `freq` is in frames per second.
+ *
+ * While paused, no frames are consumed and no time accumulates. Otherwise,
+ * at most a quarter second is consumed, with any longer gap dropped, and
+ * time too short to make a whole frame is carried to the next call.
+ */
+int RPS_pump_step(Uint64 now, Uint64 *consumed_ns, int paused, int freq) {
+    if (paused || freq <= 0 || now <= *consumed_ns) {
+        *consumed_ns = now;
+        return 0;
+    }
+
+    Uint64 elapsed = now - *consumed_ns;
+    Uint64 limit = (Uint64) freq / 4;
+
+    /* Checked before multiplying, as a long gap would overflow. */
+    if (elapsed >= 250000000ULL) {
+        *consumed_ns = now;
+        return (int) limit;
+    }
+
+    Uint64 frames = elapsed * (Uint64) freq / 1000000000ULL;
+
+    /* Round the consumed time up, so that rounding never yields extra frames. */
+    *consumed_ns += (frames * 1000000000ULL + (Uint64) freq - 1) / (Uint64) freq;
+
+    return (int) frames;
+}
+
+/*
+ * Stands in for the audio device while it is wanted but could not be opened:
+ * retries the open every RPS_device_retry_ns, and otherwise pulls from
+ * audio_stream as much audio as real time has passed and discards it, which
+ * runs callback() so that channels and movies keep advancing.
+ *
+ * This skips its work when device_mutex is busy, so that a thread holding the
+ * GIL never waits for one that is closing the device.
+ */
+static void pump_device(void) {
+    static Uint8 buffer[PUMP_CHUNK_FRAMES * 8 * sizeof(float)];
+
+    if (! initialized) {
+        return;
+    }
+
+    if (! SDL_TryLockMutex(device_mutex)) {
+        return;
+    }
+
+    if (! device_wanted || audio_device) {
+        SDL_UnlockMutex(device_mutex);
+        return;
+    }
+
+    Uint64 now = SDL_GetTicksNS();
+
+    if (now >= retry_ns) {
+        if (open_device(NULL, 0)) {
+            SDL_UnlockMutex(device_mutex);
+            return;
+        }
+
+        /* Read the clock again, as a failed open may have taken a while. */
+        now = SDL_GetTicksNS();
+        retry_ns = now + RPS_device_retry_ns;
+    }
+
+    SDL_AudioSpec spec;
+
+    if (! SDL_GetAudioStreamFormat(audio_stream, NULL, &spec)) {
+        pump_ns = now;
+        SDL_UnlockMutex(device_mutex);
+        return;
+    }
+
+    int frame_size = SDL_AUDIO_FRAMESIZE(spec);
+    int chunk_frames = PUMP_CHUNK_FRAMES;
+
+    if (frame_size <= 0 || frame_size > (int) sizeof(buffer)) {
+        pump_ns = now;
+        SDL_UnlockMutex(device_mutex);
+        return;
+    }
+
+    if (chunk_frames * frame_size > (int) sizeof(buffer)) {
+        chunk_frames = sizeof(buffer) / frame_size;
+    }
+
+    int frames = RPS_pump_step(now, &pump_ns, global_paused, spec.freq);
+
+    while (frames > 0) {
+        int request = min(frames, chunk_frames) * frame_size;
+
+        if (SDL_GetAudioStreamData(audio_stream, buffer, request) != request) {
+            /* The stream gave an error or ran short, so don't try to catch up. */
+            pump_ns = now;
+            break;
+        }
+
+        frames -= request / frame_size;
+    }
+
+    SDL_UnlockMutex(device_mutex);
+}
+
 /**
  * Starts and stops the SDL audio playback.
  */
@@ -1136,9 +1394,15 @@ void RPS_global_pause(int pause) {
     int i;
 
     if (pause) {
-        SDL_PauseAudioStreamDevice(audio_stream);
-    } else {
-        /* Keep the callback stopped while the channel states are updated. */
+        /* Stop the device and the pump before the channel states change. */
+        SDL_LockMutex(device_mutex);
+        global_paused = 1;
+
+        if (audio_device) {
+            SDL_PauseAudioDevice(audio_device);
+        }
+
+        SDL_UnlockMutex(device_mutex);
     }
 
     LOCK_AUDIO();
@@ -1155,7 +1419,20 @@ void RPS_global_pause(int pause) {
     UNLOCK_AUDIO();
 
     if (!pause) {
-        SDL_ResumeAudioStreamDevice(audio_stream);
+        SDL_LockMutex(device_mutex);
+
+        /* Time spent paused is not played. A repeated unpause leaves the time alone. */
+        if (global_paused) {
+            pump_ns = SDL_GetTicksNS();
+        }
+
+        global_paused = 0;
+
+        if (audio_device) {
+            SDL_ResumeAudioDevice(audio_device);
+        }
+
+        SDL_UnlockMutex(device_mutex);
     }
 }
 
@@ -1492,6 +1769,9 @@ int RPS_video_ready(int channel) {
     struct Channel *c;
     int rv;
 
+    /* Movies are timed by the audio played, so keep it moving each frame. */
+    pump_device();
+
     if (check_channel(channel)) {
         return 1;
     }
@@ -1547,7 +1827,17 @@ void RPS_init(int freq, int stereo, int samples, int status, int equal_mono, int
         return;
     }
 
+    device_mutex = SDL_CreateMutex();
+    if (device_mutex == NULL) {
+        SDL_DestroyMutex(name_mutex);
+        name_mutex = NULL;
+        error(SDL_ERROR);
+        return;
+    }
+
     if (! SDL_Init(SDL_INIT_AUDIO)) {
+        SDL_DestroyMutex(device_mutex);
+        device_mutex = NULL;
         SDL_DestroyMutex(name_mutex);
         name_mutex = NULL;
         error(SDL_ERROR);
@@ -1557,7 +1847,7 @@ void RPS_init(int freq, int stereo, int samples, int status, int equal_mono, int
     audio_spec.freq = freq;
     audio_spec.format = SDL_AUDIO_F32;
     audio_spec.channels = stereo;
-    // callback and userdata are passed to SDL_OpenAudioDeviceStream
+    // The callback is set on the stream below.
 
     if (samples > 0) {
         char samples_string[32];
@@ -1568,20 +1858,57 @@ void RPS_init(int freq, int stereo, int samples, int status, int equal_mono, int
         SDL_ResetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES);
     }
 
-    audio_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &audio_spec, callback, NULL);
+    /* The device and the stream are opened separately, rather than with
+     * SDL_OpenAudioDeviceStream, so that RPS_suspend_device can close the
+     * device and keep the stream. The device starts paused, so the callback
+     * doesn't run until media_init has. */
+    SDL_AudioSpec device_spec;
+    SDL_AudioDeviceID device = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &audio_spec);
+
+    audio_stream = NULL;
+
+    if (device != 0) {
+        SDL_PauseAudioDevice(device);
+
+        if (SDL_GetAudioDeviceFormat(device, &device_spec, NULL)) {
+            audio_stream = SDL_CreateAudioStream(&audio_spec, &device_spec);
+        }
+    }
+
+    if (audio_stream != NULL) {
+        if (! SDL_SetAudioStreamGetCallback(audio_stream, callback, NULL) || ! SDL_BindAudioStream(device, audio_stream)) {
+            SDL_DestroyAudioStream(audio_stream);
+            audio_stream = NULL;
+        }
+    }
+
     if (audio_stream == NULL) {
         /* SDL_Init succeeded, so undo the subsystem before a caller retries
-         * with another driver (for example, the dummy driver). */
+         * with another driver (for example, the dummy driver). Closing the
+         * device and quitting the subsystem leave SDL's error message alone. */
+        if (device != 0) {
+            SDL_CloseAudioDevice(device);
+        }
+
         SDL_QuitSubSystem(SDL_INIT_AUDIO);
+        SDL_DestroyMutex(device_mutex);
+        device_mutex = NULL;
         SDL_DestroyMutex(name_mutex);
         name_mutex = NULL;
         error(SDL_ERROR);
         return;
     }
 
+    audio_device = device;
+    device_wanted = 1;
+    global_paused = 0;
+    pump_ns = 0;
+    retry_ns = 0;
+    RPS_device_retry_ns = DEVICE_RETRY_NS;
+
     media_init(audio_spec.freq, status, equal_mono);
 
-    SDL_ResumeAudioStreamDevice(audio_stream);
+    SDL_ResumeAudioDevice(audio_device);
 
     linear_fades = linear_fades_;
 
@@ -1598,9 +1925,12 @@ void RPS_quit() {
 
     int i;
 
-    LOCK_AUDIO();
-    SDL_PauseAudioStreamDevice(audio_stream);
-    UNLOCK_AUDIO();
+    /* Closing the device stops the callback. It may already be closed, by
+     * RPS_suspend_device or because it could not be reopened. */
+    SDL_LockMutex(device_mutex);
+    device_wanted = 0;
+    close_device();
+    SDL_UnlockMutex(device_mutex);
 
     for (i = 0; i < num_channels; i++) {
         RPS_stop(i);
@@ -1610,6 +1940,8 @@ void RPS_quit() {
     audio_stream = NULL;
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
 
+    SDL_DestroyMutex(device_mutex);
+    device_mutex = NULL;
     SDL_DestroyMutex(name_mutex);
     name_mutex = NULL;
 
@@ -1657,6 +1989,8 @@ static void handle_synchro_start() {
 /* This must be called frequently, to take care of deallocating dead
  * streams. */
 void RPS_periodic() {
+
+    pump_device();
 
     LOCK_NAME();
     handle_synchro_start();
