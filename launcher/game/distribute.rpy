@@ -1960,9 +1960,14 @@ fix_dlc("renios", "renios")
             reporter.info(_("Recompiling all rpy files into rpyc files..."))
             project.launch([ "compile", "--keep-orphan-rpyc" ], wait=True)
 
-        files = [
-            fn + "c" for fn in project.script_files()
-            if fn.startswith("game/") and project.exists(fn + "c")]
+        files = []
+        for fn in project.script_files():
+            if not fn.startswith("game/"):
+                continue
+
+            compiled = fn[:-7] + ".rpyc" if fn.endswith("_ren.py") else fn + "c"
+            if project.exists(compiled):
+                files.append(compiled)
         len_files = len(files)
 
         if not files:
