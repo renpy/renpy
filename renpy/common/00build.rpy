@@ -563,6 +563,9 @@ init -1500 python in build:
         if "_ssl" not in sys.modules:
             excludes.extend([
                 ( "lib/**/_ssl.*", None),
+
+                # The OpenSSL TLS library, which only _ssl uses. (hashlib uses libcrypto.)
+                ( "lib/**/libssl*", None),
             ])
 
         if game_only_update:
