@@ -237,6 +237,8 @@ testsuite play_game:
         advance until screen "choice"
         click "Bars" raw
         advance until screen "choice"
+        click "Text inputs" raw
+        advance until screen "choice"
         click "Viewports" raw
         advance until screen "choice"
         click "Imagemaps" raw

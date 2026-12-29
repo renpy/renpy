@@ -24,6 +24,39 @@ versions of Ren'Py.
 The undocumented ``renpy.tfd`` module is planned to be removed in mid-2027.
 
 
+.. _incompatible-8.7.0:
+
+8.7.0
+-----
+
+**Text Input** The input displayable now supports selecting text with the
+mouse and keyboard. This changes some existing behavior:
+
+* If an editable input is inside a button, a mouse click or drag is used by the
+  input, and is not passed to the button. A button whose action is an input
+  value's ``Toggle`` action is still toggled by a click outside the input.
+* If a player clicks outside of an input that is not editable by default
+  (e.g. page name in save/load screens), the input stops being editable.
+  Previously, it stayed editable until toggled off or until Enter was pressed.
+* On touch screens, dragging is always handled by scrolling and text is not selected.
+* In a multiline input, Home and End move to the start and end of the
+  displayed line, rather than of all the text. Ctrl+Home and Ctrl+End
+  (``input_document_start`` and ``input_document_end``) move to the start and
+  end of the text. Likewise, Cmd+Backspace on macOS (``input_delete_full``)
+  deletes to the start of the displayed line, rather than of all the text.
+* Pasting into a multiline input keeps line breaks.
+* The caret is drawn over the text, with the height of the line, rather
+  than placed between the characters. A wide `caret` no longer moves the
+  text after it, and the text is no longer split at the caret, so kerning
+  and the joining of Arabic letters do not change as the caret moves.
+* Text hidden by the `mask` property, like a password, is not copied to the
+  clipboard.
+* The Shift+Delete, Ctrl+A, Ctrl+X, Ctrl+Y, and Ctrl+Z keys, and their macOS
+  equivalents, are used by an editable input. A game that uses these keys
+  for something else while an input is shown can remove them from the
+  ``input_`` entries of :doc:`config.keymap <keymap>`.
+
+
 .. _incompatible-8.6.3:
 
 8.6.3

@@ -98,6 +98,7 @@ init label _errorhandling:
         prefer_emoji True
         shaper "harfbuzz"
         reading_order None
+        selection Solid("#3399ff66")
 
         # Window properties
         background None

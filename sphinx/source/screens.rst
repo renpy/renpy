@@ -870,6 +870,8 @@ the user presses return, the text will be returned by the
 interaction. (When the screen is invoked through ``call screen``, the result
 will be placed in the ``_return`` variable.)
 
+The hotkeys are set by the ``input_`` entries of :doc:`config.keymap <keymap>`.
+
 The input statement takes no parameters, and the following properties:
 
 .. screen-property:: value
@@ -877,7 +879,9 @@ The input statement takes no parameters, and the following properties:
     An :ref:`input value <input-values>` object that this input uses.
     InputValue objects determine where the default value is taken from,
     what happens when the text is changed, what happens when enter is
-    pressed, and if the text is editable by default.
+    pressed, and if the text is editable by default. See
+    :ref:`input-values` for how to make an input editable only when the
+    player clicks a button.
 
     This should not be given at the same time as `default` and `changed`.
 
@@ -906,8 +910,9 @@ The input statement takes no parameters, and the following properties:
 
 .. screen-property:: copypaste
 
-    If True, it becomes possible to copy and paste
-    into this input. (By default, disabled.)
+    If True, it becomes possible to copy, cut, and paste into this input.
+    (By default, disabled.) Copying with no text selected copies all of the text.
+    Text hidden by `mask` is never copied.
 
 .. screen-property:: prefix
 
@@ -936,7 +941,7 @@ The input statement takes no parameters, and the following properties:
 
     If true, it becomes possible to move caret on the next line
     using keyboard (Shift+Enter by default,
-    can be changed by modifying config.keymap['input_next_line']).
+    can be changed by modifying ``config.keymap['input_next_line']``).
 
 .. screen-property:: action
 

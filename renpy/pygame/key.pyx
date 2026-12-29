@@ -100,6 +100,17 @@ def stop_text_input():
 
     SDL_StopTextInput(main_window.window)
 
+def clear_composition():
+    """
+    Closes the input method's composition, dropping the text being composed,
+    without stopping text input.
+    """
+
+    if main_window is None:
+        raise error("No window has been created.")
+
+    SDL_ClearComposition(main_window.window)
+
 def text_input_active():
     if main_window is None:
         raise error("No window has been created.")

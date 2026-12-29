@@ -167,6 +167,7 @@ init -1800:
         slow_abortable False
         ruby_line_leading 0
         ruby_style style.ruby_text
+        selection Solid("#3399ff66")
         altruby_style style.altruby_text
         # hyperlink_functions is set in 00defaults.rpy
         hinting True

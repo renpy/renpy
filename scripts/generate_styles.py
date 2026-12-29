@@ -190,6 +190,7 @@ style_properties: dict[str, None | str] = {
     "right_padding": None,
     "ruby_line_leading": None,
     "ruby_style": None,
+    "selection": "renpy.easy.displayable_or_none",
     "shaper": None,
     "size": None,
     "size_group": None,
