@@ -320,7 +320,7 @@ visual novel.
 
 **macOS**
 
-* Version: 10.10+
+* Version: 10.15+ on Intel, 11.0+ on Apple Silicon
 * CPU: 2.0 Ghz 64-bit Intel-compatible or M1+
 * RAM: 2.0 GB
 * Graphics: OpenGL 3.0
