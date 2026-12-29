@@ -113,8 +113,10 @@ init -1500 python in build:
         ( "lib/py2-*/", None),
         ( "lib/python3.9/", None),
         ( "lib/python3.11/", None),
+        ( "lib/python3.12/", None),
         ( "lib/py*-windows-*/libpython3.9.dll", None),
         ( "lib/py*-windows-*/libpython3.11.dll", None),
+        ( "lib/py*-windows-*/libpython3.12.dll", None),
 
         # Windows patterns.
         ( "lib/py*-windows-i686/**", "windows_i686"),

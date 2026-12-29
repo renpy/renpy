@@ -164,7 +164,7 @@ These are the changes that break real games. Check each one that applies.
 
 ## Conventions
 
-- Python 3.12 only ([pyproject.toml](pyproject.toml)); Ruff line length 120;
+- Python 3.15 only ([pyproject.toml](pyproject.toml)); Ruff line length 120;
   Many files still start with `from __future__ ...` and `from renpy.compat import ...` lines; keep
   them in files that have them and match the file's existing style. Do not reformat files.
 - Preserve existing line wrapping and indentation in Ren'Py documentation, including

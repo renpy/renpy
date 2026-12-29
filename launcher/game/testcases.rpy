@@ -98,7 +98,8 @@
 
                     paths = archive.namelist() + [i.name for i in files.files]
                     for path in paths:
-                        if any(part in ("python3.9", "python3.11", "libpython3.9.dll", "libpython3.11.dll")
+                        if any(part in ("python3.9", "python3.11", "python3.12",
+                                        "libpython3.9.dll", "libpython3.11.dll", "libpython3.12.dll")
                                for part in path.split("/")):
                             raise Exception("Old Python runtime in {}: {}".format(variant, path))
 
