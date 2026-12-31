@@ -21,7 +21,6 @@
 
 init python:
     import random
-    import codecs
     import re
     import sys
 
@@ -171,9 +170,8 @@ init python:
         lines.
         """
 
-        f = codecs.open(filename, "rb", "utf-8")
-        data = f.read()
-        f.close()
+        with open(filename, "r", encoding="utf-8", newline="") as f:
+            data = f.read()
 
         # The result.
         rv = [ ]
@@ -279,7 +277,7 @@ init python:
 
         filename = os.path.join(project.current.path, "game/options.rpy")
 
-        with codecs.open(filename + ".new", "wb", "utf-8") as out:
+        with open(filename + ".new", "w", encoding="utf-8", newline="") as out:
 
             for l in list_logical_lines(filename):
 
@@ -309,7 +307,7 @@ init python:
         changed = False
 
         try:
-            with codecs.open(filename + ".new", "wb", "utf-8") as out:
+            with open(filename + ".new", "w", encoding="utf-8", newline="") as out:
                 lines = list_logical_lines(filename)
 
                 lines = theme_data.THEME_SCREEN_OPERATIONS[current_theme](lines)

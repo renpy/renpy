@@ -22,7 +22,6 @@
 from __future__ import unicode_literals
 
 import os
-import codecs
 import re
 import math
 import textwrap
@@ -126,7 +125,7 @@ class CodeGenerator(object):
         if not os.path.exists(template):
             return False
         else:
-            with codecs.open(template, "r", "utf-8") as f:
+            with open(template, "r", encoding="utf-8", newline="") as f:
                 self.lines = [i.rstrip().replace("\ufeff", "") for i in f]
 
             return True
@@ -261,7 +260,7 @@ class CodeGenerator(object):
             if not self.p.skip_backup:
                 os.rename(target, bfn)
 
-        with codecs.open(target, "w", "utf-8") as f:
+        with open(target, "w", encoding="utf-8", newline="") as f:
             f.write("\ufeff")
 
             for l in self.lines:
