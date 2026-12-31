@@ -540,6 +540,84 @@ def test_relative_import_binds_and_tracks_constness(store: Store, statement: str
         renpy.python.initialized_store_dicts.discard(child)
 
 
+def test_relative_import_may_rebind_a_builtin_name(store: Store):
+    """
+    A relative import that binds a name the engine's own bookkeeping could be tempted to use, here `globals`, still
+    succeeds: the code that tracks constness after the import does not look that name up in the store.
+    """
+
+    child = f"{store.name}.child"
+    renpy.python.create_store(child)
+
+    try:
+        store.run("from . import child as globals\n")
+
+        assert store.values["globals"] is sys.modules[child]
+
+    finally:
+        del renpy.python.store_dicts[child]
+        del renpy.python.store_modules[child]
+        del sys.modules[child]
+        renpy.python.initialized_store_dicts.discard(child)
+
+
+@pytest.mark.parametrize(
+    "package_globals, module_name, has_path, has_spec",
+    [({}, "", True, False), ({"__package__": None}, ".module", False, False), ({}, ".module.deeper", False, True)],
+    ids=["no-package-in-a-package", "package-is-none-in-a-module", "spec-names-the-package"],
+)
+@pytest.mark.filterwarnings("ignore:can't resolve package:ImportWarning")
+def test_relative_import_without_a_package_uses_the_name(
+    store: Store, package_globals: dict[str, None], module_name: str, has_path: bool, has_spec: bool
+):
+    """
+    Script Python run in globals that are not a store, and have no `__package__` or a None one, resolves a
+    relative import as Python does: against the parent its `__spec__` gives, or without one against `__name__`,
+    which names the package itself when there is a `__path__` and a module inside the package otherwise. The
+    import binds the name and tracks its constness, where it used to raise after binding it.
+
+    Python warns that it had to fall back on `__name__`, which is the case being tested.
+    """
+
+    child = f"{store.name}.child"
+    renpy.python.create_store(child)
+
+    short_name = store.name.removeprefix("store.")
+    declared = f"{short_name}.child.VALUE"
+    imported = f"{short_name}{module_name}.VALUE"
+
+    module_globals: dict[str, object] = {
+        "__name__": store.name + module_name,
+        "_renpy_exports": renpy.exports,
+        **package_globals,
+    }
+
+    if has_path:
+        module_globals["__path__"] = []
+
+    if has_spec:
+        # The name is then of no use in finding the package, being two levels below it.
+        module_globals["__spec__"] = types.SimpleNamespace(parent=store.name)
+
+    try:
+        renpy.python.store_dicts[child]["VALUE"] = 7
+        renpy.pyanalysis.const(declared)
+
+        code = py_compile("from .child import VALUE\n", "exec", filename=FILENAME, cache=False)
+        renpy.python.py_exec_bytecode(code, globals=module_globals)
+
+        assert module_globals["VALUE"] == 7
+        assert imported in renpy.pyanalysis.constants
+
+    finally:
+        renpy.pyanalysis.constants.discard(declared)
+        renpy.pyanalysis.constants.discard(imported)
+        del renpy.python.store_dicts[child]
+        del renpy.python.store_modules[child]
+        del sys.modules[child]
+        renpy.python.initialized_store_dicts.discard(child)
+
+
 def test_import_from_default_store_tracks_constness(store: Store):
     """
     A constant of the default store imported into another store, as `from store import` or, from a store directly

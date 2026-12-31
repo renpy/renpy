@@ -908,7 +908,8 @@ class WrapNode(ast.NodeTransformer):
 
         # name of the module we're importing from
         if node.level:
-            # A relative import is resolved against the importing store's package, which is known when it runs.
+            # A relative import is resolved against the package of the globals it runs in, known only then.
+            # resolve_import finds those globals itself, as the import may have rebound any name used here.
             resolve_import = ast.Attribute(
                 value=ast.Attribute(
                     value=ast.Name(id="_renpy_exports", ctx=ast.Load()), attr="pyanalysis", ctx=ast.Load()
@@ -918,9 +919,8 @@ class WrapNode(ast.NodeTransformer):
             )
 
             relative_name = ast.Constant("." * node.level + (node.module or ""))
-            package = ast.Name(id="__package__", ctx=ast.Load())
 
-            args.append(ast.Call(func=resolve_import, args=[relative_name, package], keywords=[]))
+            args.append(ast.Call(func=resolve_import, args=[relative_name], keywords=[]))
         else:
             args.append(ast.Constant(node.module))
 
@@ -1003,7 +1003,7 @@ class CompileCache:
     swapped every utter_restart.
     """
 
-    BYTECODE_VERSION = 1
+    BYTECODE_VERSION = 2
     "The version of the bytecode cache."
 
     OLD_BYTECODE_FILE: Final = "cache/bytecode.rpyb"

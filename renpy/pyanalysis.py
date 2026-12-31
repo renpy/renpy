@@ -25,6 +25,8 @@ from renpy.compat import PY2, basestring, bchr, bord, chr, open, pystr, range, r
 
 import builtins
 import importlib.util
+import sys
+from typing import Any
 
 import renpy
 from renpy.python import py_compile
@@ -257,12 +259,31 @@ def pure(fn):
     return fn
 
 
-def resolve_import(name: str, package: str) -> str:
+def resolve_import(name: str) -> str:
     """
     Returns the absolute name of the module a relative import of `name` (such as "." or "..other") refers to,
-    when made from a module in `package`. This is called by code compiled from `from . import name` statements,
-    after the import has succeeded, to give import_from the module's name.
+    when made by the module-level code that calls this. This is called by code compiled from
+    `from . import name` statements, after the import has succeeded, to give import_from the module's name.
+
+    The package is found in the caller's globals as Python's import statement finds it: `__package__`, then the
+    parent of `__spec__`, then `__name__`, less its last component when the globals have no `__path__`. The
+    globals are taken from the caller's frame, since script Python is free to give `globals` another meaning.
     """
+
+    module_globals: dict[str, Any] = sys._getframe(1).f_globals
+
+    package = module_globals.get("__package__")
+
+    if package is None:
+        spec = module_globals.get("__spec__")
+
+        if spec is not None:
+            package = spec.parent
+        else:
+            package = module_globals["__name__"]
+
+            if "__path__" not in module_globals:
+                package = package.rpartition(".")[0]
 
     return importlib.util.resolve_name(name, package)
 
