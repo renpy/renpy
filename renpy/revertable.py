@@ -274,7 +274,8 @@ class RevertableDict(dict):
 
     # https://peps.python.org/pep-0584 methods
     def __or__(self, other):
-        if not isinstance(other, dict):
+        # A frozendict is not a dict. Its reflected operator would return a dict that is not revertable.
+        if not isinstance(other, (dict, frozendict)):
             return NotImplemented
         rv = RevertableDict(self)
         rv.update(other)

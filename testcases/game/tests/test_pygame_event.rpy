@@ -43,8 +43,9 @@ testsuite pygame_event:
     testcase main_window_event_pickles:
         description "An event carrying the main window can be pickled, as when a displayable that stored it is saved, and unpickles with the main window."
 
-        $ import pickle
-        $ pygame_event__pickled = pickle.loads(pickle.dumps(pygame_event__convert(renpy.pygame.KEYDOWN, key=renpy.pygame.K_a, windowID=renpy.pygame.event._get_main_window_id())))
+        # The pickle module is reached through renpy, since a module imported into the store would keep later
+        # testcases from saving.
+        $ pygame_event__pickled = renpy.compat.pickle.loads(renpy.compat.pickle.dumps(pygame_event__convert(renpy.pygame.KEYDOWN, key=renpy.pygame.K_a, windowID=renpy.pygame.event._get_main_window_id())))
         assert eval pygame_event__pickled.window is renpy.pygame.display.get_window()
         assert eval pygame_event__pickled.key == renpy.pygame.K_a
 

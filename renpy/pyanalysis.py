@@ -58,6 +58,7 @@ pure_functions = {
     "filter",
     "float",
     "format",
+    "frozendict",
     "frozenset",
     "getattr",
     "hasattr",
@@ -558,7 +559,9 @@ class Analysis(object):
         if node is None:
             return GLOBAL_CONST
 
-        # PY3: see if there are new node types.
+        # The expression nodes have been reviewed through Python 3.15. One that is not handled below is NOT_CONST.
+
+        # ast.TemplateStr is NOT_CONST, as a Template is compared by identity.
 
         if isinstance(node, ast.Constant):
             return GLOBAL_CONST

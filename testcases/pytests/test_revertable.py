@@ -115,3 +115,77 @@ def test_zero_and_invalid_widths_do_not_consume_randomness(rng, recorded, checkp
 
     assert recorded == []
     assert not checkpoint_context.force_checkpoint
+
+
+# Methods of each base type that RevertableList, RevertableDict, and RevertableSet may inherit unchanged, because they
+# neither mutate the object nor return a new container of the base type that script code would go on to mutate.
+INHERITED_METHODS: dict[type, set[str]] = {
+    list: {"__class_getitem__", "__contains__", "__iter__", "__len__", "__reversed__", "count", "index"},
+    dict: {
+        "__class_getitem__",
+        "__contains__",
+        "__getitem__",
+        "__iter__",
+        "__len__",
+        "__reversed__",
+        "fromkeys",
+        "get",
+        "items",
+        "keys",
+        "values",
+    },
+    # The reflected operators are inherited, so `set | RevertableSet` gives a plain set. That is long-standing behavior.
+    set: {
+        "__class_getitem__",
+        "__contains__",
+        "__iter__",
+        "__len__",
+        "__rand__",
+        "__ror__",
+        "__rsub__",
+        "__rxor__",
+        "isdisjoint",
+        "issubset",
+        "issuperset",
+    },
+}
+
+
+@pytest.mark.parametrize(
+    "revertable, base",
+    [
+        (renpy.revertable.RevertableList, list),
+        (renpy.revertable.RevertableDict, dict),
+        (renpy.revertable.RevertableSet, set),
+    ],
+    ids=["list", "dict", "set"],
+)
+def test_every_base_method_is_wrapped_or_reviewed(revertable: type, base: type):
+    """
+    Every method of list, dict, and set is either overridden by its revertable class or listed as safe to inherit.
+
+    A mutating method that is inherited unchanged would alter the object without logging it for rollback. A Python
+    release that adds a method to one of these types fails this test until the method is wrapped or added to
+    INHERITED_METHODS. Methods that object also has are skipped, since they are not container operations.
+    """
+
+    unreviewed = set(dir(base)) - set(dir(object)) - set(vars(revertable)) - INHERITED_METHODS[base]
+
+    assert unreviewed == set()
+
+
+def test_dict_union_with_frozendict_is_revertable(mocker):
+    """
+    `RevertableDict | frozendict` gives a RevertableDict with both sets of keys.
+
+    frozendict is not a dict subclass, so a union that only recognizes dict falls through to frozendict's reflected
+    operator, which returns a plain dict that rollback does not track. The log is replaced because the fixture's log
+    has no table of mutated objects.
+    """
+
+    mocker.patch.object(renpy.game, "log", SimpleNamespace(mutated={}))
+
+    result = renpy.revertable.RevertableDict(a=1) | frozendict(b=2)
+
+    assert type(result) is renpy.revertable.RevertableDict
+    assert result == {"a": 1, "b": 2}

@@ -24,6 +24,28 @@ versions of Ren'Py.
 The undocumented ``renpy.tfd`` module is planned to be removed in mid-2027.
 
 
+.. _incompatible-8.7.0:
+
+8.7.0
+-----
+
+**Python 3.15** Ren'Py uses Python 3.15, so the Python in a game and the Python modules it includes need to work
+with that version. Among other changes, Python 3.13 removed several modules from its standard library.
+
+**Lazy Imports** The ``lazy import`` and ``lazy from`` statements that Python 3.15 adds are errors in Ren'Py script,
+which is the Python in ``.rpy`` and ``_ren.py`` files. A lazily imported name can't be saved until it is first used.
+For the same reason, making an import lazy with ``__lazy_modules__``, ``__lazy_import__``, or Python's
+``-X lazy_imports`` option isn't supported in a store. Python modules that a game imports can use lazy imports.
+
+**Variable Annotations** An annotation of a variable at the top level of a store, as in ``$ points: int = 0``, is
+evaluated when the store's ``__annotations__`` is read, so one that names something undefined raises an error then,
+and not when the statement runs. Only annotations made during the init phase are reported; an annotated assignment
+that runs later just assigns the variable. Annotations in classes and functions are unchanged.
+
+**New Python Builtins** ``frozendict`` and ``sentinel`` are builtin names in Python 3.15, so lint reports a
+``define`` or ``default`` statement that replaces one of them.
+
+
 .. _incompatible-8.6.3:
 
 8.6.3

@@ -39,6 +39,7 @@ import types
 import warnings
 import weakref
 import zlib
+from collections.abc import Callable
 from typing import Any, Final, Literal
 
 import renpy
@@ -89,6 +90,17 @@ class StoreModule(object):
     def __init__(self, d):
         object.__setattr__(self, "__dict__", d)
 
+    @property
+    def __annotations__(self) -> dict[str, object]:
+        """
+        The annotations given to this store's variables during the init phase, evaluated each time this is read.
+
+        Evaluating an annotation that names something undefined raises NameError. This takes precedence over a
+        variable of the same name in the store, which a save made on Python 3.12 can contain.
+        """
+
+        return {name: thunk() for name, thunk in list(self.__dict__.annotations.items())}
+
     def __setattr__(self, key, value):
         self.__dict__[key] = value
 
@@ -121,12 +133,19 @@ class StoreDict(dict):
         # end of the init phase.
         self.ever_been_changed = set()
 
+        self.annotations: dict[str, Callable[[], object]] = {}
+        """
+        Maps each variable annotated at the top level of this store during the init phase to a function that
+        evaluates its annotation. This is an attribute, not an item, so it is not saved or rolled back.
+        """
+
     def reset(self):
         """
         Called to reset this to its initial conditions.
         """
 
         self.ever_been_changed = set()
+        self.annotations = {}
         self.clear()
         self.old = DictItems(self)
 
@@ -347,6 +366,27 @@ def reset_store_changes(name):
     sd.begin()
 
 
+def annotate_store(store_name: str, variable: str, thunk: Callable[[], object]):
+    """
+    Records the annotation of `variable` in the store named `store_name`, if the init phase is still running.
+
+    Script Python calls this in place of each top-level annotated assignment (see WrapNode.visit_AnnAssign), so
+    that the objects Python creates for module annotations never enter a store, where they would be saved.
+    Annotations made after the init phase are ignored. So are those made by code whose `__name__` is not a store.
+
+    `thunk`
+        A function that evaluates the annotation. It is called when the store's `__annotations__` is read.
+    """
+
+    if clean_store_backup is not None:
+        return
+
+    sd = store_dicts.get(store_name)
+
+    if sd is not None:
+        sd.annotations[variable] = thunk
+
+
 def mark_changed(name: str, variable: str):
     """
     :undocumented:
@@ -459,10 +499,78 @@ def find_starred_match_patterns(node):
     return visitor.vars
 
 
+def raise_lazy_import(node: ast.Import | ast.ImportFrom):
+    """
+    Raises the SyntaxError that rejects the lazy import `node`.
+
+    A lazy import leaves a proxy in the store until the name is first used. The proxy can't be pickled, so it would
+    break saving, and it is not resolved when read as an attribute of the store.
+
+    The location is that of `node` in the text being compiled. py_compile adds the filename and the offset of that
+    text in its file.
+    """
+
+    raise SyntaxError(
+        "lazy imports are not supported in Ren'Py script",
+        (None, node.lineno, node.col_offset + 1, None, node.end_lineno, (node.end_col_offset or 0) + 1),
+    )
+
+
+def check_annotation(node: ast.AnnAssign) -> None:
+    """
+    Raises the SyntaxError Python gives for an annotation that contains something an annotation may not, such as
+    a yield or an assignment expression. WrapNode calls this before it moves a store-level annotation into a
+    lambda, where Python would accept these.
+
+    The error's filename is left unset, for py_compile to fill in.
+    """
+
+    target = ast.copy_location(ast.Name(id="_", ctx=ast.Store()), node)
+    statement = ast.copy_location(ast.AnnAssign(target=target, annotation=node.annotation, simple=1), node)
+
+    try:
+        # The real compile repeats any warning, with the right location.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            compile(ast.Module(body=[statement], type_ignores=[]), "<annotation>", "exec", 0, True)
+    except SyntaxError as e:
+        e.filename = None
+        raise
+
+
+def list_index_parts(index: ast.expr) -> list[ast.expr]:
+    """
+    Returns the expressions Python evaluates, in order, for the index of an annotated subscript that isn't
+    assigned (`a[i, j:k]: T`): each bound of a slice and each element of a tuple, but not the tuple itself.
+    """
+
+    if isinstance(index, ast.Slice):
+        return [i for i in (index.lower, index.upper, index.step) if i is not None]
+
+    if isinstance(index, ast.Tuple):
+        return [part for elt in index.elts for part in list_index_parts(elt)]
+
+    return [index]
+
+
 class WrapNode(ast.NodeTransformer):
-    def __init__(self):
+    """
+    Rewrites the AST of script Python so that it works with rollback and saving. A new one is used for each
+    compile, since it tracks where in the code it is.
+
+    `hide`
+        True if the code will be wrapped in a function by wrap_hide.
+    """
+
+    def __init__(self, hide: bool = False):
         # Do we call `renpy.pyanalysis.import_from` when importing stuff?
         self.call_import_from = True
+
+        self.hide: bool = hide
+        "True if the top level of the code being compiled is the body of a function, rather than of a store."
+
+        self.annotated: set[str] = set()
+        "The names with a store-level annotation seen so far, which a later global statement may not name."
 
     def wrap_generator(self, node):
         """
@@ -627,9 +735,67 @@ class WrapNode(ast.NodeTransformer):
         node = self.generic_visit(node)  # type: ignore
         return self.wrap_starred_assign(node, node.targets)
 
+    def visit_Global(self, node: ast.Global):
+        # Python rejects this, but can't once visit_AnnAssign has replaced the annotation.
+        if self.call_import_from and not self.hide:
+            for name in node.names:
+                if name in self.annotated:
+                    raise SyntaxError(
+                        f"annotated name '{name}' can't be global",
+                        (None, node.lineno, node.col_offset + 1, None, node.end_lineno, (node.end_col_offset or 0) + 1),
+                    )
+
+        return node
+
     def visit_AnnAssign(self, node: ast.AnnAssign):
+        store_level = self.call_import_from and not self.hide
+
+        if store_level:
+            check_annotation(node)
+
         node = self.generic_visit(node)  # type: ignore
-        return self.wrap_starred_assign(node, [node.target])
+
+        # Inside a class or function, including a hide block, Python's own handling of the annotation is right.
+        if not store_level:
+            return self.wrap_starred_assign(node, [node.target])
+
+        # At the top level of a store, Python would store an __annotate__ function and a __conditional_annotations__
+        # set in the store, where they would be saved. Instead, assign without the annotation, and hand an annotation
+        # Python would have recorded (one on a plain name) to annotate_store, unevaluated.
+        rv: list[ast.stmt] = []
+
+        if node.value is not None:
+            rv.append(ast.Assign(targets=[node.target], value=node.value))
+
+        elif isinstance(node.target, (ast.Attribute, ast.Subscript)):
+            # Python evaluates the object of an annotated attribute or subscript that isn't assigned, and then
+            # the parts of a subscript's index, without subscripting.
+            rv.append(ast.Expr(value=node.target.value))
+
+            if isinstance(node.target, ast.Subscript):
+                rv.extend(ast.Expr(value=i) for i in list_index_parts(node.target.slice))
+
+        if node.simple and isinstance(node.target, ast.Name):
+            self.annotated.add(node.target.id)
+
+            annotate_store = ast.Attribute(
+                value=ast.Attribute(value=ast.Name(id="_renpy_exports", ctx=ast.Load()), attr="python", ctx=ast.Load()),
+                attr="annotate_store",
+                ctx=ast.Load(),
+            )
+
+            thunk = ast.Lambda(
+                args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]),
+                body=node.annotation,
+            )
+
+            args = [ast.Name(id="__name__", ctx=ast.Load()), ast.Constant(node.target.id), thunk]
+            rv.append(ast.Expr(value=ast.Call(func=annotate_store, args=args, keywords=[])))
+
+        for i in rv:
+            ast.copy_location(i, node)
+
+        return rv or ast.copy_location(ast.Pass(), node)
 
     def visit_For(self, node):
         node = self.generic_visit(node)
@@ -714,7 +880,19 @@ class WrapNode(ast.NodeTransformer):
 
         return node
 
+    # Without this, annotations and imports in an async function would be treated as the store's.
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_Import(self, node: ast.Import):
+        if node.is_lazy:
+            raise_lazy_import(node)
+
+        return node
+
     def visit_ImportFrom(self, node):
+        if node.is_lazy:
+            raise_lazy_import(node)
+
         if not self.call_import_from:
             return node
 
@@ -823,7 +1001,7 @@ class CompileCache:
     "The name of bytecode cache file used to store the bytecode cache."
 
     # Change this to force a recompile of Python when required.
-    MAGIC_NUMBER: Final = importlib.util.MAGIC_NUMBER + b"_2026-08-30"
+    MAGIC_NUMBER: Final = importlib.util.MAGIC_NUMBER + b"_2026-12-30"
     "Magic number used to invalidate the bytecode cache that is invalid for the current version of Ren'Py."
 
     type ItemKey = tuple[
@@ -1199,7 +1377,7 @@ def py_compile(
             if indented:
                 tree.body = tree.body[0].body
 
-            tree = wrap_node.visit(tree)
+            tree = WrapNode(hide=mode == "hide").visit(tree)
 
             if mode == "hide":
                 wrap_hide(tree)
@@ -1243,8 +1421,14 @@ def py_compile(
         except Exception:
             pass
 
+        if e.filename is None:
+            e.filename = filename
+
         if e.lineno is not None:
             e.lineno += line_offset
+
+        if e.end_lineno is not None:
+            e.end_lineno += line_offset
 
         raise
 

@@ -52,6 +52,23 @@ A transform can choose which properties it inherits from the transform it replac
 ``inherit zoom, matrixcolor`` keeps the old zoom and color while every other property starts at its default, and
 ``inherit None`` inherits nothing.
 
+Python 3.15
+-----------
+
+Ren'Py uses Python 3.15 on all platforms. For what is new in Python since 3.12, see:
+
+* `What's New in Python 3.13 <https://docs.python.org/3/whatsnew/3.13.html>`_
+* `What's New in Python 3.14 <https://docs.python.org/3/whatsnew/3.14.html>`_
+* `What's New in Python 3.15 <https://docs.python.org/3/whatsnew/3.15.html>`_
+
+A game that annotates a variable in a Python statement, such as ``$ points: int = 0``, can be saved and loaded. The
+annotations of variables annotated during the init phase can be read from the store's ``__annotations__``, such as
+``store.__annotations__``.
+
+The union of a dict created in Ren'Py script and a ``frozendict`` is a dict that takes part in rollback.
+
+Lazy imports aren't supported in Ren'Py script, see :ref:`the incompatible changes <incompatible-8.7.0>`.
+
 Other Changes
 -------------
 
