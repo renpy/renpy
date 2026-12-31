@@ -22,6 +22,7 @@
 
 """Tests which script files Script.load_script loads after a parse error, and the order it loads them in."""
 
+import collections
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -211,7 +212,7 @@ def string_script(mocker: MockerFixture) -> Script:
 
     mocker.patch.object(renpy.game, "script", script)
     mocker.patch.object(renpy.parser, "parse_errors", [])
-    mocker.patch.object(renpy.parser, "deferred_parse_errors", {})
+    mocker.patch.object(renpy.parser, "deferred_parse_errors", collections.defaultdict(list))
     # Script.load_string rebinds this module global; patching it lets mocker restore the engine's list.
     mocker.patch.object(renpy.parser, "parsed_expressions", [])
 
@@ -287,6 +288,45 @@ def test_load_string_keeps_deferred_errors_for_the_caller(string_script: Script,
 
     assert renpy.parser.parse_errors == ["A deferred error."]
     assert string_script.namemap == {}
+
+
+def test_load_string_repeated_dialogue_does_not_spoil_the_next(string_script: Script, mocker: MockerFixture):
+    """
+    A string whose dialogue is given the translation identifier of a line already in the game, as when a line
+    with an id clause is loaded a second time, loads, and is not reported as an error in a later, unrelated string.
+
+    A duplicate identifier is only an error in developer mode, so the test turns that on. Without an id clause,
+    the parser gives the second line an identifier of its own.
+    """
+
+    mocker.patch.object(renpy.config, "early_developer", True)
+    repeated = '"A repeated line." id repeated_line\n'
+
+    for source in [repeated, repeated, "$ unrelated = 1\n"]:
+        stmts, _initcode = string_script.load_string(STRING_FILENAME, source)
+
+        assert stmts is not None and all(node in string_script.namemap for node in stmts)
+        assert renpy.parser.get_parse_errors() == []
+
+
+def test_load_string_repeated_dialogue_does_not_spoil_a_nested_load(string_script: Script, mocker: MockerFixture):
+    """
+    A string that repeats a translation identifier may also hold a `python early` block, which runs while the
+    string is being loaded. A string that block loads is not rejected for the repeated identifier.
+    """
+
+    mocker.patch.object(renpy.config, "early_developer", True)
+    mocker.patch.dict(renpy.python.store_dicts["store"])
+    repeated = '"A repeated line." id repeated_line\n'
+    nested = 'python early:\n    _test_nested = renpy.game.script.load_string("game/nested.rpy", "$ nested = 1\\n")\n'
+
+    assert string_script.load_string(STRING_FILENAME, repeated)[0] is not None
+    assert string_script.load_string(STRING_FILENAME, repeated + nested)[0] is not None
+
+    nested_stmts, _initcode = renpy.python.store_dicts["store"]["_test_nested"]
+
+    assert nested_stmts is not None
+    assert renpy.parser.get_parse_errors() == []
 
 
 def test_load_string_with_parse_and_python_errors_does_not_spoil_the_next(string_script: Script):

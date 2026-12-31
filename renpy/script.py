@@ -569,6 +569,10 @@ class Script:
         errors, including syntax errors in its Python, nothing is added to
         the game, (None, None) is returned, and the errors are left for
         renpy.parser.get_parse_errors to return.
+
+        Dialogue in the string that is given, with the id clause, the
+        translation identifier of a line already in the game is not an error,
+        though it is one in a script file.
         """
 
         # Only the Python and the expressions of this string are compiled, so that an error in something lexed
@@ -641,8 +645,9 @@ class Script:
             If true, the Python in the statements is compiled before their
             translations are taken, and if there are parse errors once it has
             been, this returns None without adding the statements to the
-            script or its translations. The caller must have dealt with
-            earlier parse errors.
+            script or its translations. A translation identifier that is
+            already in the game is then not an error. The caller must have
+            dealt with earlier parse errors, deferred ones included.
 
         Returns a list of statements that corresponds to the top-level block
         in initcode after transformation.
@@ -679,6 +684,12 @@ class Script:
 
         # Take the translations.
         self.translator.take_translates(all_stmts)
+
+        if stop_on_errors:
+            # The caller released what was deferred earlier, so this drops only what these translations deferred.
+            # A line given the id of one in the game, such as one loaded a second time, would otherwise be
+            # reported as an error in the next string loaded, even one loaded by a statement that runs below.
+            renpy.parser.deferred_parse_errors.pop("duplicate_id", None)
 
         # Fix the filename for a renamed .rpyc file.
         if filename is not None:
