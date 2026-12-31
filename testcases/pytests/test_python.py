@@ -30,6 +30,7 @@ import itertools
 import sys
 import types
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
@@ -425,6 +426,72 @@ def test_annotation_warning_is_given_once(mocker):
     recorded = [(filename, line) for entries in cache.warnings.values() for filename, line, _text in entries]
 
     assert recorded == [(FILENAME, LINE + 1)]
+
+
+SCRIPT_ON_DISK = "label a:\n    python:\n        x = 1\n        also = 2; more = 3; 1 = broken; y = '\\d'\n"
+"A script whose python block, on lines 3 and 4, is what the tests below compile. Line 4 is its longest line."
+
+
+@pytest.mark.parametrize("indent", ["", "    "], ids=["dedented", "indented"])
+def test_parser_error_in_a_file_on_disk_is_not_placed_by_another_line(tmp_path: Path, indent: str):
+    """
+    A syntax error Python's parser finds in a block of a file that exists has the file's name and line, and
+    offsets that span the code at fault.
+
+    Python reads the file it is told the code is from while it parses. Line 2 of the block is line 4 of the file,
+    and Python used to limit the offsets to the length of an earlier and shorter line of the file, the one with
+    the number the line has in the code it was given.
+    """
+
+    path = tmp_path / "script.rpy"
+    path.write_text(SCRIPT_ON_DISK, encoding="utf-8")
+    source = f"{indent}x = 1\n{indent}also = 2; more = 3; 1 = broken; y = 1\n"
+
+    with pytest.raises(SyntaxError) as excinfo:
+        py_compile(source, "exec", filename=str(path), lineno=3, cache=False)
+
+    error = excinfo.value
+
+    assert (error.filename, error.lineno) == (str(path), 4)
+    assert error.text is not None and error.offset is not None and error.end_offset is not None
+    assert error.text[error.offset - 1 : error.end_offset - 1] == "1"
+
+
+@pytest.mark.parametrize(
+    "source, mode, lineno, shown",
+    [
+        ("x = 1\nalso = 2; y = '\\d'\n", "exec", 3, "also = 2; y = '\\d'"),
+        ("    x = 1\n    also = 2; y = '\\d'\n", "exec", 3, "also = 2; y = '\\d'"),
+        ("'\\d'", "eval", 4, "'\\d'"),
+        ("['a',\n '\\d']", "eval", 3, "'\\d']"),
+        ("('a',\n '\\d')", "eval", 3, "'\\d')"),
+        ("x = 'a\u2028b'\nalso = 2; y = '\\d'\n", "exec", 3, "also = 2; y = '\\d'"),
+    ],
+    ids=["block", "indented-block", "literal", "list-on-a-later-line", "literal-on-a-later-line", "line-separator"],
+)
+def test_parse_warning_is_recorded_at_its_place_in_the_file(
+    mocker, tmp_path: Path, source: str, mode: renpy.python.CompileMode, lineno: int, shown: str
+):
+    """
+    A warning Python gives while parsing, here for an invalid escape sequence on line 4 of a file that exists, is
+    recorded for lint with the file's name, that line number, and the line of Python it is about.
+
+    It used to be recorded with its line number within the code compiled, and so with another line of the file.
+    A Unicode line separator inside a string does not end a line of Python, and must not be counted as one when
+    the line is looked up.
+    """
+
+    cache = mocker.patch.object(renpy.python, "compile_cache", renpy.python.CompileCache())
+    path = tmp_path / "script.rpy"
+    path.write_text(SCRIPT_ON_DISK, encoding="utf-8")
+
+    py_compile(source, mode, filename=str(path), lineno=lineno)
+
+    [(filename, line, text)] = [entry for entries in cache.warnings.values() for entry in entries]
+
+    assert (filename, line) == (str(path), 4)
+    assert text.startswith(f"{path}:4: SyntaxWarning: ")
+    assert text.rstrip("\n").endswith("\n  " + shown)
 
 
 def test_annotation_with_its_own_scope_is_accepted(store: Store):

@@ -293,9 +293,6 @@ def test_load_string_python_syntax_error_in_ren_py_points_at_the_code(
     """
     In a _ren.py file, where the Python is written unindented and Ren'Py indents it to make it a block, the caret
     is still under the code at fault. The file is on disk because reporting the error reads it.
-
-    The first line of the Python is long because, for a file that exists, Python limits the offset of an error
-    its parser finds to the length of a line of the file other than the one the error is on, here that one.
     """
 
     lines = [
@@ -303,7 +300,7 @@ def test_load_string_python_syntax_error_in_ren_py_points_at_the_code(
         '"""renpy',
         "init python:",
         '"""',
-        'fine = "A line that is longer than the one the error is on."',
+        "fine = 1",
         "other = 1",
         f"also = 2; {statement}",
     ]
