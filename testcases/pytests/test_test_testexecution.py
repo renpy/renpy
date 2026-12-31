@@ -21,6 +21,9 @@
 
 """Tests for renpy.test.testexecution: the phases of a test run, the enabled expressions, and the window size."""
 
+import sys
+from collections.abc import Iterator
+
 import pytest
 
 import renpy
@@ -789,3 +792,99 @@ def test_quit_handler_status(mocker, initialized, running, failed, status):
 
     assert testexecution.quit_handler() == status
     assert not controller.is_running
+
+
+################################################################################
+# Python in testcases
+#
+# A python block or dollar-line in a testcase runs with a store as its globals and the test scope (the
+# parameters of the enclosing testcases) as its locals. New variables are moved from the scope to the store.
+################################################################################
+
+EXEC_STORE = "store._test_testexecution_exec"
+"The name of the store the tests below execute testcase Python in."
+
+
+@pytest.fixture
+def exec_scope(mocker) -> Iterator[dict[str, object]]:
+    """Gives testcase Python a store of its own, and a test scope holding one parameter, which is returned."""
+
+    scope: dict[str, object] = {"param": 5}
+    mocker.patch.object(testexecution, "scope_stack", [scope])
+
+    renpy.python.create_store(EXEC_STORE)
+
+    yield scope
+
+    del renpy.python.store_dicts[EXEC_STORE]
+    del renpy.python.store_modules[EXEC_STORE]
+    del sys.modules[EXEC_STORE]
+    renpy.python.initialized_store_dicts.discard(EXEC_STORE)
+    del renpy.python.store_dicts["store"][EXEC_STORE.rpartition(".")[2]]
+
+
+def test_testcase_python_makes_revertable_containers(exec_scope: dict[str, object]):
+    """A list made by testcase Python takes part in rollback, like one made by a game's script, and lands in the store."""
+
+    testexecution.scoped_exec("values = [param]\n", store=EXEC_STORE)
+
+    values = renpy.python.store_dicts[EXEC_STORE]["values"]
+
+    assert type(values) is renpy.revertable.RevertableList
+    assert values == [5]
+    assert exec_scope == {"param": 5}
+
+
+def test_testcase_python_generator_reads_the_test_scope(exec_scope: dict[str, object]):
+    """A generator expression in testcase Python can use a test parameter, which is a local and not in the store."""
+
+    testexecution.scoped_exec("total = sum(x * param for x in (1, 2))\n", store=EXEC_STORE)
+
+    assert renpy.python.store_dicts[EXEC_STORE]["total"] == 15
+
+
+def test_testcase_python_annotation_leaves_nothing_behind(exec_scope: dict[str, object]):
+    """An annotated assignment in testcase Python sets the variable, and adds nothing else to the store or the scope."""
+
+    before = set(renpy.python.store_dicts[EXEC_STORE])
+
+    testexecution.scoped_exec("count: int = param\n", store=EXEC_STORE)
+
+    assert renpy.python.store_dicts[EXEC_STORE]["count"] == 5
+    assert set(renpy.python.store_dicts[EXEC_STORE]) - before == {"count"}
+    assert exec_scope == {"param": 5}
+
+
+def test_testcase_python_rejects_lazy_import(exec_scope: dict[str, object]):
+    """A lazy import in testcase Python is a syntax error, as in a game's script, since its proxy can't be saved."""
+
+    with pytest.raises(SyntaxError, match="lazy imports are not supported"):
+        testexecution.scoped_exec("lazy import json\n", store=EXEC_STORE)
+
+
+def test_hidden_testcase_python_changes_neither_store_nor_scope(exec_scope: dict[str, object]):
+    """With `hide`, variables and imports made by testcase Python are discarded, while its effects on objects stay."""
+
+    renpy.python.store_dicts[EXEC_STORE]["seen"] = seen = []
+    before = set(renpy.python.store_dicts[EXEC_STORE])
+
+    testexecution.scoped_exec("import json\nhidden = 1\nseen.append(hidden)\n", hide=True, store=EXEC_STORE)
+
+    assert seen == [1]
+    assert set(renpy.python.store_dicts[EXEC_STORE]) == before
+    assert exec_scope == {"param": 5}
+
+
+
+def test_hidden_testcase_python_function_sees_the_block_variables(exec_scope: dict[str, object]):
+    """
+    With `hide`, a function defined by testcase Python can use the block's own imports and variables, as it can in
+    a game's `python hide` block, where the block is the body of a function.
+    """
+
+    renpy.python.store_dicts[EXEC_STORE]["seen"] = seen = []
+
+    source = "import json\nbase = 2\ndef encode():\n    return json.dumps(base + param_copy)\nparam_copy = 3\nseen.append(encode())\n"
+    testexecution.scoped_exec(source, hide=True, store=EXEC_STORE)
+
+    assert seen == ["5"]

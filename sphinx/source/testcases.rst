@@ -1716,7 +1716,9 @@ Python Blocks And Dollar-Lines
 A :ref:`python block <python-statement>` or a :ref:`dollar-line` can be added
 within a testcase. Unlike in normal Ren'Py code, the python blocks don't take
 the ``in substore`` parameter, but they do take the ``hide`` keyword. Both
-allow execution of arbitrary python code.
+allow execution of arbitrary python code, which is compiled the same way as
+Python in a game's script. Lists, dicts, and sets it creates take part in
+rollback, and a ``python hide`` block runs as the body of a function.
 
 Init code gets executed before the test occurs, so functions and classes defined
 in ``init python`` blocks can be called in test python blocks and in test
