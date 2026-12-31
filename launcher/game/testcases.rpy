@@ -232,6 +232,84 @@
 
         return True
 
+    def theme_logical_lines(text):
+        """
+        Returns the logical lines the theme chooser finds in a file containing `text`.
+        """
+
+        import shutil
+        import tempfile
+
+        tempdir = tempfile.mkdtemp(prefix="renpy-test-")
+
+        try:
+            filename = os.path.join(tempdir, "options.rpy")
+
+            with open(filename, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+
+            return list_logical_lines(filename)
+
+        finally:
+            shutil.rmtree(tempdir)
+
+    def switch_theme_of_options(options):
+        """
+        Switches the theme of a temporary project whose options.rpy contains `options`, or that has no
+        options.rpy if it is None. Returns a tuple of the text of options.rpy afterwards (None if there is none),
+        the sorted names of the files in the project's game directory, and the name of the class of the
+        exception that switch_theme raised (None if it returned).
+        """
+
+        import shutil
+        import tempfile
+        import types
+
+        tempdir = tempfile.mkdtemp(prefix="renpy-test-")
+        gamedir = os.path.join(tempdir, "game")
+        filename = os.path.join(gamedir, "options.rpy")
+
+        old_project = project.current
+        old_theme = { k : getattr(store, k) for k in ("current_theme", "current_scheme") if hasattr(store, k) }
+
+        try:
+            os.mkdir(gamedir)
+
+            if options is not None:
+                with open(filename, "w", encoding="utf-8", newline="") as f:
+                    f.write(options)
+
+            project.current = types.SimpleNamespace(path=tempdir)
+            store.current_theme, store.current_scheme = pick_theme("A White Tulip", "A White Tulip")
+
+            error = None
+
+            try:
+                switch_theme()
+            except renpy.game.CONTROL_EXCEPTIONS:
+                raise
+            except Exception as e:
+                error = type(e).__name__
+
+            text = None
+
+            if os.path.exists(filename):
+                with open(filename, "r", encoding="utf-8", newline="") as f:
+                    text = f.read()
+
+            return text, sorted(os.listdir(gamedir)), error
+
+        finally:
+            project.current = old_project
+
+            for k in ("current_theme", "current_scheme"):
+                if k in old_theme:
+                    setattr(store, k, old_theme[k])
+                elif hasattr(store, k):
+                    delattr(store, k)
+
+            shutil.rmtree(tempdir)
+
 
 testsuite global:
     setup:
@@ -278,6 +356,27 @@ testcase themes:
     # click id "pref_theme_dark_btn"
 
     click id "return_btn"
+
+
+testcase legacy_theme_options:
+    description "The legacy theme chooser reads and rewrites an options.rpy whatever its last line ends with."
+
+    # A file can end in a backslash, or in a comment that has no newline after it.
+    assert eval theme_logical_lines("a = 1\nb = 2 \\") == [ "a = 1", "b = 2 \\" ]
+    assert eval theme_logical_lines("a = 1\n# The end.") == [ "a = 1", "# The end." ]
+    assert eval theme_logical_lines("") == [ ]
+
+    # Parentheses, strings, comments, and a backslash before a newline keep a logical line going.
+    assert eval theme_logical_lines("a = (1,\n    2) # (\nb = '#\n' \\\n    + ''\n") == [ "a = (1,\n    2) # (", "b = '#\n' \\\n    + ''" ]
+
+    # The theme is switched in a file that ends in a comment, leaving a backup and nothing else.
+    $ switched = switch_theme_of_options("init -1 python hide:\n    theme.a_white_tulip(\n        widget='#fff')\n# The end.")
+    assert eval switched[1:] == ([ "options.rpy", "options.rpy.bak" ], None)
+    assert eval switched[0].startswith("init -1 python hide:\n    theme.") and switched[0].endswith("\n# The end.\n")
+    assert eval "widget='#fff'" not in switched[0]
+
+    # A project without options.rpy is left as it was, without the file the new options are written to.
+    assert eval switch_theme_of_options(None) == (None, [ ], "FileNotFoundError")
 
 
 testsuite default:
