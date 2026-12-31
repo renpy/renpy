@@ -504,6 +504,95 @@ def test_rejected_lazy_import_does_not_affect_later_compiles(store: Store):
         remove_store(source)
 
 
+@pytest.mark.parametrize(
+    "statement, imported_name",
+    [("from .child import VALUE", "VALUE"), ("from . import child as alias\nVALUE = alias.VALUE", "alias.VALUE")],
+    ids=["from-relative-module", "from-package"],
+)
+def test_relative_import_binds_and_tracks_constness(store: Store, statement: str, imported_name: str):
+    """
+    `from .child import VALUE` and `from . import child as alias` in a store import from the store's own substore,
+    and a constant of that substore is constant under the name it can be reached by in the importing store.
+    """
+
+    child = f"{store.name}.child"
+    renpy.python.create_store(child)
+
+    short_name = store.name.removeprefix("store.")
+    declared = f"{short_name}.child.VALUE"
+    imported = f"{short_name}.{imported_name}"
+
+    try:
+        renpy.python.store_dicts[child]["VALUE"] = 7
+        renpy.pyanalysis.const(declared)
+
+        store.run(statement + "\n")
+
+        assert store.values["VALUE"] == 7
+        assert imported in renpy.pyanalysis.constants
+
+    finally:
+        renpy.pyanalysis.constants.discard(declared)
+        renpy.pyanalysis.constants.discard(imported)
+        del renpy.python.store_dicts[child]
+        del renpy.python.store_modules[child]
+        del sys.modules[child]
+        renpy.python.initialized_store_dicts.discard(child)
+
+
+def test_import_from_default_store_tracks_constness(store: Store):
+    """
+    A constant of the default store imported into another store, as `from store import` or, from a store directly
+    under it, `from . import`, is constant there. Constants of the default store are named without a prefix.
+    """
+
+    short_name = store.name.removeprefix("store.")
+    imported = {f"{short_name}.absolute", f"{short_name}.relative"}
+
+    try:
+        renpy.python.store_dicts["store"]["_test_python_constant"] = 7
+        renpy.pyanalysis.const("_test_python_constant")
+
+        store.run("from store import _test_python_constant as absolute\n")
+        store.run("from . import _test_python_constant as relative\n")
+
+        assert (store.values["absolute"], store.values["relative"]) == (7, 7)
+        assert imported <= renpy.pyanalysis.constants
+
+    finally:
+        renpy.pyanalysis.constants.difference_update(imported | {"_test_python_constant"})
+        del renpy.python.store_dicts["store"]["_test_python_constant"]
+
+
+def test_import_into_default_store_tracks_constness_except_in_hide_block(store: Store):
+    """
+    A constant imported into the default store is constant there, under its unprefixed name. The same import in a
+    hide block binds a local variable, and must not make a store variable of that name constant.
+    """
+
+    short_name = store.name.removeprefix("store.")
+    declared = f"{short_name}.VALUE"
+    imported = {"_test_python_imported", "_test_python_hidden"}
+
+    try:
+        store.run("VALUE = 7\n")
+        renpy.pyanalysis.const(declared)
+
+        default = "from store.{} import VALUE as {}\n"
+        code = py_compile(default.format(short_name, "_test_python_imported"), "exec", filename=FILENAME, cache=False)
+        renpy.python.py_exec_bytecode(code, False, store="store")
+
+        code = py_compile(default.format(short_name, "_test_python_hidden"), "hide", filename=FILENAME, cache=False)
+        renpy.python.py_exec_bytecode(code, True, store="store")
+
+        assert renpy.python.store_dicts["store"]["_test_python_imported"] == 7
+        assert imported & renpy.pyanalysis.constants == {"_test_python_imported"}
+
+    finally:
+        renpy.pyanalysis.constants.difference_update(imported | {declared})
+        renpy.python.store_dicts["store"].pop("_test_python_imported", None)
+
+
 def test_regular_import_still_works(store: Store):
     """An import without `lazy` binds the module."""
 

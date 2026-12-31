@@ -893,12 +893,9 @@ class WrapNode(ast.NodeTransformer):
         if node.is_lazy:
             raise_lazy_import(node)
 
-        if not self.call_import_from:
+        # In a class, function, or hide block, the import binds a name that isn't a store variable.
+        if self.hide or not self.call_import_from:
             return node
-
-        namespace = node.module
-        if namespace.startswith("store"):
-            namespace = namespace[6:]
 
         names = [(alias.name, alias.asname or alias.name) for alias in node.names]
 
@@ -910,7 +907,22 @@ class WrapNode(ast.NodeTransformer):
         args = []
 
         # name of the module we're importing from
-        args.append(ast.Constant(namespace))
+        if node.level:
+            # A relative import is resolved against the importing store's package, which is known when it runs.
+            resolve_import = ast.Attribute(
+                value=ast.Attribute(
+                    value=ast.Name(id="_renpy_exports", ctx=ast.Load()), attr="pyanalysis", ctx=ast.Load()
+                ),
+                attr="resolve_import",
+                ctx=ast.Load(),
+            )
+
+            relative_name = ast.Constant("." * node.level + (node.module or ""))
+            package = ast.Name(id="__package__", ctx=ast.Load())
+
+            args.append(ast.Call(func=resolve_import, args=[relative_name, package], keywords=[]))
+        else:
+            args.append(ast.Constant(node.module))
 
         # name of the module we're importing into
         args.append(ast.Name(id="__name__", ctx=ast.Load()))

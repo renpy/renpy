@@ -24,6 +24,7 @@ from renpy.compat import PY2, basestring, bchr, bord, chr, open, pystr, range, r
 
 
 import builtins
+import importlib.util
 
 import renpy
 from renpy.python import py_compile
@@ -256,6 +257,16 @@ def pure(fn):
     return fn
 
 
+def resolve_import(name: str, package: str) -> str:
+    """
+    Returns the absolute name of the module a relative import of `name` (such as "." or "..other") refers to,
+    when made from a module in `package`. This is called by code compiled from `from . import name` statements,
+    after the import has succeeded, to give import_from the module's name.
+    """
+
+    return importlib.util.resolve_name(name, package)
+
+
 def import_from(from_module_name, in_module_name, *names):
     """
     This function is called after each `from from_module import name` statement,
@@ -265,19 +276,17 @@ def import_from(from_module_name, in_module_name, *names):
 
     `names` are 2-tuples of `(original name, imported as name)`.
     """
-    if from_module_name.startswith("store."):
-        from_module_name = from_module_name[6:]
-
-    if in_module_name.startswith("store."):
-        in_module_name = in_module_name[6:]
+    # Constants are named relative to the default store, so its own variables have no prefix.
+    from_prefix = "" if from_module_name == "store" else from_module_name.removeprefix("store.") + "."
+    in_prefix = "" if in_module_name == "store" else in_module_name.removeprefix("store.") + "."
 
     for name, asname in names:
-        from_fullname = f"{from_module_name}.{name}"
+        from_fullname = f"{from_prefix}{name}"
 
         if from_fullname in not_constants:
             continue
 
-        imported_fullname = f"{in_module_name}.{asname}"
+        imported_fullname = f"{in_prefix}{asname}"
 
         if from_fullname in pure_functions:
             pure(imported_fullname)

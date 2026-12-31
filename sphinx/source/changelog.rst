@@ -83,6 +83,10 @@ quantum computers, for use by future versions of features that sign data.
 Lint's Orphan Translations heading shows how many files have orphan translations, so it's easier to track the files
 left to fix after each run.
 
+A Python statement in a store can import from that store's package with ``from . import name``, instead of
+failing with an AttributeError when the script is compiled. Constants imported from the default store, with
+``from store import name``, are treated as constant in the importing store.
+
 .. _renpy-8.6.3:
 
 8.6.3
