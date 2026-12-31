@@ -565,32 +565,54 @@ class Script:
             A unicode string to be loaded.
 
         Return the list of statements making up the root block, and a
-        list of init statements that need to be run.
+        list of init statements that need to be run. If the script has
+        errors, including syntax errors in its Python, nothing is added to
+        the game, (None, None) is returned, and the errors are left for
+        renpy.parser.get_parse_errors to return.
         """
 
-        expressions = renpy.parser.parsed_expressions
+        # Only the Python and the expressions of this string are compiled, so that an error in something lexed
+        # or parsed earlier isn't reported as an error in the string. What was waiting to be compiled is kept
+        # for whoever queued it, such as a file being parsed by the statement that loads this string.
+        pending_pycode = self.all_pycode
+        pending_expressions = renpy.parser.parsed_expressions
+        compiler_flags = dict(renpy.python.file_compiler_flags)
+
+        self.all_pycode = []
+        renpy.parser.parsed_expressions = expressions = []
 
         try:
             stmts = renpy.parser.parse(filename, filedata, linenumber=linenumber)
             if stmts is None:
                 return None, None
 
+            # Errors that the parser defers are reported here, as the caller asked for this script alone.
+            renpy.parser.release_deferred_errors()
+
+            if renpy.parser.has_parse_errors():
+                return None, None
+
+            self.assign_names(stmts, filename)
+            self.static_transforms(stmts)
+
+            initcode = []
+
+            stmts = self.finish_load(stmts, initcode, False, expressions=expressions, stop_on_errors=True)
+
+            if stmts is None:
+                # Forget the compiler flags of rpy python statements in the rejected string.
+                renpy.python.file_compiler_flags.clear()
+                renpy.python.file_compiler_flags.update(compiler_flags)
+
+                return None, None
+
+            initcode.sort(key=lambda i: i[0])
+
+            return stmts, initcode
+
         finally:
-            renpy.parser.parsed_expressions = []
-
-        if renpy.parser.get_parse_errors():
-            return None, None
-
-        self.assign_names(stmts, filename)
-        self.static_transforms(stmts)
-
-        initcode = []
-
-        stmts = self.finish_load(stmts, initcode, False, expressions=expressions)
-
-        initcode.sort(key=lambda i: i[0])
-
-        return stmts, initcode
+            renpy.parser.parsed_expressions = pending_expressions
+            self.all_pycode = pending_pycode
 
     def finish_load(
         self,
@@ -599,6 +621,7 @@ class Script:
         check_names=True,
         filename=None,
         expressions: renpy.parser.ExpressionsList | None = None,
+        stop_on_errors: bool = False,
     ):
         """
         Given `stmts`, a list of AST nodes comprising the root block,
@@ -613,6 +636,13 @@ class Script:
         `filename`
             If given, a filename that overrides the filename found inside the
             file.
+
+        `stop_on_errors`
+            If true, the Python in the statements is compiled before their
+            translations are taken, and if there are parse errors once it has
+            been, this returns None without adding the statements to the
+            script or its translations. The caller must have dealt with
+            earlier parse errors.
 
         Returns a list of statements that corresponds to the top-level block
         in initcode after transformation.
@@ -639,6 +669,13 @@ class Script:
                         renpy.python.file_compiler_flags[i.filename] |= getattr(__future__, b).compiler_flag
                     else:
                         raise Exception(f"Unknown __future__: {b!r}.")
+
+        if stop_on_errors:
+            self.update_bytecode(expressions)
+            expressions = None
+
+            if renpy.parser.has_parse_errors():
+                return None
 
         # Take the translations.
         self.translator.take_translates(all_stmts)

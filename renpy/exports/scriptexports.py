@@ -149,9 +149,9 @@ def load_string(s, filename="<string>"):
     :func:`renpy.call`, :func:`renpy.jump`, or the call and jump statements.
     The script is added to the running game and is not saved in any .rpyc file.
 
-    If `s` contains parse errors, nothing is loaded and this returns None. No
-    exception is raised in this case. The errors can be retrieved with
-    :func:`renpy.get_parse_errors`.
+    If `s` contains parse errors, including syntax errors in its Python,
+    nothing is loaded and this returns None. No exception is raised in this
+    case. The errors can be retrieved with :func:`renpy.get_parse_errors`.
 
     Init-phase statements in `s`, such as ``define``, ``default``, and
     ``init python``, are run before this function returns.

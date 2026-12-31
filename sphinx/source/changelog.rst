@@ -87,6 +87,9 @@ A Python statement in a store can import from that store's package with ``from .
 failing with an AttributeError when the script is compiled. Constants imported from the default store, with
 ``from store import name``, are treated as constant in the importing store.
 
+:func:`renpy.load_string` and the console report a syntax error in the Python of the script they are given, and
+load nothing, instead of failing when that Python is run.
+
 .. _renpy-8.6.3:
 
 8.6.3
