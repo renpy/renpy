@@ -448,6 +448,32 @@ def MaybeColoredExceptionPrintContext(
 
 
 # Reimplement parts of Python 3.14 traceback module, so we can add Ren'Py-specific behavior.
+def get_ren_py_indent(filename: str, linenumber: int) -> int:
+    """
+    Returns the number of spaces Ren'Py indents line `linenumber` of `filename` by when it turns a _ren.py file
+    into script, or 0 if it isn't such a file, can't be read, or the line is not indented.
+    """
+
+    if not filename.endswith("_ren.py"):
+        return 0
+
+    from renpy.lexer import ren_py_to_rpy_offsets, unelide_filename
+
+    try:
+        with open(unelide_filename(filename), "r", encoding="utf-8") as f:
+            lines = f.readlines()  # TODO: optimize this block?
+    except Exception:
+        return 0
+
+    offsets = ren_py_to_rpy_offsets(lines, filename)
+    for i, base_offset in enumerate(offsets, start=1):
+        if base_offset is not None:
+            if i == linenumber:
+                return base_offset
+
+    return 0
+
+
 def normalize_renpy_line_offset(filename: str, linenumber: int, offset: int, line: str):
     """
     Given byte offset in `line`, convert it into character offset and
@@ -455,21 +481,7 @@ def normalize_renpy_line_offset(filename: str, linenumber: int, offset: int, lin
     """
 
     # Correct extra offset from _ren.py transformation.
-    if filename.endswith("_ren.py"):
-        from renpy.lexer import ren_py_to_rpy_offsets, unelide_filename
-
-        try:
-            with open(unelide_filename(filename), "r", encoding="utf-8") as f:
-                lines = f.readlines()  # TODO: optimize this block?
-        except Exception:
-            lines = []
-
-        offsets = ren_py_to_rpy_offsets(lines, filename)
-        for i, base_offset in enumerate(offsets, start=1):
-            if base_offset is not None:
-                if i == linenumber:
-                    offset -= base_offset
-                    break
+    offset -= get_ren_py_indent(filename, linenumber)
 
     if not line.isascii():
         as_utf8 = line.encode("utf-8")

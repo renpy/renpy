@@ -263,6 +263,74 @@ def test_load_string_python_syntax_error_adds_nothing(string_script: Script, sou
         assert error.startswith(f'File "{STRING_FILENAME}", line {line}:')
 
 
+@pytest.mark.parametrize(
+    "source, shown",
+    [
+        ("label a:\n    python:\n        y = 1\n        1 = broken\n", "    1 = broken\n    ^"),
+        ("label a:\n    python:\n        return 5\n        b = 2\n", "    return 5\n    ^^^^^^^^"),
+        ("label a:\n    $ w = 1; return 6\n", "    w = 1; return 6\n           ^^^^^^^^"),
+    ],
+    ids=["block", "block-compiler-error", "dollar-line-compiler-error"],
+)
+def test_load_string_python_syntax_error_points_at_the_code(string_script: Script, source: str, shown: str):
+    """
+    The reported syntax error shows the line of Python the error is on, with a caret under the code at fault,
+    however far the Python is indented in the script.
+    """
+
+    assert string_script.load_string(STRING_FILENAME, source) == (None, None)
+
+    assert len(renpy.parser.parse_errors) == 1
+    assert renpy.parser.parse_errors[0].endswith("\n" + shown)
+
+
+@pytest.mark.parametrize(
+    "statement, carets", [("1 = broken", "^"), ("return 5", "^^^^^^^^")], ids=["parser-error", "compiler-error"]
+)
+def test_load_string_python_syntax_error_in_ren_py_points_at_the_code(
+    string_script: Script, tmp_path: Path, statement: str, carets: str
+):
+    """
+    In a _ren.py file, where the Python is written unindented and Ren'Py indents it to make it a block, the caret
+    is still under the code at fault. The file is on disk because reporting the error reads it.
+
+    The first line of the Python is long because, for a file that exists, Python limits the offset of an error
+    its parser finds to the length of a line of the file other than the one the error is on, here that one.
+    """
+
+    lines = [
+        "ignored = 1",
+        '"""renpy',
+        "init python:",
+        '"""',
+        'fine = "A line that is longer than the one the error is on."',
+        "other = 1",
+        f"also = 2; {statement}",
+    ]
+    source = "\n".join(lines) + "\n"
+    path = tmp_path / "loaded_ren.py"
+    path.write_text(source, encoding="utf-8")
+
+    assert string_script.load_string(str(path), source) == (None, None)
+
+    assert len(renpy.parser.parse_errors) == 1
+    assert renpy.parser.parse_errors[0].endswith(f"\n    also = 2; {statement}\n              {carets}")
+
+
+def test_load_string_python_syntax_error_in_missing_ren_py_is_reported(string_script: Script):
+    """
+    A syntax error in Python said to be from a _ren.py file that is not on disk, which is where the amount Ren'Py
+    indented the Python by is read from, is still reported, with the caret placed as if nothing was indented.
+    """
+
+    source = '"""renpy\ninit python:\n"""\nalso = 2; return 5\n'
+
+    assert string_script.load_string("game/missing_ren.py", source) == (None, None)
+
+    assert len(renpy.parser.parse_errors) == 1
+    assert renpy.parser.parse_errors[0].endswith("\n    also = 2; return 5\n              ^^^^^^^^")
+
+
 def test_load_string_after_a_python_syntax_error_starts_clean(string_script: Script):
     """Once the caller has read the errors, a later string without errors loads, and does not report the old error."""
 

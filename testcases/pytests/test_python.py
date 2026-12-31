@@ -90,6 +90,52 @@ def test_syntax_error_reports_pyexpr_location():
     assert excinfo.value.lineno == LINE
 
 
+@pytest.mark.parametrize(
+    "source, mode, column, error_line, token",
+    [
+        ("y = 1\n1 = broken\n", "exec", 8, 1, "1"),
+        ("zz = 2; lazy import json\n", "exec", 8, 0, "lazy import json"),
+        ("return 5; a = 1\nb = 2\nc = 3\n", "exec", 8, 0, "return 5"),
+        ("b = 2\nzzz = 3; return 5; c = 3\n", "exec", 8, 1, "return 5"),
+        ("    b = 2\n    zzz = 3; return 5; c = 3\n", "exec", 0, 1, "return 5"),
+        (PyExpr("w = 1; return 6; x = 2", FILENAME, LINE, 3, None, 6), "exec", 0, 0, "return 6"),
+        (PyExpr("w = 1\nx = 2; return 6", FILENAME, LINE, 3, None, 6), "exec", 0, 1, "return 6"),
+        (PyExpr("[1,\n 2, (yield)]", FILENAME, LINE, 3, None, 6), "eval", 0, 1, "yield"),
+    ],
+    ids=[
+        "parser",
+        "rewriting",
+        "compiler-first-line",
+        "compiler-later-line",
+        "compiler-indented",
+        "compiler-pyexpr",
+        "compiler-pyexpr-later-line",
+        "compiler-eval-later-line",
+    ],
+)
+def test_syntax_error_text_and_offsets_agree(
+    source: str, mode: renpy.python.CompileMode, column: int, error_line: int, token: str
+):
+    """
+    Whichever stage of compiling finds a syntax error, the error's text is the line of the source it is on, and
+    its offsets are where the offending code starts and ends in that text. Its line number is the line in the file.
+
+    Code that reports the error draws carets under the text between the offsets. The compiler proper finds its
+    errors after the code has been given its place in the file, which is `column` to the right of where it is in
+    the source on all lines, or on the first line alone for a PyExpr, and used to report them with the text of
+    another line.
+    """
+
+    with pytest.raises(SyntaxError) as excinfo:
+        py_compile(source, mode, filename=FILENAME, lineno=LINE, column=column, cache=False)
+
+    error = excinfo.value
+
+    assert error.lineno == LINE + error_line
+    assert error.text is not None and error.offset is not None and error.end_offset is not None
+    assert error.text[error.offset - 1 : error.end_offset - 1] == token
+
+
 def test_screen_expression_traceback_line(mocker):
     """
     An exception raised by a compiled screen expression reports the expression's .rpy line.

@@ -1193,14 +1193,26 @@ class Script:
 
                 assert e.filename is not None
                 assert e.lineno is not None
+
+                # The offsets are into the text of the error, the Python as it was written. ParseError takes
+                # them as offsets into the script, which in a _ren.py file is indented further than the Python.
+                offset = e.offset
+                end_offset = e.end_offset
+
+                if offset is not None:
+                    offset += renpy.error.get_ren_py_indent(e.filename, e.lineno)
+
+                if end_offset is not None:
+                    end_offset += renpy.error.get_ren_py_indent(e.filename, e.end_lineno or e.lineno)
+
                 pem = renpy.parser.ParseError(
                     e.msg,
                     e.filename,
                     e.lineno,
-                    e.offset + i.col_offset,
+                    offset,
                     e.text,
                     e.end_lineno,
-                    e.end_offset + i.col_offset,
+                    end_offset,
                 )
 
                 renpy.parser.parse_errors.append(pem.message)

@@ -1361,6 +1361,9 @@ def py_compile(
 
     line_offset = lineno - 1
 
+    # True once the locations in the tree are those in the file, rather than those in source.
+    located = False
+
     try:
         if mode == "hide":
             py_mode = "exec"
@@ -1402,6 +1405,7 @@ def py_compile(
             )
 
             line_offset = 0
+            located = True
 
             if ast_node:
                 return tree.body
@@ -1428,8 +1432,24 @@ def py_compile(
         return rv
 
     except SyntaxError as e:
+        source_lineno = e.lineno
+
+        if located and e.lineno is not None:
+            # The error is located in the file. Its offsets are moved back to where they are in the line of
+            # source, which becomes its text, as they are for an error found before the tree was located.
+            source_lineno = e.lineno - (lineno - 1)
+            source_end_lineno = source_lineno if e.end_lineno is None else e.end_lineno - (lineno - 1)
+
+            if e.offset:
+                e.offset -= first_line_column_delta if source_lineno == 1 else rest_line_column_delta
+
+            if e.end_offset:
+                e.end_offset -= first_line_column_delta if source_end_lineno == 1 else rest_line_column_delta
+
         try:
-            e.text = source.splitlines()[e.lineno - 1]
+            # A line before the source would otherwise be counted back from the end of it.
+            if source_lineno >= 1:
+                e.text = source.splitlines()[source_lineno - 1]
         except Exception:
             pass
 
