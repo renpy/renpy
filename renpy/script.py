@@ -1123,7 +1123,13 @@ class Script:
         """
         Compiles the PyCode objects in self.all_pycode, updating the
         cache. Clears out self.all_pycode.
+
+        A syntax error is added to the parse errors once, even when the same Python is compiled both as an
+        expression the parser recorded and as the code of a statement.
         """
+
+        # The file, line, and source of each expression whose syntax error has been reported.
+        reported: set[tuple[str, int, str]] = set()
 
         if expressions is not None:
             for expr, context in expressions:
@@ -1152,6 +1158,7 @@ class Script:
                     )
 
                     renpy.parser.parse_errors.append(pem.message)
+                    reported.add((expr.filename, expr.linenumber, str(expr)))
 
         # Update all of the PyCode objects in the system with the loaded
         # bytecode.
@@ -1169,6 +1176,10 @@ class Script:
                 )
 
             except SyntaxError as e:
+                # A dollar-line, for one, is both an expression and the code of its statement.
+                if (i.filename, i.linenumber, str(i.source)) in reported:
+                    continue
+
                 assert e.filename is not None
                 assert e.lineno is not None
                 pem = renpy.parser.ParseError(

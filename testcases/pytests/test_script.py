@@ -232,17 +232,19 @@ def test_load_string_adds_statements_with_compiled_python(string_script: Script)
 
 
 @pytest.mark.parametrize(
-    "source, line",
+    "source, lines",
     [
-        ('"A line of dialogue."\n$ 1 = broken\nreturn\n', 2),
-        ("python:\n    fine = 1\n    lazy import json\nreturn\n", 3),
+        ('"A line of dialogue."\n$ 1 = broken\nreturn\n', [2]),
+        ("python:\n    fine = 1\n    lazy import json\nreturn\n", [3]),
+        ("$ 1 = broken\n$ fine = 1\n$ 2 = broken\n", [1, 3]),
+        ("python:\n    1 = broken\n$ 1 = broken\n", [3, 2]),
     ],
-    ids=["dollar-line", "lazy-import-in-block"],
+    ids=["dollar-line", "lazy-import-in-block", "two-errors", "same-error-on-two-lines"],
 )
-def test_load_string_python_syntax_error_adds_nothing(string_script: Script, source: str, line: int):
+def test_load_string_python_syntax_error_adds_nothing(string_script: Script, source: str, lines: list[int]):
     """
     A syntax error in the Python of an otherwise valid string is reported like a parse error: nothing is added
-    to the game, and the error, naming the file and the line, is left for the caller to read.
+    to the game, and each error, naming the file and the line, is left once for the caller to read.
 
     Without this, the statements were added with Python that had not been compiled, and failed when run.
     """
@@ -253,9 +255,11 @@ def test_load_string_python_syntax_error_adds_nothing(string_script: Script, sou
     assert string_script.all_stmts == []
     assert string_script.need_analysis == []
 
-    # A dollar-line's error is reported twice, as an expression and as a statement, so this doesn't count them.
-    assert renpy.parser.parse_errors
-    assert all(error.startswith(f'File "{STRING_FILENAME}", line {line}:') for error in renpy.parser.parse_errors)
+    # A dollar-line is compiled twice, as an expression and as a statement, and must be reported once.
+    assert len(renpy.parser.parse_errors) == len(lines), "\n".join(renpy.parser.parse_errors)
+
+    for error, line in zip(renpy.parser.parse_errors, lines):
+        assert error.startswith(f'File "{STRING_FILENAME}", line {line}:')
 
 
 def test_load_string_after_a_python_syntax_error_starts_clean(string_script: Script):
