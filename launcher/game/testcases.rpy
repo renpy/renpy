@@ -369,6 +369,9 @@ testcase legacy_theme_options:
     # Parentheses, strings, comments, and a backslash before a newline keep a logical line going.
     assert eval theme_logical_lines("a = (1,\n    2) # (\nb = '#\n' \\\n    + ''\n") == [ "a = (1,\n    2) # (", "b = '#\n' \\\n    + ''" ]
 
+    # With Windows line endings, each line keeps its carriage return, and a backslash still continues the line.
+    assert eval theme_logical_lines("a = 1 \\\r\n    + 2\r\nb = 3\r\n") == [ "a = 1 \\\r\n    + 2\r", "b = 3\r" ]
+
     # The theme is switched in a file that ends in a comment, leaving a backup and nothing else.
     $ switched = switch_theme_of_options("init -1 python hide:\n    theme.a_white_tulip(\n        widget='#fff')\n# The end.")
     assert eval switched[1:] == ([ "options.rpy", "options.rpy.bak" ], None)

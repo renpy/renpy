@@ -204,10 +204,16 @@ init python:
                     line = ""
                     break
 
-                # Backslash/newline.
-                if data.startswith("\\\n", pos):
-                    pos += 2
-                    line += "\\\n"
+                # Backslash/newline, where the newline may be a Windows one.
+                for continuation in ("\\\n", "\\\r\n"):
+                    if data.startswith(continuation, pos):
+                        break
+                else:
+                    continuation = ""
+
+                if continuation:
+                    pos += len(continuation)
+                    line += continuation
                     continue
 
                 # Parenthesis.
