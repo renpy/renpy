@@ -175,6 +175,7 @@ renpy/mldsa.pyi
 renpy/pydict.pyi
 renpy/pygame/color.pyi
 renpy/pygame/controller.pyi
+renpy/pygame/dialogs.pyi
 renpy/pygame/display.pyi
 renpy/pygame/draw.pyi
 renpy/pygame/error.pyi

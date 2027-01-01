@@ -41,6 +41,25 @@ The following submodules are available. Note that the ``Surface`` and
 ``controller``
     Game controller support.
 
+``dialogs``
+    Native file dialogs and message boxes. This is a Ren'Py addition that is
+    not part of the pygame API. ``open_file``, ``save_file``, and
+    ``open_folder`` show the operating system's file chooser, and
+    ``message_box`` shows a message with a choice of buttons. The
+    docstrings of these functions describe their arguments.
+
+    File dialogs are available on Windows, macOS, and Linux. On Android,
+    iOS, and the web, they report an error. On Linux, file dialogs need an
+    XDG desktop portal that provides a file chooser, or the ``zenity``
+    program if there is no portal.
+
+    Message boxes are available on all platforms. On Linux, they use
+    ``zenity`` if it is installed, and otherwise need an X11 display, which
+    can be XWayland. If ``SDL_VIDEO_DRIVER`` limits SDL to Wayland, they
+    need ``zenity``. They do not use the portal. On the web, a message box
+    with more than one button needs a web runtime built with JSPI, which is
+    the default.
+
 ``display``
     Display and window initialization and management.
 

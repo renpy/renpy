@@ -66,6 +66,7 @@ def _build():
     cython("renpy.pygame.power", packages="sdl3")
     cython("renpy.pygame.transform", source=["src/pygame/SDL3_rotozoom.c"], packages="sdl3")
     cython("renpy.pygame.scrap", packages="sdl3")
+    cython("renpy.pygame.dialogs", packages="sdl3")
     cython("renpy.pygame.key", packages="sdl3")
     cython("renpy.pygame.mouse", packages="sdl3")
     cython("renpy.pygame.event", packages="sdl3")

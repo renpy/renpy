@@ -1259,6 +1259,37 @@ cdef queue_mousemotion(SDL_Event *evt):
     event_queue.append(e)
 
 
+# Functions that are called, with no arguments, each time SDL has been polled for events, on the thread that polled.
+# Every caller of poll_sdl holds the lock, so they run with it held. Other modules of this package add functions
+# here to run code on the thread that handles events, and call _wake so that a thread waiting for events polls
+# again. These functions must not raise.
+_after_poll = [ ]
+
+# The number of things, such as open file dialogs, that will call _wake from another thread. While this isn't zero,
+# wait() polls regularly instead of relying on being woken, as SDL can miss a wake-up that arrives just as it
+# begins to wait. This is only changed on the thread that handles events.
+_expected_wakes = 0
+
+# How long wait() waits between polls while a call to _wake is expected, in milliseconds.
+DEF EXPECTED_WAKE_INTERVAL = 50
+
+
+def _wake():
+    """
+    Ends a wait for events without delivering one, so that the waiting thread polls SDL again and the functions in
+    _after_poll are called. This may be called from any thread, and does nothing if the event system is not
+    initialized.
+    """
+
+    cdef SDL_Event event
+
+    # A posted event that carries no event object, which poll_sdl discards.
+    memset(&event, 0, sizeof(event))
+    event.type = POSTEDEVENT
+
+    SDL_PushEvent(&event)
+
+
 cdef int poll_sdl() except 1:
     """
     Polls SDL for pending events, and places those events onto the event q
@@ -1278,6 +1309,10 @@ cdef int poll_sdl() except 1:
 
     with lock:
         while SDL_PollEvent(&evt):
+            # An event pushed by _wake, which only exists to end a wait for events.
+            if evt.type == POSTEDEVENT and evt.user.data1 == NULL:
+                continue
+
             if evt.type == SDL_EVENT_MOUSE_MOTION:
 
                 # We can merge the event.
@@ -1313,6 +1348,10 @@ cdef int poll_sdl() except 1:
         if last_mousemotion:
             queue_mousemotion(&old_evt)
             last_mousemotion = False
+
+    if _after_poll:
+        for function in list(_after_poll):
+            function()
 
     return 0
 
@@ -1356,6 +1395,7 @@ def poll():
 def wait():
 
     cdef bint result
+    cdef bint expecting_wake
 
     while True:
         with lock:
@@ -1364,12 +1404,19 @@ def wait():
             if event_queue:
                 return event_queue.pop(0)
 
+        expecting_wake = _expected_wakes > 0
+
         # Wait for an event without removing it, so the next poll_sdl converts,
         # merges, and timestamps it like any other event.
         with nogil:
-            result = SDL_WaitEvent(NULL)
+            if expecting_wake:
+                result = SDL_WaitEventTimeout(NULL, EXPECTED_WAKE_INTERVAL)
+            else:
+                result = SDL_WaitEvent(NULL)
 
-        if not result:
+        # While a wake-up is expected, a false result means that the interval passed without an event, unless the
+        # event system has shut down, when SDL fails without waiting.
+        if not result and not (expecting_wake and SDL_WasInit(SDL_INIT_EVENTS)):
             return NOEVENT_EVENT
 
 
