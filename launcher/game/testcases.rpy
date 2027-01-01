@@ -311,6 +311,42 @@
             shutil.rmtree(tempdir)
 
 
+    def choose_directory_with(chosen, default_path):
+        """
+        Calls choose_directory with a directory chooser that gives `chosen`, a list of paths or an exception to
+        raise. Returns what choose_directory returns, the location the chooser was asked to start in, and the messages
+        shown to the user. All directories appear to be writable, as the one Ren'Py is in may not be.
+        """
+
+        from renpy.pygame import dialogs
+
+        locations = [ ]
+        messages = [ ]
+
+        def open_folder(*, title, location):
+            locations.append(location)
+
+            if isinstance(chosen, Exception):
+                raise chosen
+
+            return chosen
+
+        old_open_folder = dialogs.open_folder
+        old_info = interface.info
+        old_directory_is_writable = store.directory_is_writable
+
+        dialogs.open_folder = open_folder
+        interface.info = lambda message, *args, **kwargs: messages.append(message)
+        store.directory_is_writable = lambda path: True
+
+        try:
+            return choose_directory(default_path), locations[0], messages
+        finally:
+            dialogs.open_folder = old_open_folder
+            interface.info = old_info
+            store.directory_is_writable = old_directory_is_writable
+
+
 testsuite global:
     setup:
         # On a tree that has never run the launcher, it starts by asking for a language.
@@ -493,6 +529,52 @@ testsuite default:
         assert eval check_updates()
         assert eval check_web_keeps_updates()
         assert eval check_mobile_license()
+
+
+    testcase choose_directory:
+        description "The directory chooser starts in the current directory, which is kept if nothing is chosen."
+
+        python:
+            import renpy.pygame as pg
+
+            current = persistent.projects_directory
+            inside = os.path.join(current, "")
+            chosen = os.path.join(current, "chosen")
+            os.mkdir(chosen)
+            missing = os.path.join(current, "missing")
+            sdk_parent = os.path.dirname(os.path.abspath(config.renpy_base))
+            failed = "The directory chooser failed."
+
+        assert eval choose_directory_with([ chosen ], current) == ((chosen, False), inside, [ ])
+        assert eval choose_directory_with([ chosen ], None) == ((chosen, False), None, [ ])
+        assert eval choose_directory_with([ chosen ], missing) == ((chosen, False), None, [ ])
+
+        # A relative path is made absolute, with the separators of the platform.
+        python:
+            old_cwd = os.getcwd()
+            os.chdir(current)
+
+            try:
+                location = choose_directory_with([ chosen ], "./chosen")[1]
+            finally:
+                os.chdir(old_cwd)
+
+        assert eval os.path.isabs(location) and os.path.samefile(location, chosen)
+        assert eval location.endswith(os.sep) and (os.sep == "/" or "/" not in location)
+
+        # Going up from a link leads to the parent of the directory it points to.
+        if eval not renpy.windows:
+            python:
+                os.mkdir(os.path.join(chosen, "inner"))
+                os.symlink(os.path.join(chosen, "inner"), os.path.join(current, "link"))
+                location = choose_directory_with([ chosen ], os.path.join(current, "link", ".."))[1]
+
+            assert eval os.path.samefile(location, chosen)
+
+        # The user cancels, or the chooser fails.
+        assert eval choose_directory_with([ ], current) == ((current, True), inside, [ ])
+        assert eval choose_directory_with(pg.error("No chooser."), current) == ((current, True), inside, [ failed ])
+        assert eval choose_directory_with(pg.error("No chooser."), None) == ((sdk_parent, True), None, [ failed ])
 
 
     testcase package_failures:
